@@ -1,0 +1,486 @@
+import React, { useMemo, useRef, useState } from 'react';
+import { Chess, type Square } from 'chess.js';
+import { sanitizeFenForMaia, type Color, type EngineSuggestion } from '../engine';
+import { ChessPieceSvg, type PieceCode } from './ChessPieces';
+
+export interface BoardMoveInput {
+  from: Square;
+  to: Square;
+  promotion?: 'q' | 'r' | 'b' | 'n';
+}
+
+interface ChessBoardProps {
+  fen: string;
+  orientation: Color;
+  suggestion: EngineSuggestion | null;
+  lastMove: { from: string; to: string } | null;
+  smartOneTap: boolean;
+  autoQueen: boolean;
+  disabled?: boolean;
+  /** Board Editor mode props */
+  editMode: boolean;
+  editBrush: PieceCode | 'clear';
+  onEditSquare: (square: Square) => void;
+  onUserMove: (move: BoardMoveInput) => void;
+}
+
+const FILES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'] as const;
+const RANKS = ['8', '7', '6', '5', '4', '3', '2', '1'] as const;
+
+function squareToPercentCenter(
+  square: string,
+  orientation: Color
+): { x: number; y: number } {
+  const fileIdx = square.charCodeAt(0) - 97; // 0..7
+  const rankNum = Number(square[1]); // 1..8
+  const col = orientation === 'w' ? fileIdx : 7 - fileIdx;
+  const row = orientation === 'w' ? 8 - rankNum : rankNum - 1;
+  return {
+    x: col * 12.5 + 6.25,
+    y: row * 12.5 + 6.25,
+  };
+}
+
+function renderArrowGeometry(
+  from: string,
+  to: string,
+  orientation: Color,
+  shortenTip = 3.2
+): { x1: number; y1: number; x2: number; y2: number; headPoints: string } {
+  const start = squareToPercentCenter(from, orientation);
+  const end = squareToPercentCenter(to, orientation);
+  const dx = end.x - start.x;
+  const dy = end.y - start.y;
+  const len = Math.hypot(dx, dy) || 1;
+  const ux = dx / len;
+  const uy = dy / len;
+
+  const x1 = start.x + ux * 1.4;
+  const y1 = start.y + uy * 1.4;
+  const tipX = end.x - ux * 1.2;
+  const tipY = end.y - uy * 1.2;
+  const x2 = end.x - ux * shortenTip;
+  const y2 = end.y - uy * shortenTip;
+
+  const headLen = 3.8;
+  const headWidth = 2.7;
+  const baseX = tipX - ux * headLen;
+  const baseY = tipY - uy * headLen;
+  const px = -uy;
+  const py = ux;
+
+  const p1 = `${tipX},${tipY}`;
+  const p2 = `${baseX + px * headWidth},${baseY + py * headWidth}`;
+  const p3 = `${baseX - px * headWidth},${baseY - py * headWidth}`;
+
+  return { x1, y1, x2, y2, headPoints: `${p1} ${p2} ${p3}` };
+}
+
+export const ChessBoard: React.FC<ChessBoardProps> = ({
+  fen,
+  orientation,
+  suggestion,
+  lastMove,
+  smartOneTap,
+  autoQueen,
+  disabled = false,
+  editMode,
+  editBrush,
+  onEditSquare,
+  onUserMove,
+}) => {
+  const boardRef = useRef<HTMLDivElement | null>(null);
+  const [selectedSquare, setSelectedSquare] = useState<Square | null>(null);
+  const [pendingPromotion, setPendingPromotion] = useState<{
+    from: Square;
+    to: Square;
+    color: Color;
+  } | null>(null);
+  const [dragState, setDragState] = useState<{
+    from: Square;
+    piece: PieceCode;
+    clientX: number;
+    clientY: number;
+    moved: boolean;
+  } | null>(null);
+
+  const { chess, pieces, legalMoves, checkedKingSquare } = useMemo(() => {
+    let instance: Chess;
+    try {
+      instance = new Chess(sanitizeFenForMaia(fen));
+    } catch {
+      instance = new Chess();
+    }
+
+    const map = new Map<Square, PieceCode>();
+    const board = instance.board();
+    for (let r = 0; r < 8; r++) {
+      for (let f = 0; f < 8; f++) {
+        const cell = board[r][f];
+        if (cell) {
+          const code = `${cell.color}${cell.type.toUpperCase()}` as PieceCode;
+          map.set(cell.square as Square, code);
+        }
+      }
+    }
+
+    const moves = instance.moves({ verbose: true });
+    let checkSq: Square | null = null;
+    if (instance.inCheck()) {
+      const turnColor = instance.turn();
+      for (const [sq, code] of map.entries()) {
+        if (code === `${turnColor}K`) {
+          checkSq = sq;
+          break;
+        }
+      }
+    }
+
+    return { chess: instance, pieces: map, legalMoves: moves, checkedKingSquare: checkSq };
+  }, [fen]);
+
+  const legalTargetsFromSelected = useMemo(() => {
+    if (!selectedSquare) return new Set<Square>();
+    const set = new Set<Square>();
+    for (const m of legalMoves) {
+      if (m.from === selectedSquare) {
+        set.add(m.to as Square);
+      }
+    }
+    return set;
+  }, [legalMoves, selectedSquare]);
+
+  // Ghost piece on suggestion destination square
+  const ghostPiece = useMemo<{ square: Square; code: PieceCode } | null>(() => {
+    if (!suggestion || editMode) return null;
+    const fromPiece = pieces.get(suggestion.from as Square);
+    if (!fromPiece) return null;
+    const finalCode = suggestion.promotion
+      ? (`${fromPiece[0]}${suggestion.promotion.toUpperCase()}` as PieceCode)
+      : fromPiece;
+    return {
+      square: suggestion.to as Square,
+      code: finalCode,
+    };
+  }, [suggestion, pieces, editMode]);
+
+  const commitOrPromptPromotion = (from: Square, to: Square) => {
+    const matching = legalMoves.filter((m) => m.from === from && m.to === to);
+    if (matching.length === 0) return false;
+
+    const isPromo = matching.some((m) => Boolean(m.promotion));
+    if (isPromo) {
+      if (autoQueen) {
+        onUserMove({ from, to, promotion: 'q' });
+      } else {
+        setPendingPromotion({ from, to, color: chess.turn() });
+      }
+    } else {
+      onUserMove({ from, to });
+    }
+    setSelectedSquare(null);
+    return true;
+  };
+
+  const handleSquareTap = (sq: Square) => {
+    if (editMode) {
+      onEditSquare(sq);
+      return;
+    }
+    if (disabled) return;
+
+    setPendingPromotion(null);
+    const pieceAtSq = pieces.get(sq);
+    const turn = chess.turn();
+
+    // 1. If a piece is already selected and tapped square is a legal target -> move
+    if (selectedSquare && legalTargetsFromSelected.has(sq)) {
+      commitOrPromptPromotion(selectedSquare, sq);
+      return;
+    }
+
+    // 2. Tap on our own piece (current side-to-move) -> select/toggle
+    if (pieceAtSq && pieceAtSq[0] === turn) {
+      setSelectedSquare(selectedSquare === sq ? null : sq);
+      return;
+    }
+
+    // 3. Smart One-Tap Move: tapping an empty square or enemy piece immediately moves
+    //    if EXACTLY ONE legal piece (unique origin square) can reach `sq`!
+    if (smartOneTap) {
+      const reaching = legalMoves.filter((m) => m.to === sq);
+      const uniqueOrigins = new Set(reaching.map((m) => m.from));
+      if (uniqueOrigins.size === 1) {
+        const origin = reaching[0].from as Square;
+        commitOrPromptPromotion(origin, sq);
+        return;
+      }
+    }
+
+    setSelectedSquare(null);
+  };
+
+  const squareFromClientPoint = (clientX: number, clientY: number): Square | null => {
+    const el = boardRef.current;
+    if (!el) return null;
+    const rect = el.getBoundingClientRect();
+    const relX = clientX - rect.left;
+    const relY = clientY - rect.top;
+    if (relX < 0 || relY < 0 || relX > rect.width || relY > rect.height) return null;
+
+    const col = Math.min(7, Math.max(0, Math.floor((relX / rect.width) * 8)));
+    const row = Math.min(7, Math.max(0, Math.floor((relY / rect.height) * 8)));
+    const fileIdx = orientation === 'w' ? col : 7 - col;
+    const rankIdx = orientation === 'w' ? row : 7 - row;
+    return `${FILES[fileIdx]}${RANKS[rankIdx]}` as Square;
+  };
+
+  const handlePointerDown = (e: React.PointerEvent, sq: Square) => {
+    if (editMode) {
+      e.preventDefault();
+      onEditSquare(sq);
+      return;
+    }
+    if (disabled || e.button > 0) return;
+
+    const piece = pieces.get(sq);
+    const turn = chess.turn();
+
+    // Only initiate drag if pressing a piece belonging to side-to-move
+    if (piece && piece[0] === turn) {
+      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+      setDragState({
+        from: sq,
+        piece,
+        clientX: e.clientX,
+        clientY: e.clientY,
+        moved: false,
+      });
+    } else {
+      handleSquareTap(sq);
+    }
+  };
+
+  const handlePointerMove = (e: React.PointerEvent) => {
+    if (!dragState) return;
+    const moved =
+      dragState.moved ||
+      Math.hypot(e.clientX - dragState.clientX, e.clientY - dragState.clientY) > 6;
+    setDragState({
+      ...dragState,
+      clientX: e.clientX,
+      clientY: e.clientY,
+      moved,
+    });
+    if (moved && selectedSquare !== dragState.from) {
+      setSelectedSquare(dragState.from);
+    }
+  };
+
+  const handlePointerUp = (e: React.PointerEvent) => {
+    if (!dragState) return;
+    const currentDrag = dragState;
+    setDragState(null);
+
+    if (!currentDrag.moved) {
+      // Short press without drag -> treat as normal tap
+      handleSquareTap(currentDrag.from);
+      return;
+    }
+
+    const dropSq = squareFromClientPoint(e.clientX, e.clientY);
+    if (dropSq && dropSq !== currentDrag.from) {
+      if (!commitOrPromptPromotion(currentDrag.from, dropSq)) {
+        setSelectedSquare(null);
+      }
+    }
+  };
+
+  const orderedRanks = orientation === 'w' ? RANKS : [...RANKS].reverse();
+  const orderedFiles = orientation === 'w' ? FILES : [...FILES].reverse();
+
+  const primaryArrow =
+    suggestion && !editMode
+      ? renderArrowGeometry(suggestion.from, suggestion.to, orientation, 3.2)
+      : null;
+
+  const expectedReplyArrow =
+    suggestion?.expectedReply && !editMode
+      ? renderArrowGeometry(
+          suggestion.expectedReply.from,
+          suggestion.expectedReply.to,
+          orientation,
+          3.1
+        )
+      : null;
+
+  return (
+    <div
+      ref={boardRef}
+      className={`chess-board ${editMode ? 'is-edit-mode' : ''}`}
+      onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerUp}
+      onPointerCancel={() => setDragState(null)}
+      data-edit-brush={editMode ? editBrush : undefined}
+    >
+      <div className="chess-board__grid">
+        {orderedRanks.map((rank, rIdx) =>
+          orderedFiles.map((file, fIdx) => {
+            const sq = `${file}${rank}` as Square;
+            const isLight = (FILES.indexOf(file) + Number(rank)) % 2 === 1;
+            const piece = pieces.get(sq);
+            const isSelected = selectedSquare === sq;
+            const isLegalTarget = legalTargetsFromSelected.has(sq);
+            const isLastMove = lastMove?.from === sq || lastMove?.to === sq;
+            const isCheck = checkedKingSquare === sq;
+            const isDraggingOrigin = dragState?.moved && dragState.from === sq;
+            const isGhostTarget = ghostPiece?.square === sq;
+
+            return (
+              <div
+                key={sq}
+                className={[
+                  'board-sq',
+                  isLight ? 'is-light' : 'is-dark',
+                  isLastMove ? 'is-last-move' : '',
+                  isSelected ? 'is-selected' : '',
+                  isCheck ? 'is-check' : '',
+                  isLegalTarget ? 'is-legal' : '',
+                ]
+                  .filter(Boolean)
+                  .join(' ')}
+                onPointerDown={(e) => handlePointerDown(e, sq)}
+                data-square={sq}
+              >
+                {/* Rank & File coordinates on outer edges */}
+                {fIdx === 0 && (
+                  <span className="board-sq__coord board-sq__coord--rank">{rank}</span>
+                )}
+                {rIdx === 7 && (
+                  <span className="board-sq__coord board-sq__coord--file">{file}</span>
+                )}
+
+                {/* Legal target indicator */}
+                {isLegalTarget && !piece && <span className="board-sq__dot" />}
+                {isLegalTarget && piece && <span className="board-sq__ring" />}
+
+                {/* Subtle translucent ghost piece for suggested move */}
+                {isGhostTarget && ghostPiece && (
+                  <ChessPieceSvg
+                    code={ghostPiece.code}
+                    className="board-sq__ghost-piece"
+                    opacity={0.42}
+                  />
+                )}
+
+                {/* Actual piece */}
+                {piece && !isDraggingOrigin && (
+                  <ChessPieceSvg code={piece} className="board-sq__piece" />
+                )}
+              </div>
+            );
+          })
+        )}
+      </div>
+
+      {/* SVG Arrow Layer: Bold green move arrow + faint dashed gray expected reply arrow */}
+      <svg
+        className="chess-board__arrows"
+        viewBox="0 0 100 100"
+        preserveAspectRatio="none"
+        aria-hidden="true"
+      >
+        {expectedReplyArrow && (
+          <g className="arrow-expected-reply">
+            <line
+              x1={expectedReplyArrow.x1}
+              y1={expectedReplyArrow.y1}
+              x2={expectedReplyArrow.x2}
+              y2={expectedReplyArrow.y2}
+              stroke="#94a3b8"
+              strokeWidth="1.45"
+              strokeLinecap="round"
+              strokeDasharray="2.4 2.1"
+              opacity="0.62"
+            />
+            <polygon
+              points={expectedReplyArrow.headPoints}
+              fill="#94a3b8"
+              opacity="0.62"
+            />
+          </g>
+        )}
+
+        {primaryArrow && (
+          <g className="arrow-suggestion">
+            <line
+              x1={primaryArrow.x1}
+              y1={primaryArrow.y1}
+              x2={primaryArrow.x2}
+              y2={primaryArrow.y2}
+              stroke="#10b981"
+              strokeWidth="2.4"
+              strokeLinecap="round"
+              opacity="0.92"
+            />
+            <polygon
+              points={primaryArrow.headPoints}
+              fill="#10b981"
+              opacity="0.96"
+            />
+          </g>
+        )}
+      </svg>
+
+      {/* Dragged floating piece */}
+      {dragState?.moved && (
+        <div
+          className="chess-board__drag-ghost"
+          style={{
+            left: dragState.clientX,
+            top: dragState.clientY,
+          }}
+        >
+          <ChessPieceSvg code={dragState.piece} className="chess-board__drag-svg" />
+        </div>
+      )}
+
+      {/* Inline promotion picker when Auto-Queen is disabled */}
+      {pendingPromotion && (
+        <div
+          className="promotion-overlay"
+          onClick={() => setPendingPromotion(null)}
+        >
+          <div
+            className="promotion-picker"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="promotion-picker__title">Promote Pawn</div>
+            <div className="promotion-picker__row">
+              {(['q', 'r', 'b', 'n'] as const).map((promo) => (
+                <button
+                  key={promo}
+                  type="button"
+                  className="promotion-picker__btn"
+                  onClick={() => {
+                    onUserMove({
+                      from: pendingPromotion.from,
+                      to: pendingPromotion.to,
+                      promotion: promo,
+                    });
+                    setPendingPromotion(null);
+                  }}
+                >
+                  <ChessPieceSvg
+                    code={`${pendingPromotion.color}${promo.toUpperCase()}` as PieceCode}
+                    className="promotion-picker__piece"
+                  />
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

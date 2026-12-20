@@ -1,0 +1,286 @@
+import type { RelayBoardMessage } from './syncStateMachine';
+
+export type RelayConnectionState =
+  | 'disconnected'
+  | 'connecting'
+  | 'connected'
+  | 'reconnecting';
+
+export interface RelayClientCallbacks {
+  onStatusChange: (status: RelayConnectionState, detail?: string) => void;
+  onBoardUpdate: (msg: RelayBoardMessage) => void;
+}
+
+interface TauriWsInstance {
+  addListener(cb: (msg: { type: string; data?: unknown }) => void): () => void;
+  send(message: string): Promise<void>;
+  disconnect(): Promise<void>;
+}
+
+function isTauriRuntime(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+/**
+ * Cross-platform LAN WebSocket Relay Client:
+ * - Inside Tauri v2 (Windows .exe & Android .apk): uses `@tauri-apps/plugin-websocket`
+ *   (registered in src-tauri/src/lib.rs with `websocket:allow-connect` & `websocket:allow-send`).
+ * - Inside plain browser preview (`npm run dev`): falls back cleanly to standard `WebSocket`.
+ * - Exponential backoff reconnect (`1s -> 1.5s -> 2.25s -> 3s`, capped at `3s`) if the phone
+ *   screen sleeps or Wi-Fi briefly drops, plus immediate reconnect on window wake/online.
+ */
+export class RelayClient {
+  private url = '';
+  private desiredConnected = false;
+  private status: RelayConnectionState = 'disconnected';
+  private callbacks: RelayClientCallbacks;
+  private browserWs: WebSocket | null = null;
+  private tauriWs: TauriWsInstance | null = null;
+  private tauriUnlisten: (() => void) | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private backoffMs = 1000;
+  private readonly minBackoffMs = 1000;
+  private readonly maxBackoffMs = 3000;
+
+  constructor(callbacks: RelayClientCallbacks) {
+    this.callbacks = callbacks;
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', this.handleNetworkWake);
+      document.addEventListener('visibilitychange', this.handleVisibilityWake);
+    }
+  }
+
+  public getStatus(): RelayConnectionState {
+    return this.status;
+  }
+
+  public getUrl(): string {
+    return this.url;
+  }
+
+  public connect(rawUrl: string): void {
+    const normalized = this.normalizeUrl(rawUrl);
+    if (!normalized) {
+      this.setStatus('disconnected', 'Invalid WebSocket URL');
+      return;
+    }
+
+    this.disconnectInternal();
+    this.url = normalized;
+    this.desiredConnected = true;
+    this.backoffMs = this.minBackoffMs;
+    void this.openSocket();
+  }
+
+  public disconnect(): void {
+    this.desiredConnected = false;
+    this.disconnectInternal();
+    this.setStatus('disconnected');
+  }
+
+  public dispose(): void {
+    this.disconnect();
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('online', this.handleNetworkWake);
+      document.removeEventListener('visibilitychange', this.handleVisibilityWake);
+    }
+  }
+
+  private normalizeUrl(raw: string): string {
+    const trimmed = raw.trim();
+    if (!trimmed) return '';
+    if (trimmed.startsWith('ws://') || trimmed.startsWith('wss://')) {
+      return trimmed;
+    }
+    if (/^\d{1,3}(\.\d{1,3}){3}(:\d+)?$/.test(trimmed) || trimmed.startsWith('localhost')) {
+      return trimmed.includes(':') ? `ws://${trimmed}` : `ws://${trimmed}:8765`;
+    }
+    return `ws://${trimmed}`;
+  }
+
+  private setStatus(next: RelayConnectionState, detail?: string): void {
+    this.status = next;
+    this.callbacks.onStatusChange(next, detail);
+  }
+
+  private handleNetworkWake = (): void => {
+    if (this.desiredConnected && this.status !== 'connected') {
+      this.backoffMs = this.minBackoffMs;
+      this.clearReconnectTimer();
+      void this.openSocket();
+    }
+  };
+
+  private handleVisibilityWake = (): void => {
+    if (
+      typeof document !== 'undefined' &&
+      document.visibilityState === 'visible' &&
+      this.desiredConnected &&
+      this.status !== 'connected'
+    ) {
+      this.backoffMs = this.minBackoffMs;
+      this.clearReconnectTimer();
+      void this.openSocket();
+    }
+  };
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private disconnectInternal(): void {
+    this.clearReconnectTimer();
+
+    if (this.browserWs) {
+      const ws = this.browserWs;
+      this.browserWs = null;
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onclose = null;
+      ws.onerror = null;
+      try {
+        ws.close();
+      } catch {
+        // ignore
+      }
+    }
+
+    if (this.tauriUnlisten) {
+      try {
+        this.tauriUnlisten();
+      } catch {
+        // ignore
+      }
+      this.tauriUnlisten = null;
+    }
+
+    if (this.tauriWs) {
+      const tws = this.tauriWs;
+      this.tauriWs = null;
+      void tws.disconnect().catch(() => undefined);
+    }
+  }
+
+  private scheduleReconnect(reason?: string): void {
+    if (!this.desiredConnected) {
+      this.setStatus('disconnected');
+      return;
+    }
+    this.setStatus('reconnecting', reason ?? `Retrying in ${(this.backoffMs / 1000).toFixed(1)}s`);
+    this.clearReconnectTimer();
+
+    const waitMs = this.backoffMs;
+    this.backoffMs = Math.min(this.maxBackoffMs, Math.round(this.backoffMs * 1.5));
+    this.reconnectTimer = setTimeout(() => {
+      if (this.desiredConnected) {
+        void this.openSocket();
+      }
+    }, waitMs);
+  }
+
+  private handleIncomingText(rawText: string): void {
+    try {
+      const parsed = JSON.parse(rawText) as Partial<RelayBoardMessage>;
+      if (parsed && parsed.type === 'board_state' && typeof parsed.fen === 'string') {
+        this.callbacks.onBoardUpdate({
+          type: 'board_state',
+          fen: parsed.fen,
+          orientation:
+            parsed.orientation === 'white' || parsed.orientation === 'black'
+              ? parsed.orientation
+              : undefined,
+          timestamp: typeof parsed.timestamp === 'number' ? parsed.timestamp : Date.now(),
+          source: typeof parsed.source === 'string' ? parsed.source : undefined,
+        });
+      }
+    } catch {
+      // Ignore non-JSON or ping frames
+    }
+  }
+
+  private async openSocket(): Promise<void> {
+    if (!this.desiredConnected || !this.url) return;
+    this.setStatus(this.status === 'reconnecting' ? 'reconnecting' : 'connecting');
+
+    if (isTauriRuntime()) {
+      await this.openTauriSocket();
+    } else {
+      this.openBrowserSocket();
+    }
+  }
+
+  private async openTauriSocket(): Promise<void> {
+    try {
+      const mod = await import('@tauri-apps/plugin-websocket');
+      const WebSocketPlugin = mod.default;
+      const ws = (await WebSocketPlugin.connect(this.url)) as unknown as TauriWsInstance;
+
+      if (!this.desiredConnected) {
+        await ws.disconnect().catch(() => undefined);
+        return;
+      }
+
+      this.tauriWs = ws;
+      this.backoffMs = this.minBackoffMs;
+      this.setStatus('connected', this.url);
+
+      // Identify ourselves as a read-only RyanEngine companion listener
+      void ws
+        .send(JSON.stringify({ type: 'hello', role: 'companion', client: 'ryanengine' }))
+        .catch(() => undefined);
+
+      this.tauriUnlisten = ws.addListener((msg) => {
+        if (msg.type === 'Text' && typeof msg.data === 'string') {
+          this.handleIncomingText(msg.data);
+        } else if (msg.type === 'Close') {
+          this.disconnectInternal();
+          this.scheduleReconnect('Relay closed');
+        }
+      });
+    } catch (err) {
+      this.disconnectInternal();
+      this.scheduleReconnect(
+        err instanceof Error ? err.message : 'Unable to reach PC relay'
+      );
+    }
+  }
+
+  private openBrowserSocket(): void {
+    try {
+      const ws = new WebSocket(this.url);
+      this.browserWs = ws;
+
+      ws.onopen = () => {
+        if (this.browserWs !== ws) return;
+        this.backoffMs = this.minBackoffMs;
+        this.setStatus('connected', this.url);
+        try {
+          ws.send(JSON.stringify({ type: 'hello', role: 'companion', client: 'ryanengine' }));
+        } catch {
+          // ignore
+        }
+      };
+
+      ws.onmessage = (event) => {
+        if (typeof event.data === 'string') {
+          this.handleIncomingText(event.data);
+        }
+      };
+
+      ws.onerror = () => {
+        // Error will be followed by onclose
+      };
+
+      ws.onclose = () => {
+        if (this.browserWs !== ws) return;
+        this.browserWs = null;
+        this.scheduleReconnect('Connection lost');
+      };
+    } catch (err) {
+      this.scheduleReconnect(err instanceof Error ? err.message : 'WebSocket error');
+    }
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "name": "ryanengine-relay-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Silent local LAN WebSocket relay for RyanEngine (read-only FEN & orientation broadcast)",
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "dependencies": {
+    "qrcode-terminal": "^0.12.0",
+    "ws": "^8.23.4"
+  }
+}

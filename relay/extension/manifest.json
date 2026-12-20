@@ -1,0 +1,34 @@
+{
+  "manifest_version": 3,
+  "name": "RyanEngine Read-Only Board Relay",
+  "version": "1.0.0",
+  "description": "Strictly read-only passive MutationObserver that relays local chessboard FEN and orientation to ws://localhost:8765. Zero UI, zero DOM injection, zero automation.",
+  "permissions": [],
+  "host_permissions": [
+    "ws://localhost:8765/*",
+    "http://localhost/*",
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "file:///*test-board/*",
+        "http://localhost/*",
+        "http://127.0.0.1/*",
+        "https://*/*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "world": "ISOLATED"
+    }
+  ],
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "ryanengine-readonly-relay@local",
+      "strict_min_version": "121.0"
+    }
+  }
+}

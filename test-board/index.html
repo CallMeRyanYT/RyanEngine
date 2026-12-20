@@ -1,0 +1,426 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>RyanEngine — Offline End-to-End Test Board</title>
+    <style>
+      :root {
+        --bg: #0b1120;
+        --panel: #111827;
+        --card: #1e293b;
+        --border: rgba(148, 163, 184, 0.22);
+        --text: #f8fafc;
+        --muted: #94a3b8;
+        --emerald: #10b981;
+        --light: #cbd5e1;
+        --dark: #475569;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        background: var(--bg);
+        color: var(--text);
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 20px;
+      }
+      .layout {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 24px;
+        align-items: flex-start;
+        justify-content: center;
+        max-width: 960px;
+        width: 100%;
+      }
+      #test-chessboard {
+        display: grid;
+        grid-template-columns: repeat(8, 1fr);
+        grid-template-rows: repeat(8, 1fr);
+        width: min(500px, 92vw);
+        aspect-ratio: 1 / 1;
+        border-radius: 10px;
+        overflow: hidden;
+        border: 2px solid var(--border);
+        user-select: none;
+      }
+      .sq {
+        position: relative;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        font-size: clamp(28px, 6vw, 44px);
+        cursor: pointer;
+      }
+      .sq.light { background: var(--light); color: #0f172a; }
+      .sq.dark { background: var(--dark); color: #0f172a; }
+      .sq.selected { box-shadow: inset 0 0 0 4px var(--emerald); }
+      .sq.last-move { filter: brightness(1.12); box-shadow: inset 0 0 0 3px #84cc16; }
+      .coord {
+        position: absolute;
+        font-size: 10px;
+        font-weight: 700;
+        opacity: 0.65;
+        pointer-events: none;
+      }
+      .coord.rank { top: 2px; left: 3px; }
+      .coord.file { bottom: 2px; right: 4px; }
+      .panel {
+        width: min(360px, 92vw);
+        background: var(--panel);
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        padding: 18px;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+      h1 { margin: 0; font-size: 18px; }
+      p { margin: 0; font-size: 13px; color: var(--muted); line-height: 1.45; }
+      .row { display: flex; gap: 8px; flex-wrap: wrap; }
+      button {
+        padding: 9px 12px;
+        border-radius: 8px;
+        border: 1px solid var(--border);
+        background: var(--card);
+        color: var(--text);
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      button:hover { background: #29364a; }
+      button.primary { background: var(--emerald); color: #042016; border-color: transparent; }
+      textarea {
+        width: 100%;
+        background: var(--bg);
+        color: var(--text);
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        padding: 8px;
+        font-family: ui-monospace, Consolas, monospace;
+        font-size: 11.5px;
+      }
+      .badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 4px 10px;
+        border-radius: 999px;
+        font-size: 12px;
+        font-weight: 600;
+        background: var(--card);
+        color: var(--muted);
+      }
+      .badge.ok { color: #34d399; background: rgba(16, 185, 129, 0.16); }
+    </style>
+  </head>
+  <body>
+    <div class="layout">
+      <div
+        id="test-chessboard"
+        data-fen="rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+        data-orientation="white"
+      ></div>
+
+      <div class="panel">
+        <h1>RyanEngine Offline Test Board</h1>
+        <p>
+          100% offline chessboard exposing live <code>data-fen</code> and
+          <code>data-orientation</code> attributes so you can test the unpacked
+          <code>relay/extension</code> + <code>relay/server</code> + RyanEngine phone/desktop sync
+          end-to-end.
+        </p>
+
+        <div class="row">
+          <button id="btn-new" class="primary">New Game</button>
+          <button id="btn-flip">Flip Orientation</button>
+          <button id="btn-blunder">Load Free-Queen Puzzle</button>
+        </div>
+
+        <div>
+          <label for="fen-box" style="font-size:12px;color:#94a3b8;display:block;margin-bottom:4px;">
+            Current FEN (observed passively by relay/extension)
+          </label>
+          <textarea id="fen-box" rows="2"></textarea>
+          <div class="row" style="margin-top:6px;">
+            <button id="btn-load-fen">Apply FEN</button>
+          </div>
+        </div>
+
+        <hr style="border:none;border-top:1px solid var(--border);margin:2px 0;" />
+
+        <div>
+          <div class="row" style="align-items:center;justify-content:space-between;">
+            <span id="direct-status" class="badge">Direct WS Test: Off</span>
+            <button id="btn-direct-ws">Connect ws://localhost:8765</button>
+          </div>
+          <p style="margin-top:6px;font-size:11.5px;">
+            Leave Direct WS Off when testing through the unpacked browser extension. Turn On if you
+            want to test <code>relay/server</code> without loading the extension first.
+          </p>
+        </div>
+      </div>
+    </div>
+
+    <script>
+      (() => {
+        const START_FEN = 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1';
+        // Classic hanging queen test position (White to move, Nxd5 wins the black queen!)
+        const BLUNDER_FEN = 'rnb1kbnr/ppp2ppp/4p3/3q4/3P4/2N5/PPP2PPP/R1BQKBNR w KQkq - 0 5';
+        const GLYPHS = {
+          K: '♔', Q: '♕', R: '♖', B: '♗', N: '♘', P: '♙',
+          k: '♚', q: '♛', r: '♜', b: '♝', n: '♞', p: '♟',
+        };
+        const FILES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'];
+
+        const boardEl = document.getElementById('test-chessboard');
+        const fenBox = document.getElementById('fen-box');
+        const directStatus = document.getElementById('direct-status');
+        const btnDirectWs = document.getElementById('btn-direct-ws');
+
+        let grid = [];
+        let turn = 'w';
+        let castling = 'KQkq';
+        let ep = '-';
+        let halfmove = 0;
+        let fullmove = 1;
+        let orientation = 'white';
+        let selected = null;
+        let lastMove = null;
+        let directWs = null;
+
+        function parseFen(fen) {
+          const parts = fen.trim().split(/\s+/);
+          const rows = parts[0].split('/');
+          if (rows.length !== 8) throw new Error('Invalid FEN');
+          const next = Array.from({ length: 8 }, () => new Array(8).fill(null));
+          for (let r = 0; r < 8; r++) {
+            let f = 0;
+            for (const ch of rows[r]) {
+              if (ch >= '1' && ch <= '8') {
+                f += Number(ch);
+              } else {
+                next[r][f] = ch;
+                f += 1;
+              }
+            }
+          }
+          grid = next;
+          turn = parts[1] === 'b' ? 'b' : 'w';
+          castling = parts[2] || '-';
+          ep = parts[3] || '-';
+          halfmove = Number(parts[4] || 0);
+          fullmove = Number(parts[5] || 1);
+          selected = null;
+          lastMove = null;
+          syncAndRender();
+        }
+
+        function toFen() {
+          const rows = [];
+          for (let r = 0; r < 8; r++) {
+            let empty = 0;
+            let s = '';
+            for (let f = 0; f < 8; f++) {
+              const p = grid[r][f];
+              if (!p) empty += 1;
+              else {
+                if (empty) { s += empty; empty = 0; }
+                s += p;
+              }
+            }
+            if (empty) s += empty;
+            rows.push(s);
+          }
+          return `${rows.join('/')} ${turn} ${castling || '-'} ${ep} ${halfmove} ${fullmove}`;
+        }
+
+        function isWhitePiece(p) { return p && p === p.toUpperCase(); }
+
+        function applyMove(r1, f1, r2, f2) {
+          const piece = grid[r1][f1];
+          if (!piece) return;
+          const movingWhite = isWhitePiece(piece);
+          if ((turn === 'w') !== movingWhite) return;
+
+          const target = grid[r2][f2];
+          if (target && isWhitePiece(target) === movingWhite) return;
+
+          // Castling rook shift
+          if (piece.toLowerCase() === 'k' && Math.abs(f2 - f1) === 2) {
+            if (f2 === 6) {
+              grid[r1][5] = grid[r1][7];
+              grid[r1][7] = null;
+            } else if (f2 === 2) {
+              grid[r1][3] = grid[r1][0];
+              grid[r1][0] = null;
+            }
+          }
+
+          // En passant capture
+          if (piece.toLowerCase() === 'p' && f1 !== f2 && !target) {
+            grid[r1][f2] = null;
+          }
+
+          grid[r2][f2] = piece;
+          grid[r1][f1] = null;
+
+          // Auto-queen promotion
+          if (piece === 'P' && r2 === 0) grid[r2][f2] = 'Q';
+          if (piece === 'p' && r2 === 7) grid[r2][f2] = 'q';
+
+          // Update castling flags
+          if (piece === 'K') castling = castling.replace(/[KQ]/g, '');
+          if (piece === 'k') castling = castling.replace(/[kq]/g, '');
+          if (r1 === 7 && f1 === 7) castling = castling.replace('K', '');
+          if (r1 === 7 && f1 === 0) castling = castling.replace('Q', '');
+          if (r1 === 0 && f1 === 7) castling = castling.replace('k', '');
+          if (r1 === 0 && f1 === 0) castling = castling.replace('q', '');
+          if (!castling) castling = '-';
+
+          // En passant square
+          if (piece.toLowerCase() === 'p' && Math.abs(r2 - r1) === 2) {
+            const epRank = 8 - Math.round((r1 + r2) / 2);
+            ep = `${FILES[f1]}${epRank}`;
+          } else {
+            ep = '-';
+          }
+
+          halfmove = piece.toLowerCase() === 'p' || target ? 0 : halfmove + 1;
+          if (turn === 'b') fullmove += 1;
+          turn = turn === 'w' ? 'b' : 'w';
+          lastMove = { r1, f1, r2, f2 };
+          selected = null;
+          syncAndRender();
+        }
+
+        function syncAndRender() {
+          const fen = toFen();
+          boardEl.setAttribute('data-fen', fen);
+          boardEl.setAttribute('data-orientation', orientation);
+          fenBox.value = fen;
+
+          if (directWs && directWs.readyState === WebSocket.OPEN) {
+            directWs.send(
+              JSON.stringify({
+                type: 'board_state',
+                fen,
+                orientation,
+                timestamp: Date.now(),
+                source: 'test-board-direct',
+              })
+            );
+          }
+
+          boardEl.innerHTML = '';
+          const rows = orientation === 'white' ? [0,1,2,3,4,5,6,7] : [7,6,5,4,3,2,1,0];
+          const cols = orientation === 'white' ? [0,1,2,3,4,5,6,7] : [7,6,5,4,3,2,1,0];
+
+          rows.forEach((r, visualR) => {
+            cols.forEach((f, visualF) => {
+              const sq = document.createElement('div');
+              const isLight = (r + f) % 2 === 0;
+              sq.className = `sq ${isLight ? 'light' : 'dark'}`;
+              if (selected && selected.r === r && selected.f === f) sq.classList.add('selected');
+              if (
+                lastMove &&
+                ((lastMove.r1 === r && lastMove.f1 === f) ||
+                  (lastMove.r2 === r && lastMove.f2 === f))
+              ) {
+                sq.classList.add('last-move');
+              }
+
+              if (visualF === 0) {
+                const c = document.createElement('span');
+                c.className = 'coord rank';
+                c.textContent = String(8 - r);
+                sq.appendChild(c);
+              }
+              if (visualR === 7) {
+                const c = document.createElement('span');
+                c.className = 'coord file';
+                c.textContent = FILES[f];
+                sq.appendChild(c);
+              }
+
+              const piece = grid[r][f];
+              if (piece) {
+                const span = document.createElement('span');
+                span.textContent = GLYPHS[piece] || piece;
+                sq.appendChild(span);
+              }
+
+              sq.addEventListener('click', () => {
+                if (selected) {
+                  if (selected.r === r && selected.f === f) {
+                    selected = null;
+                    syncAndRender();
+                    return;
+                  }
+                  const target = grid[r][f];
+                  const movingWhite = turn === 'w';
+                  if (target && isWhitePiece(target) === movingWhite) {
+                    selected = { r, f };
+                    syncAndRender();
+                    return;
+                  }
+                  applyMove(selected.r, selected.f, r, f);
+                } else if (piece && isWhitePiece(piece) === (turn === 'w')) {
+                  selected = { r, f };
+                  syncAndRender();
+                }
+              });
+
+              boardEl.appendChild(sq);
+            });
+          });
+        }
+
+        document.getElementById('btn-new').addEventListener('click', () => parseFen(START_FEN));
+        document.getElementById('btn-blunder').addEventListener('click', () => parseFen(BLUNDER_FEN));
+        document.getElementById('btn-flip').addEventListener('click', () => {
+          orientation = orientation === 'white' ? 'black' : 'white';
+          syncAndRender();
+        });
+        document.getElementById('btn-load-fen').addEventListener('click', () => {
+          try { parseFen(fenBox.value); } catch (e) { alert(e.message); }
+        });
+
+        btnDirectWs.addEventListener('click', () => {
+          if (directWs) {
+            directWs.close();
+            directWs = null;
+            directStatus.textContent = 'Direct WS Test: Off';
+            directStatus.className = 'badge';
+            btnDirectWs.textContent = 'Connect ws://localhost:8765';
+            return;
+          }
+          const ws = new WebSocket('ws://localhost:8765');
+          ws.onopen = () => {
+            directWs = ws;
+            directStatus.textContent = 'Direct WS: Connected';
+            directStatus.className = 'badge ok';
+            btnDirectWs.textContent = 'Disconnect Direct WS';
+            ws.send(JSON.stringify({ type: 'hello', role: 'observer', client: 'test-board' }));
+            syncAndRender();
+          };
+          ws.onclose = () => {
+            directWs = null;
+            directStatus.textContent = 'Direct WS Test: Off';
+            directStatus.className = 'badge';
+            btnDirectWs.textContent = 'Connect ws://localhost:8765';
+          };
+          ws.onerror = () => {
+            directStatus.textContent = 'Direct WS: Relay not running';
+          };
+        });
+
+        parseFen(START_FEN);
+      })();
+    </script>
+  </body>
+</html>

@@ -1,0 +1,22 @@
+# Dependencies
+node_modules/
+relay/server/node_modules/
+
+# Build outputs
+dist/
+dist-ssr/
+src-tauri/target/
+src-tauri/gen/
+
+# Copied runtime WASM assets (re-generated on npm install / copy-assets)
+public/engines/stockfish/
+public/engines/ort/
+
+# Large model weights (placed manually by user per README.md)
+public/models/*.onnx
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+*.local
+*.log
