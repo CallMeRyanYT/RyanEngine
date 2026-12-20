@@ -90,8 +90,10 @@ export class RyanEngineController {
   /**
    * Run the full 4-Stage pipeline for `rawFen`:
    * - Stage 1: Human Opening Book (plies 1–10, 0ms instant hit; exits immediately on off-book moves)
-   * - Stage 2: Maia-2 Elo-conditioned Policy (SelfElo, OppoElo)
-   * - Stage 3: Stockfish Tactical Guardrail, Sub-1000 Punisher & Human-Weighted Best Selection
+   * - Stage 2: Stockfish-First Safe Pool (MultiPV 6 normal / MultiPV 5 scramble, strictly moverCp)
+   *            in parallel with Maia-2 Elo-conditioned Policy (SelfElo, OppoElo)
+   * - Stage 3: Hard Blunder Veto (cpDrop <= maxCpDrop) -> Maia Human Ranking inside safe pool
+   *            (or Stockfish MultiPV Human-Gap Sampling if Maia ONNX is unavailable)
    * - Stage 4: Cognitive Pacing Model (log-normal + inverted U-curve + AR(1) + entropy)
    */
   public async suggestMove(
@@ -122,6 +124,7 @@ export class RyanEngineController {
 
     const turn = getTurnFromFen(cleanedFen);
     const ply = getPlyFromFen(cleanedFen);
+    // ONLY used to convert side-to-move `moverCp` to UI Eval Bar `whiteCp`!
     const signToWhite = turn === 'w' ? 1 : -1;
 
     try {
@@ -150,6 +153,9 @@ export class RyanEngineController {
             remainingSeconds: options.remainingSeconds,
           });
 
+          const evalWhiteCp = 15;
+          const evalMoverCp = evalWhiteCp * signToWhite;
+
           return {
             fen: cleanedFen,
             uci: bookHit.uci,
@@ -157,7 +163,9 @@ export class RyanEngineController {
             from,
             to,
             promotion,
-            evalWhiteCp: 15,
+            evalMoverCp,
+            evalMoverMate: null,
+            evalWhiteCp,
             evalWhiteMate: null,
             cpl: 0,
             maiaProb: bookHit.probability,
@@ -171,13 +179,14 @@ export class RyanEngineController {
         }
       }
 
-      // --- STAGE 2 & STAGE 3 PARALLEL BUDGET ---
-      // Normal 5+0 Blitz: Maia-2 (~40–80ms) + Stockfish movetime 220ms (MultiPV 5) -> ~300ms
-      // Low-Time Scramble (<45s): Maia-2 + Stockfish movetime 60ms (MultiPV 3) -> <120ms
+      // --- STAGE 2: Parallel Stockfish MultiPV (Mover-Perspective) + Maia-2 Policy ---
+      // Normal 5+0 Blitz: Stockfish movetime 220ms (MultiPV 6) + Maia-2 (~40–80ms) -> ~300ms
+      // Low-Time Scramble (<45s): Stockfish movetime 60ms (MultiPV 5) + Maia-2 -> <120ms
       const movetimeMs = config.lowTimeMode ? 60 : 220;
-      const multiPv = config.lowTimeMode ? 3 : 5;
+      const multiPv = Math.min(legalMoves.length, config.lowTimeMode ? 5 : 6);
 
-      const needStockfish = config.mode !== 'pure-maia';
+      // Even if user chose pure-maia, if Maia ONNX is missing we MUST run Stockfish
+      const needStockfish = config.mode !== 'pure-maia' || this.policyModel.isFallback;
 
       const policyPromise: Promise<HumanPolicyResult> = this.policyModel.predict(
         cleanedFen,
@@ -199,44 +208,57 @@ export class RyanEngineController {
         return null;
       }
 
-      // --- STAGE 3: Selection ---
+      // If policy unexpectedly fell back during predict while Pure Maia skipped Stockfish, run Stockfish now!
+      let finalUci = uci;
+      if (policy.isFallback && !finalUci) {
+        finalUci = await this.uciEngine.analyze(cleanedFen, {
+          movetimeMs,
+          multiPv,
+          signal: jobAbort.signal,
+        });
+        if (jobAbort.signal.aborted) {
+          return null;
+        }
+      }
+
+      // --- STAGE 3: Stockfish-First Safe Pool + Hard Blunder Veto + Maia Human Ranking ---
       const selected = selectMove({
         fen: cleanedFen,
         config,
         policy,
-        uci,
+        uci: finalUci,
         rng: options.rng,
       });
 
       const { from, to, promotion } = uciToParts(selected.uci);
 
-      // Compute opponent's single most likely human reply via Maia-2 (swapped Elos)
+      // Compute opponent's single most likely human reply via real Maia-2 (swapped Elos)
       let expectedReply: EngineSuggestion['expectedReply'] = null;
-      try {
-        const afterChess = new Chess(cleanedFen);
-        const applied = afterChess.move({ from, to, promotion });
-        if (applied && !afterChess.isGameOver() && !jobAbort.signal.aborted) {
-          const replyFen = afterChess.fen();
-          // Fast check if reply is already covered in the opening book, else query Maia-2
-          const replyPred = await this.policyModel.predict(
-            replyFen,
-            config.oppoElo,
-            config.selfElo
-          );
-          if (!jobAbort.signal.aborted && replyPred.moves.length > 0) {
-            const topReply = replyPred.moves[0];
-            expectedReply = {
-              uci: topReply.uci,
-              san: topReply.san,
-              from: topReply.uci.slice(0, 2),
-              to: topReply.uci.slice(2, 4),
-              probability: topReply.probability,
-            };
+      if (!policy.isFallback) {
+        try {
+          const afterChess = new Chess(cleanedFen);
+          const applied = afterChess.move({ from, to, promotion });
+          if (applied && !afterChess.isGameOver() && !jobAbort.signal.aborted) {
+            const replyFen = afterChess.fen();
+            const replyPred = await this.policyModel.predict(
+              replyFen,
+              config.oppoElo,
+              config.selfElo
+            );
+            if (!jobAbort.signal.aborted && !replyPred.isFallback && replyPred.moves.length > 0) {
+              const topReply = replyPred.moves[0];
+              expectedReply = {
+                uci: topReply.uci,
+                san: topReply.san,
+                from: topReply.uci.slice(0, 2),
+                to: topReply.uci.slice(2, 4),
+                probability: topReply.probability,
+              };
+            }
           }
+        } catch {
+          expectedReply = null;
         }
-      } catch {
-        // Expected reply ghost arrow is optional; ignore non-critical errors
-        expectedReply = null;
       }
 
       if (jobAbort.signal.aborted) {
@@ -244,8 +266,15 @@ export class RyanEngineController {
       }
 
       // --- STAGE 4: Cognitive Pacing Model ---
-      const entropyBits = computePolicyEntropy(policy.moves);
-      const topMaiaProb = policy.moves[0]?.probability ?? selected.maiaProb;
+      const entropyBits = policy.isFallback
+        ? computePolicyEntropy(
+            selected.topCandidates.map((c) => ({ probability: c.weight }))
+          )
+        : computePolicyEntropy(policy.moves);
+      const topMaiaProb = policy.isFallback
+        ? selected.topCandidates[0]?.weight ?? 0.5
+        : policy.moves[0]?.probability ?? selected.maiaProb;
+
       const chosenMoveObj = legalMoves.find(
         (m) => m.from + m.to + (m.promotion ?? '') === selected.uci
       );
@@ -268,7 +297,12 @@ export class RyanEngineController {
         remainingSeconds: options.remainingSeconds,
       });
 
-      const evalWhiteCp = Math.round(selected.bestCp * signToWhite);
+      // Strict separation:
+      // - evalMoverCp: ALWAYS positive for whoever is to move (used for engine logic & verification)
+      // - evalWhiteCp: ONLY multiplied by -1 when turn === 'b' for the UI Eval Bar!
+      const evalMoverCp = Math.round(selected.bestMoverCp);
+      const evalMoverMate = selected.bestMate;
+      const evalWhiteCp = Math.round(selected.bestMoverCp * signToWhite);
       const evalWhiteMate =
         selected.bestMate !== null ? selected.bestMate * signToWhite : null;
 
@@ -279,6 +313,8 @@ export class RyanEngineController {
         from,
         to,
         promotion,
+        evalMoverCp,
+        evalMoverMate,
         evalWhiteCp,
         evalWhiteMate,
         cpl: Math.round(selected.cpl),

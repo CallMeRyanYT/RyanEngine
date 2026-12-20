@@ -116,7 +116,8 @@ export function lookupOpeningBook(
     uci: e.uci,
     san: e.san,
     maiaProb: probabilities[idx] ?? 0,
-    cp: 15, // Standard equal book opening baseline
+    moverCp: 15, // Standard equal book opening baseline (mover perspective)
+    cpDrop: 0,
     mate: null,
     weight: probabilities[idx] ?? 0,
   }));

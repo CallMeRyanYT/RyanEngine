@@ -64,7 +64,8 @@ export const SuggestionPill: React.FC<SuggestionPillProps> = ({
     }
     if (
       suggestion?.reason === 'punisher-mate' ||
-      suggestion?.reason === 'punisher-blunder'
+      suggestion?.reason === 'punisher-blunder' ||
+      suggestion?.reason === 'blunder-guard-fallback'
     ) {
       return <ShieldCheck size={15} className="pace-ring__icon" />;
     }
@@ -82,10 +83,13 @@ export const SuggestionPill: React.FC<SuggestionPillProps> = ({
     subText = 'Start New Game below';
   } else if (thinking) {
     primaryText = lowTimeMode ? 'Scramble scan...' : 'Thinking...';
-    subText = lowTimeMode ? '<120ms budget' : 'Maia-2 + Stockfish';
+    subText = lowTimeMode ? '<120ms budget' : 'Stockfish + Maia-2';
   } else if (suggestion) {
     const humanPct = Math.round(suggestion.maiaProb * 100);
-    primaryText = `Play ${suggestion.san} · Human ${humanPct}%`;
+    primaryText =
+      suggestion.reason === 'sf-human-fallback'
+        ? `Play ${suggestion.san} · SF-Human`
+        : `Play ${suggestion.san} · Human ${humanPct}%`;
     const paceSec = (suggestion.timing.targetMs / 1000).toFixed(1);
     const tag =
       suggestion.reason === 'book'
@@ -94,6 +98,10 @@ export const SuggestionPill: React.FC<SuggestionPillProps> = ({
         ? 'Mate Punish'
         : suggestion.reason === 'punisher-blunder'
         ? 'Punish Blunder'
+        : suggestion.reason === 'blunder-guard-fallback'
+        ? 'Blunder Guard'
+        : suggestion.reason === 'sf-human-fallback'
+        ? 'SF-Human Fallback'
         : suggestion.reason === 'low-time-practical'
         ? 'Blitz Practical'
         : suggestion.reason === 'pure-maia'

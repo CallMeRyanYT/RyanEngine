@@ -1,6 +1,8 @@
 import { Chess } from 'chess.js';
 import {
   createMaia,
+  encodePosition,
+  mirrorUci,
   type Maia,
   type SessionLike,
   type TensorConstructor,
@@ -15,14 +17,61 @@ export interface Maia2PolicyOptions {
 }
 
 /**
+ * Verify Black-to-move board mirroring parity for a FEN:
+ * - When `turn === 'b'`, `encodePosition` flips ranks (1<->8), swaps piece colors,
+ *   and sets side-to-move plane (12) to all 1s.
+ * - `mirrorUci(mirrorUci(uci)) === uci` for every legal move.
+ */
+export function verifyBlackMirroringInvariants(rawFen: string): {
+  mirrored: boolean;
+  legalMoveCount: number;
+  allMovesRoundTrip: boolean;
+} {
+  const cleanedFen = sanitizeFenForMaia(rawFen);
+  const chess = new Chess(cleanedFen);
+  const turn = chess.turn();
+  const encoded = encodePosition(cleanedFen);
+  const expectedMirrored = turn === 'b';
+
+  if (encoded.mirrored !== expectedMirrored) {
+    throw new Error(
+      `Maia-2 mirroring mismatch for turn=${turn}: expected mirrored=${expectedMirrored}, got ${encoded.mirrored}`
+    );
+  }
+
+  // Channel 12 (side-to-move plane) must always be all 1s after mirroring
+  for (let sq = 0; sq < 64; sq++) {
+    if (encoded.planes[12 * 64 + sq] !== 1) {
+      throw new Error('Maia-2 side-to-move plane invariant failed');
+    }
+  }
+
+  const legal = chess.moves({ verbose: true });
+  let allMovesRoundTrip = true;
+  for (const m of legal) {
+    const uci = m.from + m.to + (m.promotion ?? '');
+    if (mirrorUci(mirrorUci(uci)) !== uci) {
+      allMovesRoundTrip = false;
+      break;
+    }
+  }
+
+  return {
+    mirrored: encoded.mirrored,
+    legalMoveCount: legal.length,
+    allMovesRoundTrip,
+  };
+}
+
+/**
  * Concrete IHumanPolicyModel backed by @indiefoundry/maia2-onnx.
  *
  * Works identically with:
  * - onnxruntime-web (single-threaded WASM inside Browser/Tauri Web Worker)
  * - onnxruntime-node (inside a standalone Node.js Lichess/Chess.com bot)
  *
- * All Black-to-move mirroring is performed cleanly by @indiefoundry/maia2-onnx's
- * encodePosition/decodeMoves, while we pre-clean castling & en-passant FEN via chess.js.
+ * Pre-cleans castling & en-passant FEN via chess.js, verifies Black-to-move
+ * mirroring, and asserts every returned Maia move is legal in the original FEN.
  */
 export class Maia2OnnxPolicyModel implements IHumanPolicyModel {
   public readonly name: string;
@@ -56,14 +105,29 @@ export class Maia2OnnxPolicyModel implements IHumanPolicyModel {
   ): Promise<HumanPolicyResult> {
     const start = Date.now();
     const cleanedFen = sanitizeFenForMaia(rawFen);
+
+    // Build ground-truth legal move map from original (un-mirrored) FEN
+    const chess = new Chess(cleanedFen);
+    const legalUcis = new Set(
+      chess.moves({ verbose: true }).map((m) => m.from + m.to + (m.promotion ?? ''))
+    );
+
     const pred = await this.maia.predict(cleanedFen, selfElo, oppoElo);
     this.ready = true;
 
-    const moves: PolicyMove[] = pred.moves.map((m) => ({
-      uci: m.uci,
-      san: m.san,
-      probability: m.p,
-    }));
+    const moves: PolicyMove[] = [];
+    for (const m of pred.moves) {
+      if (!legalUcis.has(m.uci)) {
+        throw new Error(
+          `Maia-2 mirroring/legality error: returned illegal move "${m.uci}" for FEN "${cleanedFen}"`
+        );
+      }
+      moves.push({
+        uci: m.uci,
+        san: m.san,
+        probability: m.p,
+      });
+    }
 
     return {
       moves,
@@ -75,25 +139,23 @@ export class Maia2OnnxPolicyModel implements IHumanPolicyModel {
   }
 }
 
-const PIECE_VALUE: Record<string, number> = {
-  p: 1,
-  n: 3,
-  b: 3.1,
-  r: 5,
-  q: 9,
-  k: 0,
-};
-
-const CENTER_SQUARES = new Set(['d4', 'e4', 'd5', 'e5']);
-const EXTENDED_CENTER = new Set(['c3', 'd3', 'e3', 'f3', 'c4', 'f4', 'c5', 'f5', 'c6', 'd6', 'e6', 'f6']);
-
 /**
- * Lightweight deterministic fallback policy used ONLY when `public/models/maia2_int8_fp16.onnx`
- * has not yet been placed by the user. Clearly flagged `isFallback: true` in UI and telemetry.
+ * Explicit sentinel policy model used ONLY when `maia2_int8_fp16.onnx` (or `maia2-rapid.fp16.onnx`)
+ * is missing or failed to load.
+ *
+ * NEVER invents junk check/capture probabilities or random moves!
+ * Returns an empty move list with `isFallback: true` so `selectMove()` strictly runs
+ * Stockfish MultiPV Human-Gap Sampling inside the `cpDrop <= maxCpDrop` safe pool.
  */
-export class HeuristicFallbackPolicyModel implements IHumanPolicyModel {
-  public readonly name = 'Heuristic Fallback (Maia-2 ONNX missing)';
+export class UnavailablePolicyModel implements IHumanPolicyModel {
+  public readonly name = 'Maia Missing · SF-Human';
   public readonly isFallback = true;
+  public readonly warning: string;
+
+  constructor(warning?: string) {
+    this.warning =
+      warning ?? 'Maia-2 ONNX missing — running Stockfish-only fallback';
+  }
 
   public isReady(): boolean {
     return true;
@@ -104,68 +166,17 @@ export class HeuristicFallbackPolicyModel implements IHumanPolicyModel {
   }
 
   public async predict(
-    rawFen: string,
-    selfElo: number,
+    _rawFen: string,
+    _selfElo: number,
     _oppoElo: number
   ): Promise<HumanPolicyResult> {
-    const start = Date.now();
-    const cleanedFen = sanitizeFenForMaia(rawFen);
-    const chess = new Chess(cleanedFen);
-    const legal = chess.moves({ verbose: true });
-    if (legal.length === 0) {
-      return {
-        moves: [],
-        winProbability: 0.5,
-        modelName: this.name,
-        isFallback: true,
-        inferenceMs: Date.now() - start,
-      };
-    }
-
-    const eloScale = Math.max(0.6, Math.min(1.3, selfElo / 1600));
-    const scored = legal.map((m) => {
-      let logit = 0.0;
-      if (m.san.includes('#')) logit += 6.0;
-      if (m.san.includes('+')) logit += 0.55;
-      if (m.flags.includes('k') || m.flags.includes('q')) logit += 1.25; // Castling
-      if (m.captured) {
-        const gain = (PIECE_VALUE[m.captured] ?? 1) - (PIECE_VALUE[m.piece] ?? 1) * 0.45;
-        logit += 0.9 + Math.max(-0.5, gain * 0.45);
-      }
-      if (m.promotion === 'q') logit += 3.5;
-      if (CENTER_SQUARES.has(m.to)) logit += 0.65;
-      else if (EXTENDED_CENTER.has(m.to)) logit += 0.3;
-      if ((m.piece === 'n' || m.piece === 'b') && (m.from[1] === '1' || m.from[1] === '8')) {
-        logit += 0.6;
-      }
-      if (m.piece === 'k' && !m.flags.includes('k') && !m.flags.includes('q')) {
-        logit -= 0.7;
-      }
-      return {
-        uci: m.from + m.to + (m.promotion ?? ''),
-        san: m.san,
-        logit: logit * eloScale,
-      };
-    });
-
-    const maxLogit = Math.max(...scored.map((s) => s.logit));
-    const exps = scored.map((s) => Math.exp(s.logit - maxLogit));
-    const sum = exps.reduce((a, b) => a + b, 0);
-
-    const moves: PolicyMove[] = scored
-      .map((s, idx) => ({
-        uci: s.uci,
-        san: s.san,
-        probability: exps[idx] / sum,
-      }))
-      .sort((a, b) => b.probability - a.probability);
-
     return {
-      moves,
+      moves: [],
       winProbability: 0.5,
       modelName: this.name,
       isFallback: true,
-      inferenceMs: Date.now() - start,
+      inferenceMs: 0,
+      warning: this.warning,
     };
   }
 }

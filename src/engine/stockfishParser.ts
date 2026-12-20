@@ -16,25 +16,32 @@ export function isAbortError(err: unknown): boolean {
   return err instanceof Error && err.name === 'AbortError';
 }
 
-const MATE_SCORE_BASE = 30000;
+export const MATE_SCORE_BASE = 100000;
 
 /**
- * Convert a mate-in-N value (side-to-move perspective) into a comparable centipawn scalar.
+ * Convert a UCI mate-in-N value (ALREADY from side-to-move's perspective)
+ * into a strictly ordered moverCp scalar:
+ * - mate +N (mover mates in N): +100000 - N  (e.g. M1 = +99999 > M2 = +99998)
+ * - mate -N (mover mated in |N|): -100000 + |N|  (e.g. -M3 = -99997 > -M1 = -99999)
+ * - mate 0: -100000
  */
-export function mateToCentipawns(mate: number): number {
+export function mateToMoverCentipawns(mate: number): number {
   if (mate > 0) {
-    return MATE_SCORE_BASE - mate * 100;
+    return MATE_SCORE_BASE - mate;
   }
-  return -MATE_SCORE_BASE - mate * 100;
+  if (mate < 0) {
+    return -MATE_SCORE_BASE + Math.abs(mate);
+  }
+  return -MATE_SCORE_BASE;
 }
 
 /**
  * Parse a UCI `info ...` line containing a score and pv.
- * Returns null for non-PV info lines (e.g. currmove, string, nodes-only).
+ * UCI scores are ALWAYS from the side-to-move's perspective (`moverCp`).
+ * NEVER flips sign for Black here — sign flipping happens ONLY for UI `whiteCp`.
  */
 export function parseUciInfoLine(line: string): UciCandidateLine | null {
   if (!line.startsWith('info ')) return null;
-  // Skip upperbound/lowerbound partial Aspiration Window lines unless no exact score exists
   const pvIdx = line.indexOf(' pv ');
   if (pvIdx === -1) return null;
 
@@ -53,25 +60,32 @@ export function parseUciInfoLine(line: string): UciCandidateLine | null {
 
   if (!cpMatch && !mateMatch) return null;
 
+  const bound: UciCandidateLine['bound'] = /\blowerbound\b/.test(header)
+    ? 'lowerbound'
+    : /\bupperbound\b/.test(header)
+    ? 'upperbound'
+    : 'exact';
+
   const depth = depthMatch ? Number.parseInt(depthMatch[1], 10) : 1;
   const multipv = multipvMatch ? Number.parseInt(multipvMatch[1], 10) : 1;
 
-  let cp = 0;
+  let moverCp = 0;
   let mate: number | null = null;
   if (mateMatch) {
     mate = Number.parseInt(mateMatch[1], 10);
-    cp = mate === 0 ? -MATE_SCORE_BASE : mateToCentipawns(mate);
+    moverCp = mateToMoverCentipawns(mate);
   } else if (cpMatch) {
-    cp = Number.parseInt(cpMatch[1], 10);
+    moverCp = Number.parseInt(cpMatch[1], 10);
   }
 
   return {
     multipv,
     uci,
-    cp,
+    moverCp,
     mate,
     depth,
     pv,
+    bound,
   };
 }
 
@@ -84,9 +98,27 @@ export function parseBestMoveLine(line: string): string | null {
   return parts[1];
 }
 
+interface ActiveSearchJob {
+  searchId: number;
+  /** Keyed by UCI move so MultiPV depth shifts never drop or duplicate evaluated candidates */
+  byUci: Map<string, UciCandidateLine>;
+  bestDepth: number;
+  startedAt: number;
+  resolve: (result: UciAnalysisResult) => void;
+  reject: (err: Error) => void;
+  cleanup: () => void;
+}
+
 /**
- * Stateful UCI controller over any line-oriented transport (Web Worker or Node child process).
- * Supports clean warm startup, MultiPV parsing, and instant `stop` cancellation on user deviation.
+ * Race-condition-proof stateful UCI controller over any line-oriented transport.
+ *
+ * Guarantees zero stale-line contamination across rapid moves/deviations:
+ * 1. Every `analyze()` call gets a strictly increasing `searchId`.
+ * 2. Before starting any new `go`, sends `stop` (if needed) and strictly awaits
+ *    `isready` -> `readyok` while `acceptingInfo = false`, discarding ALL trailing
+ *    `info` and `bestmove` lines from earlier positions.
+ * 3. Stores exact `moverCp` (never flips sign for Black) and prefers exact bounds
+ *    over partial aspiration-window upperbound/lowerbound lines.
  */
 export class StockfishUciController implements IUciEngine {
   private readonly transport: IUciTransport;
@@ -94,14 +126,12 @@ export class StockfishUciController implements IUciEngine {
   private warmingPromise: Promise<void> | null = null;
   private currentMultiPv = 1;
   private unsubscribe: (() => void) | null = null;
-  private activeJob: {
-    lines: Map<number, UciCandidateLine>;
-    bestDepth: number;
-    startedAt: number;
-    resolve: (result: UciAnalysisResult) => void;
-    reject: (err: Error) => void;
-    cleanup: () => void;
-  } | null = null;
+
+  private latestSearchId = 0;
+  private acceptingInfo = false;
+  private engineSearching = false;
+  private activeJob: ActiveSearchJob | null = null;
+
   private readyWaiters: Array<() => void> = [];
   private uciOkWaiters: Array<() => void> = [];
 
@@ -127,10 +157,10 @@ export class StockfishUciController implements IUciEngine {
     });
   }
 
-  private waitForReadyOk(timeoutMs = 15000): Promise<void> {
+  private waitForReadyOk(timeoutMs = 10000): Promise<void> {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
-        reject(new Error('Stockfish isready timed out'));
+        reject(new Error('Stockfish isready barrier timed out'));
       }, timeoutMs);
       this.readyWaiters.push(() => {
         clearTimeout(timer);
@@ -148,8 +178,8 @@ export class StockfishUciController implements IUciEngine {
       await this.waitForUciOk();
       this.transport.send('setoption name Threads value 1');
       this.transport.send('setoption name Hash value 16');
-      this.transport.send('setoption name MultiPV value 5');
-      this.currentMultiPv = 5;
+      this.transport.send('setoption name MultiPV value 6');
+      this.currentMultiPv = 6;
       this.transport.send('ucinewgame');
       await this.waitForReadyOk();
       this.ready = true;
@@ -164,7 +194,15 @@ export class StockfishUciController implements IUciEngine {
   }
 
   public stop(): void {
+    this.latestSearchId += 1;
+    this.acceptingInfo = false;
     if (this.activeJob) {
+      const prev = this.activeJob;
+      this.activeJob = null;
+      prev.cleanup();
+      prev.reject(createAbortError('Search stopped'));
+    }
+    if (this.engineSearching) {
       this.transport.send('stop');
     }
   }
@@ -174,12 +212,14 @@ export class StockfishUciController implements IUciEngine {
       await this.warmup();
     }
 
-    // Cancel any previous running search cleanly before starting a new one
+    const searchId = ++this.latestSearchId;
+    this.acceptingInfo = false;
+
+    // Immediately abort any currently pending job
     if (this.activeJob) {
       const prev = this.activeJob;
       this.activeJob = null;
       prev.cleanup();
-      this.transport.send('stop');
       prev.reject(createAbortError('Search superseded'));
     }
 
@@ -187,23 +227,42 @@ export class StockfishUciController implements IUciEngine {
       throw createAbortError('Search aborted');
     }
 
+    // Strict synchronization barrier: stop any running search and drain ALL stale
+    // `info` / `bestmove` output via `isready` -> `readyok` before sending the new FEN!
+    if (this.engineSearching) {
+      this.transport.send('stop');
+    }
+    await this.waitForReadyOk();
+
+    // Check if superseded or aborted while waiting for readyok
+    if (searchId !== this.latestSearchId || options.signal?.aborted) {
+      throw createAbortError('Search superseded during sync barrier');
+    }
+
     const multiPv = Math.max(1, Math.min(10, Math.round(options.multiPv)));
     if (multiPv !== this.currentMultiPv) {
       this.transport.send(`setoption name MultiPV value ${multiPv}`);
       this.currentMultiPv = multiPv;
+      await this.waitForReadyOk();
+      if (searchId !== this.latestSearchId || options.signal?.aborted) {
+        throw createAbortError('Search superseded during MultiPV setup');
+      }
     }
 
     return new Promise<UciAnalysisResult>((resolve, reject) => {
       const startedAt = Date.now();
-      const lines = new Map<number, UciCandidateLine>();
+      const byUci = new Map<string, UciCandidateLine>();
 
       const safetyTimeout = setTimeout(() => {
-        this.transport.send('stop');
+        if (this.activeJob?.searchId === searchId) {
+          this.transport.send('stop');
+        }
       }, Math.max(options.movetimeMs + 1200, 2500));
 
       const onAbort = () => {
-        if (!this.activeJob) return;
+        if (this.activeJob?.searchId !== searchId) return;
         this.activeJob = null;
+        this.acceptingInfo = false;
         cleanup();
         this.transport.send('stop');
         reject(createAbortError('Search aborted'));
@@ -217,13 +276,16 @@ export class StockfishUciController implements IUciEngine {
       options.signal?.addEventListener('abort', onAbort, { once: true });
 
       this.activeJob = {
-        lines,
+        searchId,
+        byUci,
         bestDepth: 0,
         startedAt,
         resolve,
         reject,
         cleanup,
       };
+      this.acceptingInfo = true;
+      this.engineSearching = true;
 
       this.transport.send(`position fen ${fen}`);
       let goCmd = `go movetime ${Math.max(20, Math.round(options.movetimeMs))}`;
@@ -244,36 +306,36 @@ export class StockfishUciController implements IUciEngine {
     }
 
     if (line === 'readyok') {
-      const waiters = this.readyWaiters.splice(0);
-      for (const fn of waiters) fn();
-      return;
-    }
-
-    if (!this.activeJob) return;
-
-    if (line.startsWith('info ')) {
-      const parsed = parseUciInfoLine(line);
-      if (parsed) {
-        // Keep latest (deepest) line per MultiPV slot
-        const existing = this.activeJob.lines.get(parsed.multipv);
-        if (!existing || parsed.depth >= existing.depth) {
-          this.activeJob.lines.set(parsed.multipv, parsed);
-          if (parsed.depth > this.activeJob.bestDepth) {
-            this.activeJob.bestDepth = parsed.depth;
-          }
-        }
+      // UCI guarantees 1:1 FIFO matching between `isready` and `readyok`.
+      // Resolve ONLY the oldest waiter so concurrent barriers never release early!
+      const nextWaiter = this.readyWaiters.shift();
+      if (this.readyWaiters.length === 0 && !this.acceptingInfo) {
+        this.engineSearching = false;
       }
+      nextWaiter?.();
       return;
     }
 
     if (line.startsWith('bestmove ')) {
+      this.engineSearching = false;
+      if (!this.acceptingInfo || !this.activeJob) {
+        // Stale bestmove from an earlier cancelled search — discard cleanly!
+        return;
+      }
+
       const job = this.activeJob;
+      if (job.searchId !== this.latestSearchId) {
+        return;
+      }
+
       this.activeJob = null;
+      this.acceptingInfo = false;
       job.cleanup();
 
       const bestMove = parseBestMoveLine(line);
-      const sorted = Array.from(job.lines.values()).sort((a, b) => {
-        if (b.cp !== a.cp) return b.cp - a.cp;
+      const sorted = Array.from(job.byUci.values()).sort((a, b) => {
+        if (b.moverCp !== a.moverCp) return b.moverCp - a.moverCp;
+        if (b.depth !== a.depth) return b.depth - a.depth;
         return a.multipv - b.multipv;
       });
 
@@ -282,11 +344,43 @@ export class StockfishUciController implements IUciEngine {
         lines: sorted,
         depth: job.bestDepth,
         elapsedMs: Date.now() - job.startedAt,
+        searchId: job.searchId,
       });
+      return;
+    }
+
+    if (!this.acceptingInfo || !this.activeJob || this.activeJob.searchId !== this.latestSearchId) {
+      // Stale info line from an earlier position — discard cleanly!
+      return;
+    }
+
+    if (line.startsWith('info ')) {
+      const parsed = parseUciInfoLine(line);
+      if (!parsed) return;
+
+      const existing = this.activeJob.byUci.get(parsed.uci);
+      const isExact = parsed.bound === 'exact';
+      const existingIsExact = existing?.bound === 'exact';
+
+      // Prefer exact scores over aspiration-window bounds, and deeper searches over shallower ones
+      const shouldReplace =
+        !existing ||
+        (isExact && (!existingIsExact || parsed.depth >= existing.depth)) ||
+        (!isExact && !existingIsExact && parsed.depth >= existing.depth);
+
+      if (shouldReplace) {
+        this.activeJob.byUci.set(parsed.uci, parsed);
+        if (parsed.depth > this.activeJob.bestDepth) {
+          this.activeJob.bestDepth = parsed.depth;
+        }
+      }
     }
   }
 
   public dispose(): void {
+    this.latestSearchId += 1;
+    this.acceptingInfo = false;
+    this.engineSearching = false;
     if (this.activeJob) {
       const job = this.activeJob;
       this.activeJob = null;

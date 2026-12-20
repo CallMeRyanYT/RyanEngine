@@ -8,14 +8,15 @@ import {
   createDefaultEngineConfig,
   diffFenMove,
   ELO_PRESETS,
-  HeuristicFallbackPolicyModel,
   lookupOpeningBook,
+  mateToMoverCentipawns,
   mirrorUciMove,
   parseUciInfoLine,
   RyanEngineController,
   sanitizeFenForMaia,
   selectMove,
   STARTING_FEN,
+  UnavailablePolicyModel,
   type IHumanPolicyModel,
   type IUciEngine,
 } from '../index';
@@ -48,15 +49,13 @@ describe('RyanEngine Strict Decoupling (Node.js Bot Readiness)', () => {
 
 describe('FEN Sanitation, Mirroring & Move Diffing', () => {
   it('strips invalid castling flags and pseudo en-passant targets', () => {
-    // White rook moved off h1, pseudo en-passant e3 with no black pawn able to capture
     const dirty = 'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBN1 b KQkq e3 0 1';
     const clean = sanitizeFenForMaia(dirty);
-    expect(clean.split(' ')[2]).toBe('Qkq'); // K dropped because h1 has no rook
-    expect(clean.split(' ')[3]).toBe('-'); // e3 dropped because no legal ep capture exists
+    expect(clean.split(' ')[2]).toBe('Qkq');
+    expect(clean.split(' ')[3]).toBe('-');
   });
 
   it('keeps genuine legal en-passant target square', () => {
-    // Black pawn on d4 can legally capture White pawn that just moved e2-e4
     const validEp = 'rnbqkbnr/ppp1pppp/8/8/3pP3/8/PPPP1PPP/RNBQKBNR b KQkq e3 0 3';
     const clean = sanitizeFenForMaia(validEp);
     expect(clean.split(' ')[3]).toBe('e3');
@@ -120,9 +119,8 @@ describe('Stage 1 — Human Opening Book (Plies 1–10)', () => {
   });
 });
 
-describe('Stage 3 — Tactical Guardrail, Sub-1000 Punisher & Low-Time Scramble', () => {
-  it('immediately punishes a cleanly hanging queen (>250cp advantage & Maia >= 0.03)', () => {
-    // White knight on c3 can capture hanging black queen on d5 (c3d5)
+describe('Stage 3 — Stockfish-First Safe Pool, Punisher & Low-Time Scramble', () => {
+  it('immediately punishes a cleanly hanging queen (>250cp advantage)', () => {
     const fen = 'rnb1kbnr/ppp2ppp/4p3/3q4/3P4/2N5/PPP2PPP/R1BQKBNR w KQkq - 0 5';
     const config = createDefaultEngineConfig('under-1000');
 
@@ -145,9 +143,9 @@ describe('Stage 3 — Tactical Guardrail, Sub-1000 Punisher & Low-Time Scramble'
         depth: 14,
         elapsedMs: 180,
         lines: [
-          { multipv: 1, uci: 'c3d5', cp: 890, mate: null, depth: 14, pv: ['c3d5'] },
-          { multipv: 2, uci: 'g1f3', cp: 110, mate: null, depth: 14, pv: ['g1f3'] },
-          { multipv: 3, uci: 'c1f4', cp: 90, mate: null, depth: 14, pv: ['c1f4'] },
+          { multipv: 1, uci: 'c3d5', moverCp: 890, mate: null, depth: 14, pv: ['c3d5'] },
+          { multipv: 2, uci: 'g1f3', moverCp: 110, mate: null, depth: 14, pv: ['g1f3'] },
+          { multipv: 3, uci: 'c1f4', moverCp: 90, mate: null, depth: 14, pv: ['c1f4'] },
         ],
       },
       rng: () => 0.01,
@@ -158,8 +156,7 @@ describe('Stage 3 — Tactical Guardrail, Sub-1000 Punisher & Low-Time Scramble'
     expect(selected.cpl).toBe(0);
   });
 
-  it('immediately selects forced checkmate <= 3 moves with human visibility', () => {
-    // Fool's mate pattern: Black Qh4# (d8h4)
+  it('immediately selects forced checkmate <= 3 moves', () => {
     const fen = 'rnbqkbnr/pppp1ppp/8/4p3/6P1/5P2/PPPPP2P/RNBQKBNR b KQkq - 0 2';
     const config = createDefaultEngineConfig('1000-1400');
 
@@ -181,8 +178,15 @@ describe('Stage 3 — Tactical Guardrail, Sub-1000 Punisher & Low-Time Scramble'
         depth: 12,
         elapsedMs: 100,
         lines: [
-          { multipv: 1, uci: 'd8h4', cp: 29900, mate: 1, depth: 12, pv: ['d8h4'] },
-          { multipv: 2, uci: 'd7d5', cp: 180, mate: null, depth: 12, pv: ['d7d5'] },
+          {
+            multipv: 1,
+            uci: 'd8h4',
+            moverCp: mateToMoverCentipawns(1),
+            mate: 1,
+            depth: 12,
+            pv: ['d8h4'],
+          },
+          { multipv: 2, uci: 'd7d5', moverCp: 180, mate: null, depth: 12, pv: ['d7d5'] },
         ],
       },
     });
@@ -200,7 +204,7 @@ describe('Stage 3 — Tactical Guardrail, Sub-1000 Punisher & Low-Time Scramble'
       config,
       policy: {
         moves: [
-          { uci: 'f3g1', san: 'Ng1', probability: 0.60 }, // high-Maia move that walks into mate-in-2
+          { uci: 'f3g1', san: 'Ng1', probability: 0.6 },
           { uci: 'f1c4', san: 'Bc4', probability: 0.22 },
           { uci: 'd2d3', san: 'd3', probability: 0.18 },
         ],
@@ -214,9 +218,16 @@ describe('Stage 3 — Tactical Guardrail, Sub-1000 Punisher & Low-Time Scramble'
         depth: 10,
         elapsedMs: 55,
         lines: [
-          { multipv: 1, uci: 'f1c4', cp: 35, mate: null, depth: 10, pv: ['f1c4'] },
-          { multipv: 2, uci: 'd2d3', cp: 20, mate: null, depth: 10, pv: ['d2d3'] },
-          { multipv: 3, uci: 'f3g1', cp: -29800, mate: -2, depth: 10, pv: ['f3g1'] },
+          { multipv: 1, uci: 'f1c4', moverCp: 35, mate: null, depth: 10, pv: ['f1c4'] },
+          { multipv: 2, uci: 'd2d3', moverCp: 20, mate: null, depth: 10, pv: ['d2d3'] },
+          {
+            multipv: 3,
+            uci: 'f3g1',
+            moverCp: mateToMoverCentipawns(-2),
+            mate: -2,
+            depth: 10,
+            pv: ['f3g1'],
+          },
         ],
       },
       rng: () => 0.1,
@@ -306,30 +317,36 @@ describe('Stage 4 — Cognitive Pacing Model & UCI Parser', () => {
     expect(scramble.targetMs).toBeLessThan(normal.targetMs);
   });
 
-  it('parses UCI MultiPV cp and mate info lines accurately', () => {
+  it('parses UCI MultiPV moverCp and exact mate normalization (+100000 - N / -100000 + |N|)', () => {
     const cpLine = parseUciInfoLine(
       'info depth 14 seldepth 19 multipv 2 score cp -45 nodes 80000 pv e7e5 g1f3'
     );
-    expect(cpLine).toMatchObject({ multipv: 2, uci: 'e7e5', cp: -45, mate: null, depth: 14 });
+    expect(cpLine).toMatchObject({ multipv: 2, uci: 'e7e5', moverCp: -45, mate: null, depth: 14 });
 
-    const mateLine = parseUciInfoLine(
+    const mateWin = parseUciInfoLine(
       'info depth 18 multipv 1 score mate 2 nodes 12000 pv d8h4 g2g3 h4g3'
     );
-    expect(mateLine?.mate).toBe(2);
-    expect(mateLine?.cp).toBeGreaterThan(29000);
+    expect(mateWin?.mate).toBe(2);
+    expect(mateWin?.moverCp).toBe(99998);
+
+    const mateLose1 = parseUciInfoLine('info depth 12 multipv 3 score mate -1 pv a2a3');
+    const mateLose3 = parseUciInfoLine('info depth 12 multipv 2 score mate -3 pv h2h3');
+    expect(mateLose1?.moverCp).toBe(-99999);
+    expect(mateLose3?.moverCp).toBe(-99997);
+    expect(mateLose3!.moverCp).toBeGreaterThan(mateLose1!.moverCp);
   });
 });
 
 describe('RyanEngineController 4-Stage Orchestration & Cancellation', () => {
-  it('uses movetime 220 / MultiPV 5 normally and 60 / MultiPV 3 in Low-Time mode', async () => {
-    const policyModel: IHumanPolicyModel = new HeuristicFallbackPolicyModel();
+  it('uses movetime 220 / MultiPV 6 normally and 60 / MultiPV 5 in Low-Time mode', async () => {
+    const policyModel: IHumanPolicyModel = new UnavailablePolicyModel();
     const analyzeSpy = vi.fn(async () => ({
       bestMove: 'd2d4',
       depth: 12,
       elapsedMs: 50,
       lines: [
-        { multipv: 1, uci: 'd2d4', cp: 90, mate: null, depth: 12, pv: ['d2d4'] },
-        { multipv: 2, uci: 'g1f3', cp: 70, mate: null, depth: 12, pv: ['g1f3'] },
+        { multipv: 1, uci: 'd2d4', moverCp: 90, mate: null, depth: 12, pv: ['d2d4'] },
+        { multipv: 2, uci: 'g1f3', moverCp: 70, mate: null, depth: 12, pv: ['g1f3'] },
       ],
     }));
     const stopSpy = vi.fn();
@@ -342,15 +359,15 @@ describe('RyanEngineController 4-Stage Orchestration & Cancellation', () => {
     };
 
     const controller = new RyanEngineController({ policyModel, uciEngine: mockUci });
-    // Off-book position so Stages 2-3 run
     const offBookFen = 'rnbqkbnr/ppppppp1/8/7p/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2';
 
     const normalConfig = createDefaultEngineConfig('1000-1400');
     const sug1 = await controller.suggestMove(offBookFen, normalConfig, { rng: () => 0.2 });
     expect(sug1).not.toBeNull();
+    expect(sug1?.reason).toBe('sf-human-fallback');
     expect(analyzeSpy).toHaveBeenLastCalledWith(
       expect.any(String),
-      expect.objectContaining({ movetimeMs: 220, multiPv: 5 })
+      expect.objectContaining({ movetimeMs: 220, multiPv: 6 })
     );
 
     const lowConfig = { ...normalConfig, lowTimeMode: true };
@@ -358,7 +375,7 @@ describe('RyanEngineController 4-Stage Orchestration & Cancellation', () => {
     expect(sug2).not.toBeNull();
     expect(analyzeSpy).toHaveBeenLastCalledWith(
       expect.any(String),
-      expect.objectContaining({ movetimeMs: 60, multiPv: 3 })
+      expect.objectContaining({ movetimeMs: 60, multiPv: 5 })
     );
 
     controller.cancelActiveSearch();

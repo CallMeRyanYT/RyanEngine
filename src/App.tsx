@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Chess, type PieceSymbol, type Square } from 'chess.js';
 import {
+  AlertTriangle,
   HelpCircle,
   RefreshCw,
   RotateCcw,
@@ -105,11 +106,21 @@ export const App: React.FC = () => {
     maiaReady: false,
     maiaModelName: 'Loading Maia-2...',
     maiaIsFallback: false,
+    maiaDiagnostics: {
+      status: 'loading',
+      modelName: 'Loading Maia-2...',
+      loadedFrom: null,
+      modelBytes: null,
+      wasmBytes: null,
+      loadMs: null,
+      errorDetail: null,
+    },
     stockfishReady: false,
   });
 
   // Refs for fresh closure access inside async callbacks & WebSocket listeners
   const engineRef = useRef<RyanEngineController | null>(null);
+  const maiaWorkerRef = useRef<WorkerMaiaPolicyModel | null>(null);
   const relayRef = useRef<RelayClient | null>(null);
   const fenRef = useRef(fen);
   const myColorRef = useRef(myColor);
@@ -321,9 +332,11 @@ export const App: React.FC = () => {
           maiaModelName: maiaWorker.name,
           maiaIsFallback: maiaWorker.isFallback,
           maiaWarning: maiaWorker.warning,
+          maiaDiagnostics: maiaWorker.diagnostics,
         }));
       },
     });
+    maiaWorkerRef.current = maiaWorker;
 
     const stockfishController = createBrowserStockfishController();
     const controller = new RyanEngineController({
@@ -342,13 +355,23 @@ export const App: React.FC = () => {
           maiaModelName: maiaWorker.name,
           maiaIsFallback: maiaWorker.isFallback,
           maiaWarning: maiaWorker.warning,
+          maiaDiagnostics: maiaWorker.diagnostics,
         }));
       })
       .catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
         setWorkerHealth((prev) => ({
           ...prev,
-          maiaReady: false,
-          maiaWarning: err instanceof Error ? err.message : String(err),
+          maiaReady: true,
+          maiaIsFallback: true,
+          maiaModelName: 'Maia Missing · SF-Human',
+          maiaWarning: `Maia-2 ONNX missing — running Stockfish-only fallback (${msg})`,
+          maiaDiagnostics: {
+            ...prev.maiaDiagnostics,
+            status: 'fallback',
+            modelName: 'Maia Missing · SF-Human',
+            errorDetail: msg,
+          },
         }));
       });
 
@@ -374,6 +397,7 @@ export const App: React.FC = () => {
       controller.cancelActiveSearch();
       maiaWorker.dispose();
       stockfishController.dispose();
+      maiaWorkerRef.current = null;
       engineRef.current = null;
     };
   }, [clearAutoApplyTimer]);
@@ -655,6 +679,18 @@ export const App: React.FC = () => {
     relayRef.current?.connect(url);
   };
 
+  const handleLoadLocalOnnxFile = (file: File) => {
+    const worker = maiaWorkerRef.current;
+    if (!worker) return;
+    setWorkerHealth((prev) => ({
+      ...prev,
+      maiaReady: false,
+      maiaModelName: `Loading ${file.name}...`,
+      maiaWarning: undefined,
+    }));
+    void worker.loadLocalModelFile(file);
+  };
+
   const handleCloseTutorial = () => {
     setTutorialOpen(false);
     try {
@@ -682,6 +718,30 @@ export const App: React.FC = () => {
             >
               <span className="sync-dot" />
               <span>{isLiveSynced ? 'Synced' : 'Standalone'}</span>
+            </button>
+            <button
+              type="button"
+              className={`maia-pill ${
+                !workerHealth.maiaReady
+                  ? 'is-loading'
+                  : workerHealth.maiaIsFallback
+                  ? 'is-missing'
+                  : 'is-ready'
+              }`}
+              onClick={() => setSettingsOpen(true)}
+              title={
+                workerHealth.maiaWarning ??
+                'Maia-2 ONNX policy active (tap for Diagnostics)'
+              }
+            >
+              <span className="maia-dot" />
+              <span>
+                {!workerHealth.maiaReady
+                  ? 'Maia...'
+                  : workerHealth.maiaIsFallback
+                  ? 'Maia Missing · SF-Human'
+                  : 'Maia ON'}
+              </span>
             </button>
           </div>
         </div>
@@ -729,6 +789,25 @@ export const App: React.FC = () => {
           </button>
         </div>
       </header>
+
+      {/* Clear red warning banner whenever Maia-2 ONNX is missing or failed to load */}
+      {workerHealth.maiaReady && workerHealth.maiaIsFallback && (
+        <div className="context-banner is-error" role="alert">
+          <span className="banner-msg">
+            <AlertTriangle size={14} />
+            <span>
+              <strong>Maia-2 ONNX missing — running Stockfish-only fallback</strong>
+            </span>
+          </span>
+          <button
+            type="button"
+            className="banner-btn"
+            onClick={() => setSettingsOpen(true)}
+          >
+            Load .onnx
+          </button>
+        </div>
+      )}
 
       {/* Optional compact notice banner for Board Edit Mode or Deviation Recovery */}
       {(editMode || deviationBanner) && (
@@ -847,8 +926,8 @@ export const App: React.FC = () => {
               <strong className={workerHealth.maiaIsFallback ? 'text-amber' : 'text-emerald'}>
                 {workerHealth.maiaReady
                   ? workerHealth.maiaIsFallback
-                    ? 'Fallback (add ONNX)'
-                    : 'Maia-2 ONNX'
+                    ? 'SF-Human Fallback'
+                    : 'Maia ON'
                   : 'Warming...'}
               </strong>
             </div>
@@ -857,8 +936,8 @@ export const App: React.FC = () => {
               <strong className={workerHealth.stockfishReady ? 'text-emerald' : 'text-amber'}>
                 {workerHealth.stockfishReady
                   ? config.lowTimeMode
-                    ? 'SF 60ms'
-                    : 'SF 220ms'
+                    ? 'SF 60ms · PV5'
+                    : 'SF 220ms · PV6'
                   : 'Warming...'}
               </strong>
             </div>
@@ -893,6 +972,7 @@ export const App: React.FC = () => {
         onRelayDisconnect={() => relayRef.current?.disconnect()}
         onOpenQrScanner={() => setQrOpen(true)}
         workerHealth={workerHealth}
+        onLoadLocalOnnxFile={handleLoadLocalOnnxFile}
         fen={fen}
         myColor={myColor}
         editMode={editMode}

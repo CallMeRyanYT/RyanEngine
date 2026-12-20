@@ -1,14 +1,17 @@
 /// <reference lib="webworker" />
 import * as ort from 'onnxruntime-web/wasm';
 import {
-  HeuristicFallbackPolicyModel,
   Maia2OnnxPolicyModel,
+  UnavailablePolicyModel,
+  verifyBlackMirroringInvariants,
   type HumanPolicyResult,
   type IHumanPolicyModel,
+  type ModelLoadDiagnostics,
 } from '../engine';
 
 type WorkerRequest =
-  | { type: 'init'; modelUrl?: string }
+  | { type: 'init'; modelUrls?: string[] }
+  | { type: 'load_bytes'; bytes: ArrayBuffer; fileName: string }
   | { type: 'predict'; id: number; fen: string; selfElo: number; oppoElo: number }
   | { type: 'dispose' };
 
@@ -18,74 +21,182 @@ type WorkerResponse =
       modelName: string;
       isFallback: boolean;
       warning?: string;
+      diagnostics: ModelLoadDiagnostics;
     }
   | { type: 'result'; id: number; result: HumanPolicyResult }
   | { type: 'error'; id?: number; message: string };
 
 const ctx = self as unknown as DedicatedWorkerGlobalScope;
 
+const DEFAULT_MODEL_CANDIDATES = [
+  '/models/maia2_int8_fp16.onnx',
+  '/models/maia2-rapid.fp16.onnx',
+];
+
+const ORT_WASM_URL = '/engines/ort/ort-wasm-simd-threaded.wasm';
+
 let policyModel: IHumanPolicyModel | null = null;
 let initPromise: Promise<void> | null = null;
-let warningMsg: string | undefined;
+let cachedWasmBytes: ArrayBuffer | null = null;
+let lastDiagnostics: ModelLoadDiagnostics = {
+  status: 'loading',
+  modelName: 'Loading Maia-2...',
+  loadedFrom: null,
+  modelBytes: null,
+  wasmBytes: null,
+  loadMs: null,
+  errorDetail: null,
+};
 
-async function fetchOfflineModelBytes(modelUrl: string): Promise<Uint8Array | null> {
+async function fetchBinaryAsset(
+  relativeUrl: string,
+  minBytes: number
+): Promise<{ bytes: ArrayBuffer; resolvedUrl: string } | null> {
   try {
-    const resolved = new URL(modelUrl, self.location.origin).href;
-    const res = await fetch(resolved, { cache: 'force-cache' });
+    const resolvedUrl = new URL(relativeUrl, self.location.origin).href;
+    // Use default cache mode (avoid force-cache quota issues on Tauri WebView custom protocols)
+    const res = await fetch(resolvedUrl);
     if (!res.ok) return null;
 
     const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
     // Vite dev server SPA fallback returns index.html with HTTP 200 when a file does not exist
     if (contentType.includes('text/html')) return null;
 
-    const buffer = await res.arrayBuffer();
-    // Real quantized Maia-2 int8-fp16 ONNX is ~27.4 MB; reject tiny placeholder/error payloads
-    if (buffer.byteLength < 100_000) return null;
+    const bytes = await res.arrayBuffer();
+    if (bytes.byteLength < minBytes) return null;
 
-    return new Uint8Array(buffer);
+    return { bytes, resolvedUrl };
   } catch {
     return null;
   }
 }
 
-async function initializeModel(modelUrl = '/models/maia2_int8_fp16.onnx'): Promise<void> {
-  if (policyModel && policyModel.isReady()) return;
-
-  // Strictly single-threaded WASM with 100% offline local paths (no SharedArrayBuffer / COOP)
+async function ensureOrtWasmConfigured(): Promise<number | null> {
+  // Strictly single-threaded WASM (no SharedArrayBuffer / COOP required on WebView2 or Android WebView)
   ort.env.wasm.numThreads = 1;
   ort.env.wasm.proxy = false;
-  ort.env.wasm.wasmPaths = new URL('/engines/ort/', self.location.origin).href;
+  // IMPORTANT: Do NOT set string wasmPaths (that triggers dynamic import() of external .mjs
+  // which can fail MIME checks on Tauri custom protocols). Supplying `wasmBinary` directly
+  // lets onnxruntime-web/wasm use its inlined JS glue + our local offline WASM bytes!
+  ort.env.wasm.wasmPaths = undefined;
 
-  const modelBytes = await fetchOfflineModelBytes(modelUrl);
-  if (modelBytes) {
-    try {
-      const session = await ort.InferenceSession.create(modelBytes, {
-        executionProviders: ['wasm'],
-        graphOptimizationLevel: 'all',
-        intraOpNumThreads: 1,
-        interOpNumThreads: 1,
-      });
-
-      const maiaModel = new Maia2OnnxPolicyModel({
-        session,
-        Tensor: ort.Tensor as unknown as ConstructorParameters<typeof Maia2OnnxPolicyModel>[0]['Tensor'],
-        modelName: 'Maia-2 ONNX (int8-fp16)',
-      });
-      await maiaModel.warmup();
-      policyModel = maiaModel;
-      warningMsg = undefined;
-      return;
-    } catch (err) {
-      warningMsg = `Failed to load Maia-2 ONNX session (${err instanceof Error ? err.message : String(err)}). Using fallback policy.`;
+  if (!cachedWasmBytes) {
+    const wasmAsset = await fetchBinaryAsset(ORT_WASM_URL, 500_000);
+    if (wasmAsset) {
+      cachedWasmBytes = wasmAsset.bytes;
     }
-  } else {
-    warningMsg =
-      'maia2_int8_fp16.onnx not found in public/models/. Running Stockfish + fallback policy until model is added (see README).';
   }
 
-  const fallback = new HeuristicFallbackPolicyModel();
+  if (cachedWasmBytes) {
+    // Pass a fresh slice copy in case ORT transfers/detaches an ArrayBuffer internally
+    ort.env.wasm.wasmBinary = cachedWasmBytes.slice(0);
+    return cachedWasmBytes.byteLength;
+  }
+  return null;
+}
+
+async function createMaiaSessionFromBytes(
+  modelBuffer: ArrayBuffer,
+  sourceLabel: string
+): Promise<void> {
+  const startedAt = Date.now();
+  const wasmBytes = await ensureOrtWasmConfigured();
+
+  const modelBytes = new Uint8Array(modelBuffer);
+  const session = await ort.InferenceSession.create(modelBytes, {
+    executionProviders: ['wasm'],
+    graphOptimizationLevel: 'all',
+    intraOpNumThreads: 1,
+    interOpNumThreads: 1,
+  });
+
+  const displayName = sourceLabel.includes('rapid')
+    ? 'Maia-2 ONNX (rapid-fp16)'
+    : sourceLabel.includes('int8')
+    ? 'Maia-2 ONNX (int8-fp16)'
+    : `Maia-2 ONNX (${sourceLabel})`;
+
+  const maiaModel = new Maia2OnnxPolicyModel({
+    session,
+    Tensor: ort.Tensor as unknown as ConstructorParameters<typeof Maia2OnnxPolicyModel>[0]['Tensor'],
+    modelName: displayName,
+  });
+
+  // Warmup White + verify Black-to-move mirroring invariant before reporting ready
+  await maiaModel.warmup();
+  const mirrorCheck = verifyBlackMirroringInvariants(
+    'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1'
+  );
+  if (!mirrorCheck.mirrored || !mirrorCheck.allMovesRoundTrip) {
+    throw new Error('Maia-2 Black-to-move mirroring self-check failed');
+  }
+
+  policyModel = maiaModel;
+  lastDiagnostics = {
+    status: 'ready',
+    modelName: maiaModel.name,
+    loadedFrom: sourceLabel,
+    modelBytes: modelBytes.byteLength,
+    wasmBytes,
+    loadMs: Date.now() - startedAt,
+    errorDetail: null,
+  };
+}
+
+async function initializeModel(modelUrls = DEFAULT_MODEL_CANDIDATES): Promise<void> {
+  if (policyModel && !policyModel.isFallback && policyModel.isReady()) return;
+
+  const startedAt = Date.now();
+  const attempted: string[] = [];
+  let lastErr: string | null = null;
+
+  for (const candidateUrl of modelUrls) {
+    attempted.push(candidateUrl);
+    const fetched = await fetchBinaryAsset(candidateUrl, 1_000_000);
+    if (!fetched) continue;
+
+    try {
+      await createMaiaSessionFromBytes(fetched.bytes, candidateUrl);
+      return;
+    } catch (err) {
+      lastErr = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  const errorDetail = lastErr
+    ? `Failed to initialize Maia-2 ONNX (${lastErr}).`
+    : `No Maia-2 ONNX file found (checked ${attempted.join(', ')}).`;
+  const warning = `Maia-2 ONNX missing — running Stockfish-only fallback. ${errorDetail}`;
+
+  const fallback = new UnavailablePolicyModel(warning);
   await fallback.warmup();
   policyModel = fallback;
+  lastDiagnostics = {
+    status: 'fallback',
+    modelName: fallback.name,
+    loadedFrom: null,
+    modelBytes: null,
+    wasmBytes: cachedWasmBytes?.byteLength ?? null,
+    loadMs: Date.now() - startedAt,
+    errorDetail,
+  };
+}
+
+function postReady(): void {
+  const model = policyModel!;
+  const response: WorkerResponse = {
+    type: 'ready',
+    modelName: model.name,
+    isFallback: model.isFallback,
+    warning:
+      model.isFallback
+        ? `Maia-2 ONNX missing — running Stockfish-only fallback${
+            lastDiagnostics.errorDetail ? ` (${lastDiagnostics.errorDetail})` : ''
+          }`
+        : undefined,
+    diagnostics: lastDiagnostics,
+  };
+  ctx.postMessage(response);
 }
 
 ctx.onmessage = async (event: MessageEvent<WorkerRequest>) => {
@@ -94,23 +205,41 @@ ctx.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   if (msg.type === 'init') {
     try {
       if (!initPromise) {
-        initPromise = initializeModel(msg.modelUrl);
+        initPromise = initializeModel(msg.modelUrls ?? DEFAULT_MODEL_CANDIDATES);
       }
       await initPromise;
-      const model = policyModel!;
-      const response: WorkerResponse = {
-        type: 'ready',
-        modelName: model.name,
-        isFallback: model.isFallback,
-        warning: warningMsg,
-      };
-      ctx.postMessage(response);
+      postReady();
     } catch (err) {
       initPromise = null;
       ctx.postMessage({
         type: 'error',
         message: err instanceof Error ? err.message : String(err),
       } satisfies WorkerResponse);
+    }
+    return;
+  }
+
+  if (msg.type === 'load_bytes') {
+    try {
+      await createMaiaSessionFromBytes(msg.bytes, msg.fileName || 'local-file.onnx');
+      initPromise = Promise.resolve();
+      postReady();
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      const fallback = new UnavailablePolicyModel(
+        `Maia-2 ONNX missing — running Stockfish-only fallback (${detail})`
+      );
+      policyModel = fallback;
+      lastDiagnostics = {
+        status: 'fallback',
+        modelName: fallback.name,
+        loadedFrom: msg.fileName || null,
+        modelBytes: msg.bytes.byteLength,
+        wasmBytes: cachedWasmBytes?.byteLength ?? null,
+        loadMs: null,
+        errorDetail: detail,
+      };
+      postReady();
     }
     return;
   }
@@ -140,6 +269,7 @@ ctx.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   if (msg.type === 'dispose') {
     policyModel = null;
     initPromise = null;
+    cachedWasmBytes = null;
     ctx.close();
   }
 };

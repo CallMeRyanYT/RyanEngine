@@ -42,6 +42,7 @@ export interface HumanPolicyResult {
   modelName: string;
   isFallback: boolean;
   inferenceMs: number;
+  warning?: string;
 }
 
 /**
@@ -61,12 +62,18 @@ export interface UciCandidateLine {
   multipv: number;
   uci: string;
   san?: string;
-  /** Score normalized to centipawns from the side-to-move perspective */
-  cp: number;
-  /** Positive = side-to-move mates in N; negative = gets mated in N; null = not a forced mate */
+  /**
+   * Score STRICTLY from the side-to-move's perspective (moverCp):
+   * - Positive = good for whoever is currently to move (White if turn='w', Black if turn='b')
+   * - mate +N = +100000 - N
+   * - mate -N = -100000 + |N|
+   */
+  moverCp: number;
+  /** Positive = current mover mates in N; negative = current mover gets mated in |N|; null = non-mate */
   mate: number | null;
   depth: number;
   pv: string[];
+  bound?: 'exact' | 'lowerbound' | 'upperbound';
 }
 
 export interface UciAnalysisResult {
@@ -74,6 +81,7 @@ export interface UciAnalysisResult {
   lines: UciCandidateLine[];
   depth: number;
   elapsedMs: number;
+  searchId?: number;
 }
 
 export interface UciAnalyzeOptions {
@@ -123,6 +131,8 @@ export type SelectionReason =
   | 'punisher-blunder'
   | 'human-weighted'
   | 'low-time-practical'
+  | 'sf-human-fallback'
+  | 'blunder-guard-fallback'
   | 'pure-maia'
   | 'max-stockfish'
   | 'forced';
@@ -131,7 +141,10 @@ export interface CandidateSummary {
   uci: string;
   san: string;
   maiaProb: number;
-  cp: number;
+  /** Side-to-move centipawns (positive = good for mover) */
+  moverCp: number;
+  /** Non-negative drop relative to bestMoverCp (bestMoverCp - moverCp) */
+  cpDrop: number;
   mate: number | null;
   weight: number;
 }
@@ -143,11 +156,15 @@ export interface EngineSuggestion {
   from: string;
   to: string;
   promotion?: string;
-  /** White-perspective centipawns (positive = White better, negative = Black better) */
+  /** Side-to-move centipawns (positive = good for whoever is currently to move) */
+  evalMoverCp: number;
+  /** Side-to-move forced mate (positive = mover mates, negative = mover gets mated) */
+  evalMoverMate: number | null;
+  /** White-perspective centipawns ONLY for UI Eval Bar (positive = White better, negative = Black better) */
   evalWhiteCp: number;
-  /** White-perspective mate in N (positive = White mates, negative = Black mates) */
+  /** White-perspective mate ONLY for UI Eval Bar (positive = White mates, negative = Black mates) */
   evalWhiteMate: number | null;
-  /** Side-to-move centipawn loss relative to Stockfish best move */
+  /** Strictly non-negative side-to-move centipawn loss (bestMoverCp - chosenMoverCp) */
   cpl: number;
   maiaProb: number;
   maiaIsFallback: boolean;
@@ -188,4 +205,14 @@ export interface TelemetryEntry {
 export interface MoveDiffResult {
   matched: boolean;
   moves: Array<{ uci: string; san: string; from: string; to: string; promotion?: string }>;
+}
+
+export interface ModelLoadDiagnostics {
+  status: 'loading' | 'ready' | 'fallback';
+  modelName: string;
+  loadedFrom: string | null;
+  modelBytes: number | null;
+  wasmBytes: number | null;
+  loadMs: number | null;
+  errorDetail: string | null;
 }

@@ -21,10 +21,13 @@ export interface SelectionOutput {
   uci: string;
   san: string;
   maiaProb: number;
-  cp: number;
+  /** Chosen move evaluation STRICTLY from side-to-move's perspective */
+  moverCp: number;
   mate: number | null;
-  bestCp: number;
+  /** Best overall Stockfish move evaluation STRICTLY from side-to-move's perspective */
+  bestMoverCp: number;
   bestMate: number | null;
+  /** Non-negative centipawn drop: bestMoverCp - moverCp */
   cpl: number;
   reason: SelectionReason;
   topCandidates: CandidateSummary[];
@@ -38,6 +41,9 @@ const PIECE_VALUES: Record<string, number> = {
   q: 900,
   k: 0,
 };
+
+/** Absolute upper cap on blunder tolerance even if custom Settings slider is dragged high */
+const HARD_MAX_CP_DROP_CAP = 180;
 
 /**
  * Sample an item from weighted probabilities using `rng()`.
@@ -54,61 +60,105 @@ function weightedSample<T extends { weight: number }>(items: T[], rng: () => num
 }
 
 /**
- * Evaluate practical human blitz appeal for Low-Time Scramble Mode (<45s remaining):
- * rewards safe checks, clean recaptures, and simple equal/winning trades while
- * penalizing risky queen/king drifts.
+ * Evaluate practical human blitz appeal ONLY for moves that have ALREADY passed
+ * Stockfish's Hard Blunder Veto (`safePool`).
  */
-function practicalBlitzBonus(move: Move, sideEvalCp: number): number {
+function practicalBlitzBonus(move: Move, bestMoverCp: number): number {
   let bonus = 0;
+  if (move.san.includes('#')) return 1000;
+  if (move.san.includes('+')) bonus += 0.35;
 
-  // Immediate checkmate is always highest priority
-  if (move.san.includes('#')) {
-    return 1000;
-  }
-
-  // Safe checks force opponent response & burn opponent clock in scrambles
-  if (move.san.includes('+')) {
-    bonus += 0.45;
-  }
-
-  // Clean recaptures and simple favorable/equal trades reduce board complexity
   if (move.captured) {
     const capVal = PIECE_VALUES[move.captured] ?? 100;
     const ownVal = PIECE_VALUES[move.piece] ?? 100;
     if (capVal >= ownVal) {
-      bonus += 0.55; // Cleanly winning or equal trade
-    } else if (sideEvalCp >= 150) {
-      bonus += 0.2; // Simplification when clearly ahead
+      bonus += 0.45; // Clean equal or winning capture/trade
+    } else if (bestMoverCp >= 150) {
+      bonus += 0.2; // Safe simplification when ahead
     }
   }
 
-  // Castling keeps the king safe against quick scramble forks/mates
-  if (move.flags.includes('k') || move.flags.includes('q')) {
-    bonus += 0.35;
-  }
-
-  // Queen promotions in scramble are crystal clear
-  if (move.promotion === 'q') {
-    bonus += 0.7;
-  }
+  if (move.flags.includes('k') || move.flags.includes('q')) bonus += 0.35;
+  if (move.promotion === 'q') bonus += 0.65;
 
   return bonus;
 }
 
 /**
- * Stage 3 — Stockfish Tactical Guardrail, Sub-1000 Punisher & Human-Weighted Best Selection.
+ * Subtle positional style bonus for Stockfish MultiPV Human-Gap Sampling
+ * (used ONLY when Maia-2 ONNX is unavailable, and ONLY inside the already-verified `safePool`).
+ * Never boosts reckless checks or hanging pieces—only rewards solid developing/castling/safe moves.
+ */
+function solidHumanStyleBonus(move: Move): number {
+  let bonus = 0;
+  if (move.flags.includes('k') || move.flags.includes('q')) bonus += 0.22; // Castling
+  if ((move.piece === 'n' || move.piece === 'b') && (move.from[1] === '1' || move.from[1] === '8')) {
+    bonus += 0.16; // Natural minor piece development
+  }
+  if (move.captured) {
+    const capVal = PIECE_VALUES[move.captured] ?? 100;
+    const ownVal = PIECE_VALUES[move.piece] ?? 100;
+    if (capVal >= ownVal) bonus += 0.15; // Safe clean recapture/trade
+  }
+  return bonus;
+}
+
+/**
+ * Hard Blunder Veto predicate (NON-NEGOTIABLE across every preset `<1000` to `2000+`):
+ * Rejects any move that:
+ * 1. Exceeds `effectiveMaxCpDrop` (`bestMoverCp - line.moverCp > effectiveMaxCpDrop`)
+ * 2. Walks into forced mate-in-3 (`mate < 0 && |mate| <= 3`)
+ * 3. Throws away a forced mate-in-3 when `bestLine` has one
+ * 4. Collapses a clearly winning position (`>= +250`) into `< +100`
+ * 5. Blunders an equal/better position (`>= -50`) into clearly losing (`<= -200`)
+ */
+function passesHardBlunderVeto(
+  line: UciCandidateLine,
+  bestLine: UciCandidateLine,
+  effectiveMaxCpDrop: number
+): boolean {
+  if (line.uci === bestLine.uci) return true;
+
+  const cpDrop = bestLine.moverCp - line.moverCp;
+  if (cpDrop > effectiveMaxCpDrop) {
+    return false;
+  }
+
+  // Block walking into mate-in-1 / mate-in-2 / mate-in-3
+  if (line.mate !== null && line.mate < 0 && Math.abs(line.mate) <= 3) {
+    return false;
+  }
+
+  // Do not throw away a forced mate <= 3
+  if (bestLine.mate !== null && bestLine.mate > 0 && bestLine.mate <= 3) {
+    if (line.mate === null || line.mate <= 0 || line.mate > 3) {
+      return false;
+    }
+  }
+
+  // Never throw away a winning advantage into a dubious/equal position
+  if (bestLine.moverCp >= 250 && line.moverCp < 100) {
+    return false;
+  }
+
+  // Never blunder an equal/better position into a clearly losing position
+  if (bestLine.moverCp >= -50 && line.moverCp <= -200) {
+    return false;
+  }
+
+  return true;
+}
+
+/**
+ * Stage 3 — Inverted Pipeline: Stockfish-First Safe Pool -> Maia Human Ranking.
  *
- * Implements:
- * 1. `max-stockfish`: Pure Stockfish top move (debug/reference).
- * 2. `pure-maia`: Pure Elo-conditioned Maia-2 distribution sampling.
- * 3. `human-weighted` (default):
- *    - Sub-1000 / Free-Material Punisher: forced mate (<=3) OR hanging piece/blunder
- *      where top punishing move is > 250 cp better than alternatives AND Maia prob >= 0.03.
- *    - Low-Time Scramble Mode: boosts practical blitz moves (safe checks, clean recaptures,
- *      simple trades) while blocking hanging pieces and mate-in-2.
- *    - Human-Weighted Best Pool: all legal moves with Maia prob >= minP whose Stockfish
- *      eval is within maxCpDrop of the best move in that human pool, sampled via softmax
- *      blending Maia probability and Stockfish score using `temperature`.
+ * Strict guarantees:
+ * - NEVER evaluates or selects unscored Maia moves missing from Stockfish's MultiPV results.
+ * - NEVER assigns default/fallback scores (`0`, `-0.1`, `worst - 65`) to unranked moves.
+ * - `cpDrop` is STRICTLY `bestMoverCp - candidateMoverCp` (mover's perspective for BOTH White & Black).
+ * - If only 1 safe move survives `maxCpDrop`, immediately plays Stockfish's #1 move.
+ * - When 2+ safe moves survive, ranks ONLY inside that safe pool via Maia-2 probabilities
+ *   (or Stockfish MultiPV Human-Gap Sampling when Maia-2 ONNX is missing).
  */
 export function selectMove(input: SelectionInput): SelectionOutput {
   const rng = input.rng ?? Math.random;
@@ -126,24 +176,43 @@ export function selectMove(input: SelectionInput): SelectionOutput {
   }
 
   const maiaProbByUci = new Map<string, number>();
-  for (const pm of input.policy.moves) {
-    maiaProbByUci.set(pm.uci, pm.probability);
+  if (!input.policy.isFallback) {
+    for (const pm of input.policy.moves) {
+      if (moveByUci.has(pm.uci)) {
+        maiaProbByUci.set(pm.uci, pm.probability);
+      }
+    }
   }
+
+  // Step A: Deduplicated, strictly legal Stockfish MultiPV candidates sorted best-moverCp first
+  const sfByUci = new Map<string, UciCandidateLine>();
+  for (const rawLine of input.uci?.lines ?? []) {
+    if (!moveByUci.has(rawLine.uci)) continue;
+    const prev = sfByUci.get(rawLine.uci);
+    if (!prev || rawLine.depth > prev.depth || (rawLine.depth === prev.depth && rawLine.moverCp > prev.moverCp)) {
+      sfByUci.set(rawLine.uci, rawLine);
+    }
+  }
+  const evaluatedLines = Array.from(sfByUci.values()).sort((a, b) => {
+    if (b.moverCp !== a.moverCp) return b.moverCp - a.moverCp;
+    return a.multipv - b.multipv;
+  });
 
   // Single legal move: instant forced move
   if (legalMoves.length === 1) {
     const only = legalMoves[0];
     const onlyUci = only.from + only.to + (only.promotion ?? '');
-    const sfLine = input.uci?.lines[0];
-    const cp = sfLine?.cp ?? 0;
+    const sfLine = evaluatedLines[0];
+    const moverCp = sfLine?.moverCp ?? 0;
     const mate = sfLine?.mate ?? null;
+    const maiaProb = maiaProbByUci.get(onlyUci) ?? 1;
     return {
       uci: onlyUci,
       san: only.san,
-      maiaProb: maiaProbByUci.get(onlyUci) ?? 1,
-      cp,
+      maiaProb,
+      moverCp,
       mate,
-      bestCp: cp,
+      bestMoverCp: moverCp,
       bestMate: mate,
       cpl: 0,
       reason: 'forced',
@@ -151,8 +220,9 @@ export function selectMove(input: SelectionInput): SelectionOutput {
         {
           uci: onlyUci,
           san: only.san,
-          maiaProb: maiaProbByUci.get(onlyUci) ?? 1,
-          cp,
+          maiaProb,
+          moverCp,
+          cpDrop: 0,
           mate,
           weight: 1,
         },
@@ -160,79 +230,8 @@ export function selectMove(input: SelectionInput): SelectionOutput {
     };
   }
 
-  // Build Stockfish score lookup
-  const uciLines: UciCandidateLine[] = (input.uci?.lines ?? []).filter((l) =>
-    moveByUci.has(l.uci)
-  );
-  const sfByUci = new Map<string, UciCandidateLine>();
-  for (const line of uciLines) {
-    if (!sfByUci.has(line.uci)) {
-      sfByUci.set(line.uci, line);
-    }
-  }
-
-  const topSf = uciLines[0] ?? null;
-  const secondSf = uciLines[1] ?? null;
-  const worstSf = uciLines[uciLines.length - 1] ?? null;
-  const bestCp = topSf?.cp ?? 0;
-  const bestMate = topSf?.mate ?? null;
-
-  // Conservative fallback cp for moves outside Stockfish's MultiPV window:
-  // since Stockfish sorts MultiPV strictly best-first, any unranked move is <= worst MultiPV line.
-  const unrankedCpFloor = worstSf ? worstSf.cp - 65 : 0;
-
-  const evalForUci = (uci: string): { cp: number; mate: number | null; evaluated: boolean } => {
-    const found = sfByUci.get(uci);
-    if (found) {
-      return { cp: found.cp, mate: found.mate, evaluated: true };
-    }
-    return { cp: unrankedCpFloor, mate: null, evaluated: false };
-  };
-
-  const makeTopCandidates = (
-    items: Array<{ uci: string; weight: number }>
-  ): CandidateSummary[] => {
-    const totalW = items.reduce((acc, it) => acc + Math.max(0, it.weight), 0) || 1;
-    return [...items]
-      .sort((a, b) => b.weight - a.weight)
-      .slice(0, 3)
-      .map((it) => {
-        const m = moveByUci.get(it.uci)!;
-        const ev = evalForUci(it.uci);
-        return {
-          uci: it.uci,
-          san: m.san,
-          maiaProb: maiaProbByUci.get(it.uci) ?? 0,
-          cp: ev.cp,
-          mate: ev.mate,
-          weight: it.weight / totalW,
-        };
-      });
-  };
-
-  // --- Mode 1: Max Stockfish (Debug) ---
-  if (input.config.mode === 'max-stockfish' && topSf) {
-    const m = moveByUci.get(topSf.uci)!;
-    const candidates = uciLines.slice(0, 3).map((l, idx) => ({
-      uci: l.uci,
-      weight: idx === 0 ? 1 : 0.01,
-    }));
-    return {
-      uci: topSf.uci,
-      san: m.san,
-      maiaProb: maiaProbByUci.get(topSf.uci) ?? 0,
-      cp: topSf.cp,
-      mate: topSf.mate,
-      bestCp,
-      bestMate,
-      cpl: 0,
-      reason: 'max-stockfish',
-      topCandidates: makeTopCandidates(candidates),
-    };
-  }
-
-  // --- Mode 2: Pure Maia Human ---
-  if (input.config.mode === 'pure-maia' || uciLines.length === 0) {
+  // --- Mode: Explicit Pure Maia Human (user explicitly chose Pure Maia in Settings) ---
+  if (input.config.mode === 'pure-maia' && !input.policy.isFallback && input.policy.moves.length > 0) {
     const temp = Math.max(0.15, input.config.temperature);
     const minP = Math.max(0.01, input.config.minP);
     let pool = input.policy.moves.filter((m) => moveByUci.has(m.uci) && m.probability >= minP);
@@ -246,191 +245,242 @@ export function selectMove(input: SelectionInput): SelectionOutput {
     }));
     const picked = weightedSample(weighted, rng);
     const moveObj = moveByUci.get(picked.uci)!;
-    const ev = evalForUci(picked.uci);
+    const bestLine = evaluatedLines[0] ?? null;
+    const sfLine = sfByUci.get(picked.uci) ?? null;
+    const bestMoverCp = bestLine?.moverCp ?? 0;
+    const chosenMoverCp = sfLine?.moverCp ?? bestMoverCp;
+    const cpl = sfLine ? Math.max(0, bestMoverCp - sfLine.moverCp) : 0;
+
+    const totalW = weighted.reduce((acc, w) => acc + w.weight, 0) || 1;
     return {
       uci: picked.uci,
       san: moveObj.san,
       maiaProb: maiaProbByUci.get(picked.uci) ?? 0,
-      cp: ev.cp,
-      mate: ev.mate,
-      bestCp,
-      bestMate,
-      cpl: Math.max(0, bestCp - ev.cp),
+      moverCp: chosenMoverCp,
+      mate: sfLine?.mate ?? null,
+      bestMoverCp,
+      bestMate: bestLine?.mate ?? null,
+      cpl,
       reason: 'pure-maia',
-      topCandidates: makeTopCandidates(weighted),
+      topCandidates: [...weighted]
+        .sort((a, b) => b.weight - a.weight)
+        .slice(0, 3)
+        .map((w) => {
+          const line = sfByUci.get(w.uci);
+          const mCp = line?.moverCp ?? 0;
+          return {
+            uci: w.uci,
+            san: moveByUci.get(w.uci)!.san,
+            maiaProb: maiaProbByUci.get(w.uci) ?? 0,
+            moverCp: mCp,
+            cpDrop: line ? Math.max(0, bestMoverCp - mCp) : 0,
+            mate: line?.mate ?? null,
+            weight: w.weight / totalW,
+          };
+        }),
     };
   }
 
-  // --- Mode 3: Human-Weighted Best (Default) ---
-  const topSfMaiaProb = topSf ? (maiaProbByUci.get(topSf.uci) ?? 0) : 0;
+  // Stockfish MUST have evaluated lines for Human-Weighted, SF-Human Fallback, or Max Stockfish
+  if (evaluatedLines.length === 0) {
+    throw new Error('Stockfish returned zero evaluated lines for position; refusing unguarded move');
+  }
 
-  // 3A. Sub-1000 / Free-Material Punisher:
-  // (i) Forced checkmate <= 3 moves with human visibility (or mate in 1 always!)
-  if (
-    topSf &&
-    topSf.mate !== null &&
-    topSf.mate > 0 &&
-    topSf.mate <= 3 &&
-    (topSf.mate === 1 || topSfMaiaProb >= 0.03)
-  ) {
-    const moveObj = moveByUci.get(topSf.uci)!;
+  const bestLine = evaluatedLines[0];
+  const secondLine = evaluatedLines[1] ?? null;
+  const bestMoverCp = bestLine.moverCp;
+  const bestMate = bestLine.mate;
+
+  const buildTopCandidates = (
+    items: Array<{ line: UciCandidateLine; weight: number }>
+  ): CandidateSummary[] => {
+    const totalW = items.reduce((acc, it) => acc + Math.max(0, it.weight), 0) || 1;
+    return [...items]
+      .sort((a, b) => b.weight - a.weight)
+      .slice(0, 3)
+      .map((it) => ({
+        uci: it.line.uci,
+        san: moveByUci.get(it.line.uci)!.san,
+        maiaProb: maiaProbByUci.get(it.line.uci) ?? 0,
+        moverCp: it.line.moverCp,
+        cpDrop: Math.max(0, bestMoverCp - it.line.moverCp),
+        mate: it.line.mate,
+        weight: it.weight / totalW,
+      }));
+  };
+
+  // --- Mode: Max Stockfish (Debug) ---
+  if (input.config.mode === 'max-stockfish') {
+    const bestMoveObj = moveByUci.get(bestLine.uci)!;
     return {
-      uci: topSf.uci,
-      san: moveObj.san,
-      maiaProb: topSfMaiaProb,
-      cp: topSf.cp,
-      mate: topSf.mate,
-      bestCp,
+      uci: bestLine.uci,
+      san: bestMoveObj.san,
+      maiaProb: maiaProbByUci.get(bestLine.uci) ?? 0,
+      moverCp: bestLine.moverCp,
+      mate: bestLine.mate,
+      bestMoverCp,
       bestMate,
       cpl: 0,
-      reason: 'punisher-mate',
-      topCandidates: makeTopCandidates(
-        uciLines.slice(0, 3).map((l, idx) => ({ uci: l.uci, weight: idx === 0 ? 1 : 0.05 }))
+      reason: 'max-stockfish',
+      topCandidates: buildTopCandidates(
+        evaluatedLines.slice(0, 3).map((line, idx) => ({ line, weight: idx === 0 ? 1 : 0.01 }))
       ),
     };
   }
 
-  // (ii) Cleanly hanging piece / huge opponent blunder:
-  // Top punishing move is > 250 cp better than alternatives AND Maia prob >= 0.03
-  if (topSf && topSfMaiaProb >= 0.03) {
-    const alternativeCp = secondSf ? secondSf.cp : unrankedCpFloor;
-    const cpAdvantage = topSf.cp - alternativeCp;
-    if (cpAdvantage > 250) {
-      const moveObj = moveByUci.get(topSf.uci)!;
-      return {
-        uci: topSf.uci,
-        san: moveObj.san,
-        maiaProb: topSfMaiaProb,
-        cp: topSf.cp,
-        mate: topSf.mate,
-        bestCp,
-        bestMate,
-        cpl: 0,
-        reason: 'punisher-blunder',
-        topCandidates: makeTopCandidates(
-          uciLines.slice(0, 3).map((l, idx) => ({ uci: l.uci, weight: idx === 0 ? 1 : 0.08 }))
-        ),
-      };
-    }
+  // --- Mode: Human-Weighted Best (Stockfish-First Safe Pool -> Maia Human Ranking) ---
+
+  // Step B: Hard Blunder Veto — filter Stockfish MultiPV lines strictly by cpDrop <= maxCpDrop
+  const effectiveMaxCpDrop = Math.min(
+    Math.max(5, input.config.maxCpDrop),
+    HARD_MAX_CP_DROP_CAP
+  );
+
+  const safePool = evaluatedLines.filter((line) =>
+    passesHardBlunderVeto(line, bestLine, effectiveMaxCpDrop)
+  );
+  if (safePool.length === 0) {
+    safePool.push(bestLine);
   }
 
-  // 3B. Build Human Candidate Pool (Maia prob >= minP)
-  const minP = input.config.minP;
-  const maxCpDrop = input.config.lowTimeMode
-    ? Math.max(input.config.maxCpDrop, 110) // Slightly wider pool in scramble for practical moves, still blocking blunders
-    : input.config.maxCpDrop;
+  // Step C: Forced Mate <= 3, Clear Free-Material Punisher (>250 cp), or Single Safe Survivor
+  if (bestMate !== null && bestMate > 0 && bestMate <= 3) {
+    return {
+      uci: bestLine.uci,
+      san: moveByUci.get(bestLine.uci)!.san,
+      maiaProb: maiaProbByUci.get(bestLine.uci) ?? 0,
+      moverCp: bestLine.moverCp,
+      mate: bestLine.mate,
+      bestMoverCp,
+      bestMate,
+      cpl: 0,
+      reason: 'punisher-mate',
+      topCandidates: buildTopCandidates(
+        evaluatedLines.slice(0, 3).map((line, idx) => ({ line, weight: idx === 0 ? 1 : 0.05 }))
+      ),
+    };
+  }
+
+  if (secondLine && bestMoverCp - secondLine.moverCp > 250) {
+    return {
+      uci: bestLine.uci,
+      san: moveByUci.get(bestLine.uci)!.san,
+      maiaProb: maiaProbByUci.get(bestLine.uci) ?? 0,
+      moverCp: bestLine.moverCp,
+      mate: bestLine.mate,
+      bestMoverCp,
+      bestMate,
+      cpl: 0,
+      reason: 'punisher-blunder',
+      topCandidates: buildTopCandidates(
+        evaluatedLines.slice(0, 3).map((line, idx) => ({ line, weight: idx === 0 ? 1 : 0.05 }))
+      ),
+    };
+  }
+
+  if (safePool.length === 1) {
+    const onlySafe = safePool[0];
+    return {
+      uci: onlySafe.uci,
+      san: moveByUci.get(onlySafe.uci)!.san,
+      maiaProb: maiaProbByUci.get(onlySafe.uci) ?? 0,
+      moverCp: onlySafe.moverCp,
+      mate: onlySafe.mate,
+      bestMoverCp,
+      bestMate,
+      cpl: Math.max(0, bestMoverCp - onlySafe.moverCp),
+      reason: 'blunder-guard-fallback',
+      topCandidates: buildTopCandidates(
+        evaluatedLines.slice(0, 3).map((line, idx) => ({ line, weight: idx === 0 ? 1 : 0.05 }))
+      ),
+    };
+  }
+
+  // Step D: 2+ Safe Moves Survived `maxCpDrop` -> Rank/Sample ONLY Inside `safePool`
   const temperature = Math.max(0.15, input.config.temperature);
 
-  interface EnrichedCandidate {
-    uci: string;
-    move: Move;
-    maiaProb: number;
-    cp: number;
-    mate: number | null;
-    evaluated: boolean;
-  }
+  // D1: Maia-2 ONNX Unavailable -> Stockfish MultiPV Human-Gap Sampling (STRICTLY inside safePool!)
+  if (input.policy.isFallback || maiaProbByUci.size === 0) {
+    const scored = safePool.map((line, idx) => {
+      const cpDrop = Math.max(0, bestMoverCp - line.moverCp);
+      const moveObj = moveByUci.get(line.uci)!;
+      // Gentle human-gap curve: favors safe #1/#2/#3 moves within 15–60 cp of #1
+      // scaled by bracket temperature so lower tiers play naturally varied non-blundering moves
+      const gapPenalty = -(cpDrop / 100) * 1.15;
+      const humanSweetSpot = cpDrop >= 10 && cpDrop <= 60 ? 0.12 * temperature : 0;
+      const styleBonus = solidHumanStyleBonus(moveObj);
+      const rankPrior = idx === 0 ? 0.25 : 0;
+      return {
+        line,
+        logit: (gapPenalty + humanSweetSpot + styleBonus + rankPrior) / temperature,
+      };
+    });
 
-  const enrich = (uci: string): EnrichedCandidate => {
-    const ev = evalForUci(uci);
+    const maxLogit = Math.max(...scored.map((s) => s.logit));
+    const weighted = scored.map((s) => ({
+      line: s.line,
+      weight: Math.exp(s.logit - maxLogit),
+    }));
+
+    const chosen = weightedSample(weighted, rng);
+    const cpDrop = Math.max(0, bestMoverCp - chosen.line.moverCp);
+
     return {
-      uci,
-      move: moveByUci.get(uci)!,
-      maiaProb: maiaProbByUci.get(uci) ?? 0,
-      cp: ev.cp,
-      mate: ev.mate,
-      evaluated: ev.evaluated,
+      uci: chosen.line.uci,
+      san: moveByUci.get(chosen.line.uci)!.san,
+      maiaProb: 0,
+      moverCp: chosen.line.moverCp,
+      mate: chosen.line.mate,
+      bestMoverCp,
+      bestMate,
+      cpl: cpDrop,
+      reason: 'sf-human-fallback',
+      topCandidates: buildTopCandidates(weighted),
     };
-  };
-
-  let humanPool: EnrichedCandidate[] = input.policy.moves
-    .filter((pm) => moveByUci.has(pm.uci) && pm.probability >= minP)
-    .map((pm) => enrich(pm.uci));
-
-  // If no single move cleared minP (very flat position), take top 4 Maia moves
-  if (humanPool.length === 0) {
-    humanPool = input.policy.moves
-      .filter((pm) => moveByUci.has(pm.uci))
-      .slice(0, 4)
-      .map((pm) => enrich(pm.uci));
   }
 
-  // Ensure Stockfish's best move is included if it has reasonable human visibility (>= 0.03)
-  // AND every move in the initial humanPool is a blunder (> 180 cp worse than best)
-  const bestInHumanPoolCp = Math.max(...humanPool.map((c) => c.cp));
-  if (topSf && bestCp - bestInHumanPoolCp > 180 && topSfMaiaProb >= 0.025) {
-    if (!humanPool.some((c) => c.uci === topSf.uci)) {
-      humanPool.push(enrich(topSf.uci));
-    }
-  }
+  // D2: Real Maia-2 ONNX Active -> Human Ranking strictly inside `safePool`
+  const minP = input.config.minP;
+  const humanSafeMoves = safePool.filter((line) => (maiaProbByUci.get(line.uci) ?? 0) >= minP);
+  // If none of the safe Stockfish moves met `minP`, STILL stay inside `safePool`!
+  const rankingPool = humanSafeMoves.length > 0 ? humanSafeMoves : safePool;
 
-  // Guardrail: Block mate-in-2 (or mate-in-1) blunders whenever any safer legal move exists
-  const avoidsImmediateMate = (c: EnrichedCandidate) =>
-    !(c.mate !== null && c.mate < 0 && Math.abs(c.mate) <= 2);
-
-  const nonMatePool = humanPool.filter(avoidsImmediateMate);
-  if (nonMatePool.length > 0) {
-    humanPool = nonMatePool;
-  } else if (topSf && avoidsImmediateMate(enrich(topSf.uci))) {
-    // All Maia candidates walk into mate-in-2; rescue with Stockfish's safe move
-    humanPool = [enrich(topSf.uci)];
-  }
-
-  // Filter human pool to moves within `maxCpDrop` of the best move *in that human pool*
-  const poolBestCp = Math.max(...humanPool.map((c) => c.cp));
-  let filteredPool = humanPool.filter((c) => poolBestCp - c.cp <= maxCpDrop);
-  if (filteredPool.length === 0) {
-    // Fallback to the best-scoring human move
-    filteredPool = [humanPool.reduce((a, b) => (b.cp > a.cp ? b : a))];
-  }
-
-  // In Low-Time Scramble mode, also block hanging pieces (> 180 cp drop from Stockfish best)
-  // when at least one evaluated human move doesn't hang a piece
-  if (input.config.lowTimeMode && topSf) {
-    const safeScramble = filteredPool.filter((c) => bestCp - c.cp <= 180);
-    if (safeScramble.length > 0) {
-      filteredPool = safeScramble;
-    } else if (topSfMaiaProb >= 0.02) {
-      filteredPool = [enrich(topSf.uci)];
-    }
-  }
-
-  // 3C. Softmax Weighting blending Maia Probability + Stockfish Score (+ Practical Blitz Bonus)
-  // Logit = log(maiaProb) + sfWeight * ((cp - poolBestCp) / 100) + practicalBonus
   const sfPenaltyScale = input.config.lowTimeMode ? 0.65 : 0.95;
-
-  const scored = filteredPool.map((c) => {
-    const maiaTerm = Math.log(Math.max(1e-4, c.maiaProb));
-    const cpDiffPawns = (c.cp - poolBestCp) / 100; // <= 0
+  const scored = rankingPool.map((line) => {
+    const maiaProb = maiaProbByUci.get(line.uci) ?? 0.005;
+    const maiaTerm = Math.log(Math.max(1e-4, maiaProb));
+    const cpDiffPawns = (line.moverCp - bestMoverCp) / 100; // <= 0
     const sfTerm = sfPenaltyScale * cpDiffPawns;
-    const blitzTerm = input.config.lowTimeMode ? practicalBlitzBonus(c.move, bestCp) : 0;
+    const blitzTerm = input.config.lowTimeMode
+      ? practicalBlitzBonus(moveByUci.get(line.uci)!, bestMoverCp)
+      : 0;
 
     return {
-      candidate: c,
+      line,
       logit: (maiaTerm + sfTerm + blitzTerm) / temperature,
     };
   });
 
   const maxLogit = Math.max(...scored.map((s) => s.logit));
   const weighted = scored.map((s) => ({
-    uci: s.candidate.uci,
-    candidate: s.candidate,
+    line: s.line,
     weight: Math.exp(s.logit - maxLogit),
   }));
 
   const chosen = weightedSample(weighted, rng);
-  const c = chosen.candidate;
-  const cpl = Math.max(0, bestCp - c.cp);
+  const chosenLine = chosen.line;
+  const cpl = Math.max(0, bestMoverCp - chosenLine.moverCp);
 
   return {
-    uci: c.uci,
-    san: c.move.san,
-    maiaProb: c.maiaProb,
-    cp: c.cp,
-    mate: c.mate,
-    bestCp,
+    uci: chosenLine.uci,
+    san: moveByUci.get(chosenLine.uci)!.san,
+    maiaProb: maiaProbByUci.get(chosenLine.uci) ?? 0,
+    moverCp: chosenLine.moverCp,
+    mate: chosenLine.mate,
+    bestMoverCp,
     bestMate,
     cpl,
     reason: input.config.lowTimeMode ? 'low-time-practical' : 'human-weighted',
-    topCandidates: makeTopCandidates(weighted),
+    topCandidates: buildTopCandidates(weighted),
   };
 }

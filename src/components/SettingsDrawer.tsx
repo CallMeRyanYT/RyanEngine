@@ -5,6 +5,7 @@ import {
   Copy,
   Download,
   Edit3,
+  FolderOpen,
   QrCode,
   RotateCw,
   Sliders,
@@ -54,6 +55,7 @@ interface SettingsDrawerProps {
   onRelayDisconnect: () => void;
   onOpenQrScanner: () => void;
   workerHealth: WorkerHealthStatus;
+  onLoadLocalOnnxFile: (file: File) => void;
   // Board Editor
   fen: string;
   myColor: Color;
@@ -93,6 +95,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   onRelayDisconnect,
   onOpenQrScanner,
   workerHealth,
+  onLoadLocalOnnxFile,
   fen,
   myColor,
   editMode,
@@ -410,7 +413,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                 <div className="meta-pills">
                   <span>SelfElo {config.selfElo}</span>
                   <span>OppoElo {config.oppoElo}</span>
-                  <span>{config.lowTimeMode ? 'SF 60ms · PV3' : 'SF 220ms · PV5'}</span>
+                  <span>{config.lowTimeMode ? 'SF 60ms · PV5' : 'SF 220ms · PV6'}</span>
                 </div>
               </section>
 
@@ -460,9 +463,27 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                 </label>
               </section>
 
-              {/* Offline Worker Status */}
+              {/* Offline Worker Status & Local ONNX Loader */}
               <section className="panel-card">
-                <h3>Offline Worker Status</h3>
+                <div className="panel-card__head">
+                  <h3>Offline Worker &amp; Model Status</h3>
+                  <label className="btn-secondary btn-sm file-pick-label">
+                    <FolderOpen size={14} />
+                    <span>Load .onnx</span>
+                    <input
+                      type="file"
+                      accept=".onnx"
+                      style={{ display: 'none' }}
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        if (file) {
+                          onLoadLocalOnnxFile(file);
+                          e.target.value = '';
+                        }
+                      }}
+                    />
+                  </label>
+                </div>
                 <div className="health-list">
                   <div className="health-row">
                     <span>Maia-2 Policy Worker</span>
@@ -471,6 +492,21 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                     </strong>
                   </div>
                   <div className="health-row">
+                    <span>Model Source</span>
+                    <strong>{workerHealth.maiaDiagnostics.loadedFrom ?? 'Not loaded'}</strong>
+                  </div>
+                  {workerHealth.maiaDiagnostics.modelBytes !== null && (
+                    <div className="health-row">
+                      <span>Model Size / Load Time</span>
+                      <strong>
+                        {(workerHealth.maiaDiagnostics.modelBytes / (1024 * 1024)).toFixed(1)} MB
+                        {workerHealth.maiaDiagnostics.loadMs !== null
+                          ? ` · ${workerHealth.maiaDiagnostics.loadMs}ms`
+                          : ''}
+                      </strong>
+                    </div>
+                  )}
+                  <div className="health-row">
                     <span>Stockfish Lite-Single WASM</span>
                     <strong className={workerHealth.stockfishReady ? 'text-emerald' : 'text-amber'}>
                       {workerHealth.stockfishReady ? 'Warm & Ready' : 'Warming up...'}
@@ -478,7 +514,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                   </div>
                 </div>
                 {workerHealth.maiaWarning && (
-                  <div className="alert-box is-warn mt-8">{workerHealth.maiaWarning}</div>
+                  <div className="alert-box is-error mt-8">{workerHealth.maiaWarning}</div>
                 )}
                 {workerHealth.stockfishError && (
                   <div className="alert-box is-error mt-8">{workerHealth.stockfishError}</div>
@@ -679,6 +715,43 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
               </section>
 
               <section className="panel-card">
+                <h3>Model Load Diagnostics</h3>
+                <div className="health-list">
+                  <div className="health-row">
+                    <span>Status</span>
+                    <strong className={workerHealth.maiaIsFallback ? 'text-amber' : 'text-emerald'}>
+                      {workerHealth.maiaReady
+                        ? workerHealth.maiaIsFallback
+                          ? 'Maia Missing · SF-Human'
+                          : 'Maia ON'
+                        : 'Loading...'}
+                    </strong>
+                  </div>
+                  <div className="health-row">
+                    <span>Loaded From</span>
+                    <strong>{workerHealth.maiaDiagnostics.loadedFrom ?? 'None'}</strong>
+                  </div>
+                  <div className="health-row">
+                    <span>WASM / Model Bytes</span>
+                    <strong>
+                      {workerHealth.maiaDiagnostics.wasmBytes
+                        ? `${(workerHealth.maiaDiagnostics.wasmBytes / (1024 * 1024)).toFixed(1)} MB`
+                        : '—'}{' '}
+                      /{' '}
+                      {workerHealth.maiaDiagnostics.modelBytes
+                        ? `${(workerHealth.maiaDiagnostics.modelBytes / (1024 * 1024)).toFixed(1)} MB`
+                        : '—'}
+                    </strong>
+                  </div>
+                </div>
+                {workerHealth.maiaDiagnostics.errorDetail && (
+                  <div className="alert-box is-error mt-8">
+                    {workerHealth.maiaDiagnostics.errorDetail}
+                  </div>
+                )}
+              </section>
+
+              <section className="panel-card">
                 <h3>Per-Move Diagnostic Log</h3>
                 {telemetry.length === 0 ? (
                   <p className="field-hint">
@@ -703,7 +776,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                             </span>
                             <span className="telemetry-source">{entry.source}</span>
                             <span className="telemetry-metrics">
-                              {entry.maiaProb !== null && (
+                              {entry.maiaProb !== null && entry.reason !== 'sf-human-fallback' && (
                                 <span>Human {Math.round(entry.maiaProb * 100)}%</span>
                               )}
                               <span>Eval {evalStr}</span>
@@ -719,11 +792,15 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                               {entry.topCandidates
                                 .map(
                                   (c) =>
-                                    `${c.san} (${Math.round(c.maiaProb * 100)}% / ${
+                                    `${c.san} (${
+                                      entry.reason === 'sf-human-fallback'
+                                        ? `${Math.round(c.weight * 100)}%w`
+                                        : `${Math.round(c.maiaProb * 100)}%`
+                                    } / ${
                                       c.mate !== null
                                         ? `M${c.mate}`
-                                        : `${(c.cp / 100).toFixed(1)}`
-                                    })`
+                                        : `${c.moverCp >= 0 ? '+' : ''}${(c.moverCp / 100).toFixed(2)}`
+                                    }, Δ${c.cpDrop})`
                                 )
                                 .join(' · ')}
                             </div>

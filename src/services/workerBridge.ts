@@ -3,6 +3,7 @@ import {
   type HumanPolicyResult,
   type IHumanPolicyModel,
   type IUciTransport,
+  type ModelLoadDiagnostics,
 } from '../engine';
 
 export interface WorkerHealthStatus {
@@ -10,18 +11,29 @@ export interface WorkerHealthStatus {
   maiaModelName: string;
   maiaIsFallback: boolean;
   maiaWarning?: string;
+  maiaDiagnostics: ModelLoadDiagnostics;
   stockfishReady: boolean;
   stockfishError?: string;
 }
 
 /**
  * Browser / Tauri WebView adapter implementing IHumanPolicyModel over the local Maia-2 Web Worker.
- * Keeps the worker pre-warmed from startup so inference never hits cold boot.
+ * Keeps the worker pre-warmed from startup so inference never hits cold boot, and supports
+ * loading a local `.onnx` file on the fly from Settings if none was bundled.
  */
 export class WorkerMaiaPolicyModel implements IHumanPolicyModel {
   public name = 'Maia-2 ONNX (Loading...)';
   public isFallback = false;
   public warning: string | undefined;
+  public diagnostics: ModelLoadDiagnostics = {
+    status: 'loading',
+    modelName: 'Loading Maia-2...',
+    loadedFrom: null,
+    modelBytes: null,
+    wasmBytes: null,
+    loadMs: null,
+    errorDetail: null,
+  };
 
   private worker: Worker;
   private ready = false;
@@ -40,7 +52,17 @@ export class WorkerMaiaPolicyModel implements IHumanPolicyModel {
     });
     this.worker.onmessage = (ev: MessageEvent) => this.handleMessage(ev.data);
     this.worker.onerror = (err) => {
-      this.warning = `Maia worker error: ${err.message || 'Unknown error'}`;
+      const msg = `Maia worker crashed: ${err.message || 'Unknown error'}`;
+      this.isFallback = true;
+      this.name = 'Maia Missing · SF-Human';
+      this.warning = `Maia-2 ONNX missing — running Stockfish-only fallback (${msg})`;
+      this.diagnostics = {
+        ...this.diagnostics,
+        status: 'fallback',
+        modelName: this.name,
+        errorDetail: msg,
+      };
+      this.ready = true;
       this.onStatusChange?.();
     };
   }
@@ -58,11 +80,7 @@ export class WorkerMaiaPolicyModel implements IHumanPolicyModel {
         const data = ev.data;
         if (data?.type === 'ready') {
           this.worker.removeEventListener('message', handleReady);
-          this.name = data.modelName;
-          this.isFallback = Boolean(data.isFallback);
-          this.warning = data.warning;
-          this.ready = true;
-          this.onStatusChange?.();
+          this.applyReadyState(data);
           resolve();
         } else if (data?.type === 'error' && data.id === undefined) {
           this.worker.removeEventListener('message', handleReady);
@@ -70,7 +88,10 @@ export class WorkerMaiaPolicyModel implements IHumanPolicyModel {
         }
       };
       this.worker.addEventListener('message', handleReady);
-      this.worker.postMessage({ type: 'init', modelUrl: '/models/maia2_int8_fp16.onnx' });
+      this.worker.postMessage({
+        type: 'init',
+        modelUrls: ['/models/maia2_int8_fp16.onnx', '/models/maia2-rapid.fp16.onnx'],
+      });
     });
 
     try {
@@ -79,6 +100,24 @@ export class WorkerMaiaPolicyModel implements IHumanPolicyModel {
       this.initPromise = null;
       throw err;
     }
+  }
+
+  /**
+   * Load a user-selected local `.onnx` file directly into the live Maia-2 worker.
+   */
+  public async loadLocalModelFile(file: File): Promise<void> {
+    const bytes = await file.arrayBuffer();
+    return new Promise<void>((resolve) => {
+      const handleReady = (ev: MessageEvent) => {
+        if (ev.data?.type === 'ready') {
+          this.worker.removeEventListener('message', handleReady);
+          this.applyReadyState(ev.data);
+          resolve();
+        }
+      };
+      this.worker.addEventListener('message', handleReady);
+      this.worker.postMessage({ type: 'load_bytes', bytes, fileName: file.name }, [bytes]);
+    });
   }
 
   public async predict(
@@ -96,12 +135,36 @@ export class WorkerMaiaPolicyModel implements IHumanPolicyModel {
     });
   }
 
+  private applyReadyState(data: {
+    modelName?: string;
+    isFallback?: boolean;
+    warning?: string;
+    diagnostics?: ModelLoadDiagnostics;
+  }): void {
+    this.name = data.modelName ?? 'Maia-2 ONNX';
+    this.isFallback = Boolean(data.isFallback);
+    this.warning = data.warning;
+    if (data.diagnostics) {
+      this.diagnostics = data.diagnostics;
+    }
+    this.ready = true;
+    this.onStatusChange?.();
+  }
+
   private handleMessage(data: {
     type?: string;
     id?: number;
     result?: HumanPolicyResult;
     message?: string;
+    modelName?: string;
+    isFallback?: boolean;
+    warning?: string;
+    diagnostics?: ModelLoadDiagnostics;
   }): void {
+    if (data.type === 'ready') {
+      this.applyReadyState(data);
+      return;
+    }
     if (data.type === 'result' && typeof data.id === 'number' && data.result) {
       const entry = this.pending.get(data.id);
       if (entry) {
@@ -147,7 +210,7 @@ export class WorkerStockfishTransport implements IUciTransport {
   private async bootWorker(): Promise<void> {
     let scriptPath = '/engines/stockfish/stockfish-19-lite-single.js';
     try {
-      const res = await fetch('/engines/stockfish/manifest.json', { cache: 'force-cache' });
+      const res = await fetch('/engines/stockfish/manifest.json');
       if (res.ok) {
         const manifest = (await res.json()) as { js?: string };
         if (manifest.js) {

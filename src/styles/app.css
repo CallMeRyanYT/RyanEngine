@@ -155,6 +155,53 @@ textarea {
   background: var(--amber);
 }
 
+.maia-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--text-secondary);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.maia-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--text-muted);
+}
+
+.maia-pill.is-ready {
+  color: var(--emerald-bright);
+  border-color: rgba(16, 185, 129, 0.4);
+  background: var(--emerald-soft);
+}
+
+.maia-pill.is-ready .maia-dot {
+  background: var(--emerald);
+  box-shadow: 0 0 8px var(--emerald);
+}
+
+.maia-pill.is-missing {
+  color: #fbbf24;
+  border-color: rgba(245, 158, 11, 0.5);
+  background: var(--amber-soft);
+}
+
+.maia-pill.is-missing .maia-dot {
+  background: var(--amber);
+}
+
+.maia-pill.is-loading .maia-dot {
+  background: var(--text-secondary);
+}
+
 .top-bar__actions {
   display: flex;
   align-items: center;
@@ -242,6 +289,23 @@ textarea {
   background: var(--emerald-soft);
   border-bottom: 1px solid rgba(16, 185, 129, 0.35);
   color: #a7f3d0;
+}
+
+.context-banner.is-error {
+  background: rgba(225, 29, 72, 0.2);
+  border-bottom: 1px solid rgba(244, 63, 94, 0.55);
+  color: #fecdd3;
+}
+
+.banner-msg {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.file-pick-label {
+  cursor: pointer;
 }
 
 .banner-btn {
@@ -796,13 +860,26 @@ textarea {
   }
 }
 
+@media (max-width: 540px) {
+  .brand-titles {
+    gap: 5px;
+  }
+  .maia-pill {
+    padding: 2px 6px;
+    font-size: 10px;
+  }
+}
+
 /* Compact screens (narrow Android phones <= 390px) */
 @media (max-width: 390px) {
   .top-bar {
     padding: 8px 10px;
   }
   .brand-name {
-    font-size: 14.5px;
+    font-size: 14px;
+  }
+  .sync-pill {
+    display: none;
   }
   .top-chip {
     padding: 0 8px;
