@@ -381,4 +381,44 @@ describe('RyanEngineController 4-Stage Orchestration & Cancellation', () => {
     controller.cancelActiveSearch();
     expect(stopSpy).toHaveBeenCalled();
   });
+
+  it('skips Maia-2 policy calls completely during Max Stockfish mode for maximum speed', async () => {
+    const predictSpy = vi.fn(async () => ({
+      moves: [{ uci: 'd2d4', san: 'd4', probability: 1 }],
+      winProbability: 0.5,
+      modelName: 'spy-maia',
+      isFallback: false,
+      inferenceMs: 50,
+    }));
+    const policyModel: IHumanPolicyModel = {
+      name: 'spy-maia',
+      isFallback: false,
+      isReady: () => true,
+      warmup: async () => undefined,
+      predict: predictSpy,
+    };
+    const mockUci: IUciEngine = {
+      isReady: () => true,
+      warmup: async () => undefined,
+      stop: () => undefined,
+      analyze: async () => ({
+        bestMove: 'd2d4',
+        depth: 14,
+        elapsedMs: 80,
+        lines: [
+          { multipv: 1, uci: 'd2d4', moverCp: 120, mate: null, depth: 14, pv: ['d2d4', 'd7d5'] },
+        ],
+      }),
+    };
+
+    const controller = new RyanEngineController({ policyModel, uciEngine: mockUci });
+    const maxSfConfig = { ...createDefaultEngineConfig('1400-1700'), mode: 'max-stockfish' as const };
+    const sug = await controller.suggestMove(STARTING_FEN, maxSfConfig);
+
+    expect(sug).not.toBeNull();
+    expect(sug!.uci).toBe('d2d4');
+    expect(sug!.reason).toBe('max-stockfish');
+    expect(sug!.expectedReply?.uci).toBe('d7d5');
+    expect(predictSpy).toHaveBeenCalledTimes(0);
+  });
 });

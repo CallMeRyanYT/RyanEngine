@@ -18,12 +18,14 @@
   --rose: #f43f5e;
   --rose-soft: rgba(244, 63, 94, 0.18);
 
-  /* Crisp dark-slate chessboard palette */
-  --sq-light: #cbd5e1;
-  --sq-dark: #475569;
-  --sq-last-light: #bef264;
-  --sq-last-dark: #65a30d;
-  --sq-selected: rgba(16, 185, 129, 0.52);
+  /* Chess.com Classic Green palette (default) */
+  --sq-light: #ebecd0;
+  --sq-dark: #739552;
+  --sq-last-light: #f5f682;
+  --sq-last-dark: #b9ca43;
+  --sq-coord-on-light: #739552;
+  --sq-coord-on-dark: #ebecd0;
+  --sq-selected: rgba(255, 170, 0, 0.42);
 
   --radius-sm: 8px;
   --radius-md: 12px;
@@ -106,6 +108,13 @@ textarea {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+}
+
+.status-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   min-width: 0;
 }
 
@@ -429,6 +438,26 @@ textarea {
   height: 100%;
 }
 
+.chess-board[data-board-theme='chesscom-green'] {
+  --sq-light: #ebecd0;
+  --sq-dark: #739552;
+  --sq-last-light: #f5f682;
+  --sq-last-dark: #b9ca43;
+  --sq-coord-on-light: #739552;
+  --sq-coord-on-dark: #ebecd0;
+  --sq-selected: rgba(255, 170, 0, 0.42);
+}
+
+.chess-board[data-board-theme='slate-dark'] {
+  --sq-light: #cbd5e1;
+  --sq-dark: #475569;
+  --sq-last-light: #d9f99d;
+  --sq-last-dark: #4d7c0f;
+  --sq-coord-on-light: #475569;
+  --sq-coord-on-dark: #cbd5e1;
+  --sq-selected: rgba(16, 185, 129, 0.5);
+}
+
 .board-sq {
   position: relative;
   display: flex;
@@ -439,20 +468,20 @@ textarea {
 
 .board-sq.is-light {
   background: var(--sq-light);
-  color: #334155;
+  color: var(--sq-coord-on-light);
 }
 
 .board-sq.is-dark {
   background: var(--sq-dark);
-  color: #cbd5e1;
+  color: var(--sq-coord-on-dark);
 }
 
 .board-sq.is-light.is-last-move {
-  background: #d9f99d;
+  background: var(--sq-last-light);
 }
 
 .board-sq.is-dark.is-last-move {
-  background: #4d7c0f;
+  background: var(--sq-last-dark);
 }
 
 .board-sq.is-selected::after {
@@ -482,26 +511,27 @@ textarea {
 .board-sq__ghost-piece {
   position: absolute;
   z-index: 1;
-  filter: drop-shadow(0 0 4px rgba(16, 185, 129, 0.55));
+  filter: drop-shadow(0 0 5px rgba(255, 170, 0, 0.65));
 }
 
 .board-sq__coord {
   position: absolute;
-  font-size: 9.5px;
-  font-weight: 700;
-  opacity: 0.72;
+  font-size: 10.5px;
+  font-weight: 800;
+  line-height: 1;
+  opacity: 1;
   pointer-events: none;
   z-index: 1;
 }
 
 .board-sq__coord--rank {
-  top: 2px;
-  left: 3px;
+  top: 3px;
+  left: 3.5px;
 }
 
 .board-sq__coord--file {
-  bottom: 1px;
-  right: 3px;
+  bottom: 2.5px;
+  right: 3.5px;
 }
 
 .board-sq__dot {
@@ -860,30 +890,63 @@ textarea {
   }
 }
 
-@media (max-width: 540px) {
+@media (max-width: 680px) {
+  .top-bar {
+    padding: 8px 10px;
+    gap: 6px;
+  }
+  .brand-mark {
+    width: 30px;
+    height: 30px;
+    font-size: 16px;
+  }
   .brand-titles {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+  }
+  .brand-name {
+    font-size: 14.5px;
+    line-height: 1.1;
+  }
+  .status-badges {
+    gap: 4px;
+  }
+  .sync-pill,
+  .maia-pill {
+    padding: 1.5px 6px;
+    font-size: 9.5px;
+    gap: 4px;
+  }
+  .sync-dot,
+  .maia-dot {
+    width: 6px;
+    height: 6px;
+  }
+  .top-bar__actions {
     gap: 5px;
   }
-  .maia-pill {
-    padding: 2px 6px;
-    font-size: 10px;
+  .top-chip {
+    height: 32px;
+    padding: 0 8px;
+    font-size: 11.5px;
+    gap: 5px;
+  }
+  .icon-btn {
+    width: 32px;
+    height: 32px;
   }
 }
 
-/* Compact screens (narrow Android phones <= 390px) */
-@media (max-width: 390px) {
-  .top-bar {
-    padding: 8px 10px;
-  }
-  .brand-name {
-    font-size: 14px;
-  }
-  .sync-pill {
+/* Compact screens (narrow Android phones <= 430px) */
+@media (max-width: 430px) {
+  .top-chip--blitz span {
     display: none;
   }
-  .top-chip {
-    padding: 0 8px;
-    font-size: 11.5px;
+  .top-chip--blitz {
+    width: 32px;
+    padding: 0;
+    justify-content: center;
   }
   .suggestion-pill__main {
     font-size: 14px;

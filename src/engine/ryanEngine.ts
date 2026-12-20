@@ -182,17 +182,26 @@ export class RyanEngineController {
       // --- STAGE 2: Parallel Stockfish MultiPV (Mover-Perspective) + Maia-2 Policy ---
       // Normal 5+0 Blitz: Stockfish movetime 220ms (MultiPV 6) + Maia-2 (~40–80ms) -> ~300ms
       // Low-Time Scramble (<45s): Stockfish movetime 60ms (MultiPV 5) + Maia-2 -> <120ms
+      // Max Stockfish (Debug): Skip Maia-2 COMPLETELY for fastest search speed (MultiPV 3)!
+      const isMaxStockfish = config.mode === 'max-stockfish';
       const movetimeMs = config.lowTimeMode ? 60 : 220;
-      const multiPv = Math.min(legalMoves.length, config.lowTimeMode ? 5 : 6);
+      const multiPv = Math.min(
+        legalMoves.length,
+        isMaxStockfish ? 3 : config.lowTimeMode ? 5 : 6
+      );
 
       // Even if user chose pure-maia, if Maia ONNX is missing we MUST run Stockfish
       const needStockfish = config.mode !== 'pure-maia' || this.policyModel.isFallback;
 
-      const policyPromise: Promise<HumanPolicyResult> = this.policyModel.predict(
-        cleanedFen,
-        config.selfElo,
-        config.oppoElo
-      );
+      const policyPromise: Promise<HumanPolicyResult> = isMaxStockfish
+        ? Promise.resolve({
+            moves: [],
+            winProbability: 0.5,
+            modelName: 'Skipped (Max Stockfish)',
+            isFallback: false,
+            inferenceMs: 0,
+          })
+        : this.policyModel.predict(cleanedFen, config.selfElo, config.oppoElo);
 
       const uciPromise: Promise<UciAnalysisResult | null> = needStockfish
         ? this.uciEngine.analyze(cleanedFen, {
@@ -232,9 +241,37 @@ export class RyanEngineController {
 
       const { from, to, promotion } = uciToParts(selected.uci);
 
-      // Compute opponent's single most likely human reply via real Maia-2 (swapped Elos)
+      // Compute opponent's expected reply:
+      // - In Max Stockfish OR Low-Time Scramble (<45s), read Stockfish PV[1] for 0ms extra overhead!
+      // - Otherwise query real Maia-2 (swapped Elos) when ONNX is active.
       let expectedReply: EngineSuggestion['expectedReply'] = null;
-      if (!policy.isFallback) {
+      if (isMaxStockfish || config.lowTimeMode) {
+        try {
+          const chosenLine = finalUci?.lines.find((l) => l.uci === selected.uci) ?? finalUci?.lines[0];
+          const pvPonder = chosenLine?.pv?.[1];
+          if (pvPonder && pvPonder.length >= 4) {
+            const afterChess = new Chess(cleanedFen);
+            afterChess.move({ from, to, promotion });
+            const pParts = uciToParts(pvPonder);
+            const appliedReply = afterChess.move({
+              from: pParts.from,
+              to: pParts.to,
+              promotion: pParts.promotion,
+            });
+            if (appliedReply) {
+              expectedReply = {
+                uci: pvPonder,
+                san: appliedReply.san,
+                from: appliedReply.from,
+                to: appliedReply.to,
+                probability: 1,
+              };
+            }
+          }
+        } catch {
+          expectedReply = null;
+        }
+      } else if (!policy.isFallback) {
         try {
           const afterChess = new Chess(cleanedFen);
           const applied = afterChess.move({ from, to, promotion });

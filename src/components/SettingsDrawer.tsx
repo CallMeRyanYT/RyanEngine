@@ -31,6 +31,7 @@ import {
 import type { RelayConnectionState } from '../services/relayClient';
 import type { WorkerHealthStatus } from '../services/workerBridge';
 import { ChessPieceSvg, type PieceCode } from './ChessPieces';
+import type { BoardTheme } from './ChessBoard';
 
 type DrawerTab = 'engine' | 'editor' | 'telemetry';
 
@@ -46,6 +47,8 @@ interface SettingsDrawerProps {
   onAutoQueenChange: (v: boolean) => void;
   autoApplyMyMove: boolean;
   onAutoApplyMyMoveChange: (v: boolean) => void;
+  boardTheme: BoardTheme;
+  onBoardThemeChange: (theme: BoardTheme) => void;
   // Relay / Live Sync
   relayUrl: string;
   onRelayUrlChange: (url: string) => void;
@@ -87,6 +90,8 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   onAutoQueenChange,
   autoApplyMyMove,
   onAutoApplyMyMoveChange,
+  boardTheme,
+  onBoardThemeChange,
   relayUrl,
   onRelayUrlChange,
   relayStatus,
@@ -339,6 +344,25 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                       type="button"
                       className={`seg-btn ${config.persona === item.id ? 'is-active' : ''}`}
                       onClick={() => onConfigChange({ ...config, persona: item.id })}
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+
+                <h3 className="mt-12">Board Theme</h3>
+                <div className="segmented-control">
+                  {(
+                    [
+                      { id: 'chesscom-green', label: 'Chess.com Green' },
+                      { id: 'slate-dark', label: 'Slate Dark' },
+                    ] as Array<{ id: BoardTheme; label: string }>
+                  ).map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className={`seg-btn ${boardTheme === item.id ? 'is-active' : ''}`}
+                      onClick={() => onBoardThemeChange(item.id)}
                     >
                       {item.label}
                     </button>

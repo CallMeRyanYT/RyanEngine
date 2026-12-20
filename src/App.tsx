@@ -38,7 +38,7 @@ import {
   type RelayBoardMessage,
 } from './services/syncStateMachine';
 import { EvalBar } from './components/EvalBar';
-import { ChessBoard, type BoardMoveInput } from './components/ChessBoard';
+import { ChessBoard, type BoardMoveInput, type BoardTheme } from './components/ChessBoard';
 import { SuggestionPill } from './components/SuggestionPill';
 import { SettingsDrawer } from './components/SettingsDrawer';
 import { TutorialModal } from './components/TutorialModal';
@@ -47,6 +47,7 @@ import type { PieceCode } from './components/ChessPieces';
 
 const TUTORIAL_SEEN_KEY = 'ryanengine_tutorial_seen_v1';
 const RELAY_URL_STORAGE_KEY = 'ryanengine_relay_url_v1';
+const BOARD_THEME_STORAGE_KEY = 'ryanengine_board_theme_v1';
 const KINGS_ONLY_FEN = '4k3/8/8/8/8/8/8/4K3 w - - 0 1';
 
 function createEntryId(): string {
@@ -75,6 +76,14 @@ export const App: React.FC = () => {
   const [smartOneTap, setSmartOneTap] = useState<boolean>(true);
   const [autoQueen, setAutoQueen] = useState<boolean>(true);
   const [autoApplyMyMove, setAutoApplyMyMove] = useState<boolean>(false);
+  const [boardTheme, setBoardTheme] = useState<BoardTheme>(() => {
+    try {
+      const saved = localStorage.getItem(BOARD_THEME_STORAGE_KEY);
+      return saved === 'slate-dark' ? 'slate-dark' : 'chesscom-green';
+    } catch {
+      return 'chesscom-green';
+    }
+  });
 
   // Modals, Drawer & Board Editor state
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -691,6 +700,15 @@ export const App: React.FC = () => {
     void worker.loadLocalModelFile(file);
   };
 
+  const handleBoardThemeChange = (theme: BoardTheme) => {
+    setBoardTheme(theme);
+    try {
+      localStorage.setItem(BOARD_THEME_STORAGE_KEY, theme);
+    } catch {
+      // ignore
+    }
+  };
+
   const handleCloseTutorial = () => {
     setTutorialOpen(false);
     try {
@@ -710,39 +728,41 @@ export const App: React.FC = () => {
           <div className="brand-mark" aria-hidden="true">♞</div>
           <div className="brand-titles">
             <h1 className="brand-name">RyanEngine</h1>
-            <button
-              type="button"
-              className={`sync-pill is-${relayStatus}`}
-              onClick={() => setSettingsOpen(true)}
-              title="Open PC LAN Sync settings"
-            >
-              <span className="sync-dot" />
-              <span>{isLiveSynced ? 'Synced' : 'Standalone'}</span>
-            </button>
-            <button
-              type="button"
-              className={`maia-pill ${
-                !workerHealth.maiaReady
-                  ? 'is-loading'
-                  : workerHealth.maiaIsFallback
-                  ? 'is-missing'
-                  : 'is-ready'
-              }`}
-              onClick={() => setSettingsOpen(true)}
-              title={
-                workerHealth.maiaWarning ??
-                'Maia-2 ONNX policy active (tap for Diagnostics)'
-              }
-            >
-              <span className="maia-dot" />
-              <span>
-                {!workerHealth.maiaReady
-                  ? 'Maia...'
-                  : workerHealth.maiaIsFallback
-                  ? 'Maia Missing · SF-Human'
-                  : 'Maia ON'}
-              </span>
-            </button>
+            <div className="status-badges">
+              <button
+                type="button"
+                className={`sync-pill is-${relayStatus}`}
+                onClick={() => setSettingsOpen(true)}
+                title="Open PC LAN Sync settings"
+              >
+                <span className="sync-dot" />
+                <span>{isLiveSynced ? 'Synced' : 'Standalone'}</span>
+              </button>
+              <button
+                type="button"
+                className={`maia-pill ${
+                  !workerHealth.maiaReady
+                    ? 'is-loading'
+                    : workerHealth.maiaIsFallback
+                    ? 'is-missing'
+                    : 'is-ready'
+                }`}
+                onClick={() => setSettingsOpen(true)}
+                title={
+                  workerHealth.maiaWarning ??
+                  'Maia-2 ONNX policy active (tap for Diagnostics)'
+                }
+              >
+                <span className="maia-dot" />
+                <span>
+                  {!workerHealth.maiaReady
+                    ? 'Maia...'
+                    : workerHealth.maiaIsFallback
+                    ? 'Maia Missing · SF-Human'
+                    : 'Maia ON'}
+                </span>
+              </button>
+            </div>
           </div>
         </div>
 
@@ -845,6 +865,7 @@ export const App: React.FC = () => {
             <ChessBoard
               fen={fen}
               orientation={boardOrientation}
+              boardTheme={boardTheme}
               suggestion={suggestion}
               lastMove={lastMove}
               smartOneTap={smartOneTap}
@@ -864,6 +885,7 @@ export const App: React.FC = () => {
           <SuggestionPill
             suggestion={suggestion}
             thinking={thinking}
+            engineMode={config.mode}
             isMyTurn={isMyTurn}
             isLiveSynced={isLiveSynced}
             gameOverLabel={gameOverLabel}
@@ -964,6 +986,8 @@ export const App: React.FC = () => {
         onAutoQueenChange={setAutoQueen}
         autoApplyMyMove={autoApplyMyMove}
         onAutoApplyMyMoveChange={setAutoApplyMyMove}
+        boardTheme={boardTheme}
+        onBoardThemeChange={handleBoardThemeChange}
         relayUrl={relayUrl}
         onRelayUrlChange={setRelayUrl}
         relayStatus={relayStatus}

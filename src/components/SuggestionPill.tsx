@@ -1,10 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import { Sparkles, Zap, ShieldCheck, BookOpen } from 'lucide-react';
-import type { EngineSuggestion } from '../engine';
+import type { EngineMode, EngineSuggestion } from '../engine';
 
 interface SuggestionPillProps {
   suggestion: EngineSuggestion | null;
   thinking: boolean;
+  engineMode: EngineMode;
   isMyTurn: boolean;
   isLiveSynced: boolean;
   gameOverLabel: string | null;
@@ -19,6 +20,7 @@ interface SuggestionPillProps {
 export const SuggestionPill: React.FC<SuggestionPillProps> = ({
   suggestion,
   thinking,
+  engineMode,
   isMyTurn,
   isLiveSynced,
   gameOverLabel,
@@ -82,13 +84,21 @@ export const SuggestionPill: React.FC<SuggestionPillProps> = ({
     primaryText = gameOverLabel;
     subText = 'Start New Game below';
   } else if (thinking) {
+    const modeLabel =
+      engineMode === 'max-stockfish'
+        ? 'Max Stockfish'
+        : engineMode === 'pure-maia'
+        ? 'Pure Maia-2'
+        : 'Maia-2 + Stockfish';
     primaryText = lowTimeMode ? 'Scramble scan...' : 'Thinking...';
-    subText = lowTimeMode ? '<120ms budget' : 'Stockfish + Maia-2';
+    subText = lowTimeMode ? `${modeLabel} · <120ms` : modeLabel;
   } else if (suggestion) {
     const humanPct = Math.round(suggestion.maiaProb * 100);
     primaryText =
       suggestion.reason === 'sf-human-fallback'
         ? `Play ${suggestion.san} · SF-Human`
+        : suggestion.reason === 'max-stockfish'
+        ? `Play ${suggestion.san} · Max SF`
         : `Play ${suggestion.san} · Human ${humanPct}%`;
     const paceSec = (suggestion.timing.targetMs / 1000).toFixed(1);
     const tag =

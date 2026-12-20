@@ -3,6 +3,8 @@ import { Chess, type Square } from 'chess.js';
 import { sanitizeFenForMaia, type Color, type EngineSuggestion } from '../engine';
 import { ChessPieceSvg, type PieceCode } from './ChessPieces';
 
+export type BoardTheme = 'chesscom-green' | 'slate-dark';
+
 export interface BoardMoveInput {
   from: Square;
   to: Square;
@@ -12,6 +14,7 @@ export interface BoardMoveInput {
 interface ChessBoardProps {
   fen: string;
   orientation: Color;
+  boardTheme: BoardTheme;
   suggestion: EngineSuggestion | null;
   lastMove: { from: string; to: string } | null;
   smartOneTap: boolean;
@@ -79,6 +82,7 @@ function renderArrowGeometry(
 export const ChessBoard: React.FC<ChessBoardProps> = ({
   fen,
   orientation,
+  boardTheme,
   suggestion,
   lastMove,
   smartOneTap,
@@ -321,13 +325,19 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
       onPointerMove={handlePointerMove}
       onPointerUp={handlePointerUp}
       onPointerCancel={() => setDragState(null)}
+      data-board-theme={boardTheme}
       data-edit-brush={editMode ? editBrush : undefined}
     >
       <div className="chess-board__grid">
         {orderedRanks.map((rank, rIdx) =>
           orderedFiles.map((file, fIdx) => {
             const sq = `${file}${rank}` as Square;
-            const isLight = (FILES.indexOf(file) + Number(rank)) % 2 === 1;
+            // Strict FIDE / Chess.com square color parity:
+            // a=0..h=7, rank1=0..rank8=7 -> LIGHT when (fileIndex + rankIndex) % 2 === 1
+            // Ensures a8 & h1 are always LIGHT and h8 & a1 are always DARK in BOTH orientations.
+            const fileIndex = FILES.indexOf(file);
+            const rankIndex = Number(rank) - 1;
+            const isLight = (fileIndex + rankIndex) % 2 === 1;
             const piece = pieces.get(sq);
             const isSelected = selectedSquare === sq;
             const isLegalTarget = legalTargetsFromSelected.has(sq);
@@ -383,7 +393,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
         )}
       </div>
 
-      {/* SVG Arrow Layer: Bold green move arrow + faint dashed gray expected reply arrow */}
+      {/* SVG Arrow Layer: High-contrast vivid orange primary arrow + subtle charcoal/white dashed reply arrow */}
       <svg
         className="chess-board__arrows"
         viewBox="0 0 100 100"
@@ -392,21 +402,32 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
       >
         {expectedReplyArrow && (
           <g className="arrow-expected-reply">
+            {/* Subtle white halo behind dashed charcoal arrow for crisp readability on both dark green and cream */}
             <line
               x1={expectedReplyArrow.x1}
               y1={expectedReplyArrow.y1}
               x2={expectedReplyArrow.x2}
               y2={expectedReplyArrow.y2}
-              stroke="#94a3b8"
-              strokeWidth="1.45"
+              stroke="rgba(255, 255, 255, 0.48)"
+              strokeWidth="2.1"
               strokeLinecap="round"
-              strokeDasharray="2.4 2.1"
-              opacity="0.62"
+              strokeDasharray="2.5 2.1"
+            />
+            <line
+              x1={expectedReplyArrow.x1}
+              y1={expectedReplyArrow.y1}
+              x2={expectedReplyArrow.x2}
+              y2={expectedReplyArrow.y2}
+              stroke="rgba(15, 23, 42, 0.72)"
+              strokeWidth="1.35"
+              strokeLinecap="round"
+              strokeDasharray="2.5 2.1"
             />
             <polygon
               points={expectedReplyArrow.headPoints}
-              fill="#94a3b8"
-              opacity="0.62"
+              fill="rgba(15, 23, 42, 0.76)"
+              stroke="rgba(255, 255, 255, 0.55)"
+              strokeWidth="0.4"
             />
           </g>
         )}
@@ -418,15 +439,13 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
               y1={primaryArrow.y1}
               x2={primaryArrow.x2}
               y2={primaryArrow.y2}
-              stroke="#10b981"
-              strokeWidth="2.4"
+              stroke="rgba(255, 170, 0, 0.88)"
+              strokeWidth="2.55"
               strokeLinecap="round"
-              opacity="0.92"
             />
             <polygon
               points={primaryArrow.headPoints}
-              fill="#10b981"
-              opacity="0.96"
+              fill="rgba(255, 170, 0, 0.94)"
             />
           </g>
         )}
