@@ -111,6 +111,15 @@ export const App: React.FC = () => {
   const [deviationBanner, setDeviationBanner] = useState<string | null>(null);
 
   // Offline Worker health state
+  const [maiaVariant, setMaiaVariant] = useState<'normal' | 'rapid'>(() => {
+    try {
+      return localStorage.getItem('ryan.maia') === 'rapid' ? 'rapid' : 'normal';
+    } catch {
+      return 'normal';
+    }
+  });
+  const [customMaia, setCustomMaia] = useState(false);
+  const [reloadId, setReloadId] = useState(0);
   const [workerHealth, setWorkerHealth] = useState<WorkerHealthStatus>({
     maiaReady: false,
     maiaModelName: 'Loading Maia-2...',
@@ -333,8 +342,11 @@ export const App: React.FC = () => {
 
   // 1. Pre-warm both local Web Workers (Maia-2 ONNX + Stockfish lite-single) at startup
   useEffect(() => {
+    let active = true;
     const maiaWorker = new WorkerMaiaPolicyModel({
+      variant: maiaVariant,
       onStatusChange: () => {
+        if (!active) return;
         setWorkerHealth((prev) => ({
           ...prev,
           maiaReady: maiaWorker.isReady(),
@@ -358,6 +370,7 @@ export const App: React.FC = () => {
     void maiaWorker
       .warmup()
       .then(() => {
+        if (!active) return;
         setWorkerHealth((prev) => ({
           ...prev,
           maiaReady: true,
@@ -369,6 +382,7 @@ export const App: React.FC = () => {
       })
       .catch((err) => {
         const msg = err instanceof Error ? err.message : String(err);
+        if (!active) return;
         setWorkerHealth((prev) => ({
           ...prev,
           maiaReady: true,
@@ -387,6 +401,7 @@ export const App: React.FC = () => {
     void stockfishController
       .warmup()
       .then(() => {
+        if (!active) return;
         setWorkerHealth((prev) => ({
           ...prev,
           stockfishReady: true,
@@ -394,6 +409,7 @@ export const App: React.FC = () => {
         }));
       })
       .catch((err) => {
+        if (!active) return;
         setWorkerHealth((prev) => ({
           ...prev,
           stockfishReady: false,
@@ -402,6 +418,7 @@ export const App: React.FC = () => {
       });
 
     return () => {
+      active = false;
       clearAutoApplyTimer();
       controller.cancelActiveSearch();
       maiaWorker.dispose();
@@ -409,7 +426,7 @@ export const App: React.FC = () => {
       maiaWorkerRef.current = null;
       engineRef.current = null;
     };
-  }, [clearAutoApplyTimer]);
+  }, [clearAutoApplyTimer, maiaVariant, reloadId]);
 
   // 2. Wire Zero-Touch PC-to-Phone LAN Auto-Sync WebSocket Relay Client
   const handleRelayBoardMessage = useCallback(
@@ -697,6 +714,7 @@ export const App: React.FC = () => {
       maiaModelName: `Loading ${file.name}...`,
       maiaWarning: undefined,
     }));
+    setCustomMaia(true);
     void worker.loadLocalModelFile(file);
   };
 
@@ -995,6 +1013,23 @@ export const App: React.FC = () => {
         onRelayConnect={handleRelayConnect}
         onRelayDisconnect={() => relayRef.current?.disconnect()}
         onOpenQrScanner={() => setQrOpen(true)}
+        maiaVariant={customMaia ? null : maiaVariant}
+        onMaiaChange={(variant) => {
+          searchSeqRef.current++;
+          clearAutoApplyTimer();
+          setSuggestion(null);
+          setThinking(false);
+          setCustomMaia(false);
+          setWorkerHealth(prev => ({
+            ...prev, maiaReady: false, stockfishReady: false, maiaIsFallback: false,
+            maiaWarning: undefined, stockfishError: undefined,
+            maiaDiagnostics: { ...prev.maiaDiagnostics, status: 'loading', loadedFrom: null,
+              modelBytes: null, loadMs: null, errorDetail: null },
+          }));
+          if (variant === maiaVariant) setReloadId(id => id + 1);
+          setMaiaVariant(variant);
+          try { localStorage.setItem('ryan.maia', variant); } catch { /* session only */ }
+        }}
         workerHealth={workerHealth}
         onLoadLocalOnnxFile={handleLoadLocalOnnxFile}
         fen={fen}

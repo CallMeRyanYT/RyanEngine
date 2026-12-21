@@ -45,7 +45,12 @@ export class WorkerMaiaPolicyModel implements IHumanPolicyModel {
   >();
   private onStatusChange?: () => void;
 
-  constructor(options?: { onStatusChange?: () => void }) {
+  private readonly modelUrl: string;
+
+  constructor(options?: { variant?: "normal" | "rapid"; onStatusChange?: () => void }) {
+    this.modelUrl = options?.variant === 'rapid'
+      ? '/models/maia2-rapid.fp16.onnx'
+      : '/models/maia2_int8_fp16.onnx';
     this.onStatusChange = options?.onStatusChange;
     this.worker = new Worker(new URL('../workers/maia.worker.ts', import.meta.url), {
       type: 'module',
@@ -90,7 +95,7 @@ export class WorkerMaiaPolicyModel implements IHumanPolicyModel {
       this.worker.addEventListener('message', handleReady);
       this.worker.postMessage({
         type: 'init',
-        modelUrls: ['/models/maia2_int8_fp16.onnx', '/models/maia2-rapid.fp16.onnx'],
+        modelUrls: [this.modelUrl],
       });
     });
 

@@ -4,6 +4,12 @@
 
 ---
 
+## Android installation
+
+Download the signed APK from [GitHub Releases](https://github.com/CallMeRyanYT/RyanEngine/releases/latest) on your phone. Open the APK to install it. Both Maia-2 models and Stockfish are included for offline play.
+
+In **Settings → Engine → Maia-2 Model**, choose **Normal** (default) or **Rapid**. RyanEngine remembers your choice and warms up the selected model. Choose **Human-Weighted** or **Pure Maia** to use it. **Max Stockfish** bypasses Maia.
+
 ## Architecture Overview
 
 - **`src/engine/` (Bot-Ready Core — Zero UI / DOM / Tauri Imports)**
@@ -16,7 +22,7 @@
     - Modes: `Human-Weighted Best` (default), `Pure Maia Human`, and `Max Stockfish (Debug)`.
   - **Stage 4 — Cognitive Pacing Model (`timing.ts`):** Log-normal 5+0 think-time model with inverted U-curve game-phase scaling, AR(1) serial correlation (`rho = 0.4`), sharp speedups on forced moves/recaptures/book replies, and Maia Shannon entropy scaling—visualized non-blockingly via the circular **Human Pace Ring**.
 - **Dual Pre-Warmed Offline Web Workers (`src/workers/` & `src/services/workerBridge.ts`)**
-  - **Maia-2 Worker:** Single-threaded `onnxruntime-web` WASM loading bundled local assets from `public/engines/ort/` and `public/models/maia2_int8_fp16.onnx`.
+  - **Maia-2 Worker:** Single-threaded `onnxruntime-web` WASM loading bundled local assets from `public/engines/ort/` and the selected ONNX file in `public/models/`.
   - **Stockfish Worker:** Single-threaded `lite-single` build (`stockfish-19-lite-single.js` + `.wasm`, ~1.7 MB) copied automatically into `public/engines/stockfish/` — requires **zero `SharedArrayBuffer` / COOP headers** on Windows WebView2 or Android System WebView.
 - **Zero-Touch PC-to-Phone LAN Relay (`relay/` & `test-board/`)**
   - Strictly read-only: **never** moves the mouse, **never** simulates clicks, **never** injects DOM overlays/arrows/buttons onto host pages, and shows **zero** UI on the PC screen.
@@ -43,10 +49,11 @@ npm install
 
 ## 2. Download / Export `maia2_int8_fp16.onnx` (100% Offline Bundle)
 
-Both the Windows `.exe` and Android `.apk` bundle everything inside `public/` offline. Place the quantized Maia-2 model (~27.4 MB) at:
+Both the Windows `.exe` and Android `.apk` bundle everything inside `public/` offline. For source builds, supply both files locally before building. The weights are excluded from Git.
 
 ```text
 public/models/maia2_int8_fp16.onnx
+public/models/maia2-rapid.fp16.onnx
 ```
 
 ### Option A — Export directly from official Maia-2 weights using `IndieFoundry/maia2-onnx`

@@ -57,6 +57,8 @@ interface SettingsDrawerProps {
   onRelayConnect: (url: string) => void;
   onRelayDisconnect: () => void;
   onOpenQrScanner: () => void;
+  maiaVariant: 'normal' | 'rapid' | null;
+  onMaiaChange: (variant: 'normal' | 'rapid') => void;
   workerHealth: WorkerHealthStatus;
   onLoadLocalOnnxFile: (file: File) => void;
   // Board Editor
@@ -99,6 +101,8 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   onRelayConnect,
   onRelayDisconnect,
   onOpenQrScanner,
+  maiaVariant,
+  onMaiaChange,
   workerHealth,
   onLoadLocalOnnxFile,
   fen,
@@ -331,6 +335,25 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                   ))}
                 </div>
 
+                <h3 className="mt-12">Maia-2 Model</h3>
+                <div className="segmented-control">
+                  {(['normal', 'rapid'] as const).map(variant => (
+                    <button key={variant} type="button"
+                      className={`seg-btn ${maiaVariant === variant ? 'is-active' : ''}`}
+                      aria-pressed={maiaVariant === variant}
+                      onClick={() => {
+                        if (maiaVariant !== variant || workerHealth.maiaIsFallback) onMaiaChange(variant);
+                      }}>
+                      {variant === 'normal' ? 'Normal' : 'Rapid'}
+                    </button>
+                  ))}
+                </div>
+                <small role="status">
+                  {!workerHealth.maiaReady ? 'Loading Maia…' : workerHealth.maiaIsFallback
+                    ? 'Maia unavailable · tap to retry' : config.mode === 'max-stockfish'
+                    ? 'Max Stockfish skips Maia' : maiaVariant ? 'Ready offline' : 'Using local file'}
+                </small>
+
                 <h3 className="mt-12">Opening Book Persona (Plies 1–10)</h3>
                 <div className="segmented-control">
                   {(
@@ -497,6 +520,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                     <input
                       type="file"
                       accept=".onnx"
+                      disabled={!workerHealth.maiaReady}
                       style={{ display: 'none' }}
                       onChange={(e) => {
                         const file = e.target.files?.[0];

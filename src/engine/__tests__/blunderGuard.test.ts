@@ -159,8 +159,9 @@ describe('Blunder Guard Regression Suite', () => {
     }
   });
 
-  it('Move 13 Black FEN (LIVE real Stockfish 19 + real Maia-2 ONNX): never plays Qxd5?? and keeps moverCp > +300 across ALL presets', async () => {
-    const modelPath = path.resolve(__dirname, '../../../public/models/maia2_int8_fp16.onnx');
+  it.each(['maia2_int8_fp16.onnx', 'maia2-rapid.fp16.onnx'])(
+    'Move 13 Black FEN (Stockfish 19 + %s): avoids Qxd5 and keeps moverCp > +300 across all presets', async (filename) => {
+    const modelPath = path.resolve(__dirname, '../../../public/models', filename);
     const hasModel = fs.existsSync(modelPath);
 
     let policyModel;
