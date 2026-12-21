@@ -104,8 +104,7 @@ export const QrScannerModal: React.FC<QrScannerModalProps> = ({ open, onClose, o
         </div>
 
         <p className="modal-hint">
-          Point your camera at the terminal QR code printed by <code>relay/server</code> (
-          <code>ws://&lt;LAN-IP&gt;:8765</code>).
+          Scan the QR code in RyanEngine on your PC under Settings → PC board sync.
         </p>
 
         {error ? (

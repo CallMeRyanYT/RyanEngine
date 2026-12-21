@@ -32,7 +32,10 @@ import {
   type WorkerHealthStatus,
 } from './services/workerBridge';
 import { RelayClient, type RelayConnectionState } from './services/relayClient';
+import { invoke } from '@tauri-apps/api/core';
 import {
+  previewReply,
+  positionRandom,
   processRelayBoardUpdate,
   shouldAutoApplyMyMove,
   type RelayBoardMessage,
@@ -101,13 +104,19 @@ export const App: React.FC = () => {
   // Zero-Touch LAN PC Sync state
   const [relayUrl, setRelayUrl] = useState<string>(() => {
     try {
-      return localStorage.getItem(RELAY_URL_STORAGE_KEY) || 'ws://192.168.1.100:8765';
+      return localStorage.getItem(RELAY_URL_STORAGE_KEY) || '';
     } catch {
-      return 'ws://192.168.1.100:8765';
+      return '';
     }
   });
   const [relayStatus, setRelayStatus] = useState<RelayConnectionState>('disconnected');
   const [relayDetail, setRelayDetail] = useState<string | undefined>(undefined);
+  const [host, setHost] = useState<{ url: string | null } | null>(null);
+  const [receivedBoard, setReceivedBoard] = useState(false);
+  const [autoPreview, setAutoPreview] = useState(() => {
+    try { return localStorage.getItem('ryan.preview') === '1'; } catch { return false; }
+  });
+  const [shownReply, setShownReply] = useState<EngineSuggestion | null>(null);
   const [deviationBanner, setDeviationBanner] = useState<string | null>(null);
 
   // Offline Worker health state
@@ -145,6 +154,7 @@ export const App: React.FC = () => {
   const configRef = useRef(config);
   const suggestionRef = useRef<EngineSuggestion | null>(suggestion);
   const lastMoveRef = useRef(lastMove);
+  const evaluationRef = useRef({ evalWhiteCp, evalWhiteMate });
   const relayStatusRef = useRef(relayStatus);
   const editModeRef = useRef(editMode);
   const autoApplyRef = useRef(autoApplyMyMove);
@@ -156,13 +166,30 @@ export const App: React.FC = () => {
   configRef.current = config;
   suggestionRef.current = suggestion;
   lastMoveRef.current = lastMove;
+  evaluationRef.current = { evalWhiteCp, evalWhiteMate };
   relayStatusRef.current = relayStatus;
   editModeRef.current = editMode;
   autoApplyRef.current = autoApplyMyMove;
 
-  const isLiveSynced = relayStatus === 'connected';
+  const syncActive = relayStatus !== 'disconnected';
+  const isLiveSynced = relayStatus === 'connected' && receivedBoard;
+  const waitingForBoard = syncActive && !isLiveSynced;
   const currentTurn = getTurnFromFen(fen);
   const isMyTurn = currentTurn === myColor;
+  const preview = useMemo(() => (
+    isLiveSynced && autoPreview && !thinking && shownReply === suggestion
+      ? previewReply(fen, myColor, suggestion) : null
+  ), [isLiveSynced, autoPreview, thinking, shownReply, suggestion, fen, myColor]);
+
+  useEffect(() => {
+    if (!autoPreview || !isLiveSynced || !suggestion || thinking) {
+      setShownReply(null);
+      return;
+    }
+    // Leave the opponent's move visible briefly before showing our reply.
+    const timer = setTimeout(() => setShownReply(suggestion), 300);
+    return () => clearTimeout(timer);
+  }, [autoPreview, isLiveSynced, suggestion, thinking]);
 
   const gameOverLabel = useMemo(() => {
     try {
@@ -195,6 +222,7 @@ export const App: React.FC = () => {
       source: TelemetryEntry['source'],
       matchedSuggestion?: EngineSuggestion | null
     ) => {
+      if (relayStatusRef.current !== 'disconnected') return false;
       clearAutoApplyTimer();
       let chess: Chess;
       try {
@@ -241,8 +269,8 @@ export const App: React.FC = () => {
         san: applied.san,
         source: activeSug ? 'engine' : source,
         maiaProb: activeSug ? activeSug.maiaProb : null,
-        evalWhiteCp: activeSug ? activeSug.evalWhiteCp : evalWhiteCp,
-        evalWhiteMate: activeSug ? activeSug.evalWhiteMate : evalWhiteMate,
+        evalWhiteCp: activeSug ? activeSug.evalWhiteCp : evaluationRef.current.evalWhiteCp,
+        evalWhiteMate: activeSug ? activeSug.evalWhiteMate : evaluationRef.current.evalWhiteMate,
         cpl: activeSug ? activeSug.cpl : null,
         topCandidates: activeSug ? activeSug.topCandidates : [],
         simulatedThinkMs: activeSug ? activeSug.timing.targetMs : null,
@@ -252,7 +280,7 @@ export const App: React.FC = () => {
       setTelemetry((prev) => [...prev, entry]);
       return true;
     },
-    [clearAutoApplyTimer, evalWhiteCp, evalWhiteMate]
+    [clearAutoApplyTimer]
   );
 
   // Trigger 4-Stage RyanEngine move suggestion for the current committed board FEN
@@ -280,11 +308,14 @@ export const App: React.FC = () => {
       }
 
       const seq = ++searchSeqRef.current;
+      clearAutoApplyTimer();
+      setSuggestion(null);
       setThinking(true);
 
       try {
         const result = await controller.suggestMove(targetFen, targetConfig, {
           lastMoveToSquare: lastMoveRef.current?.to ?? null,
+          rng: relayStatusRef.current === 'connected' ? positionRandom(targetFen) : undefined,
         });
 
         // Drop stale result if board changed or another search superseded it
@@ -305,17 +336,18 @@ export const App: React.FC = () => {
         // Standalone Opponent-Only Tap Mode fallback (NEVER runs during Live PC Sync!)
         if (
           shouldAutoApplyMyMove(
-            relayStatusRef.current === 'connected',
+            relayStatusRef.current !== 'disconnected',
             autoApplyRef.current
           )
         ) {
           clearAutoApplyTimer();
           autoApplyTimerRef.current = setTimeout(() => {
             if (
+              seq === searchSeqRef.current &&
               fenRef.current === result.fen &&
               !editModeRef.current &&
               shouldAutoApplyMyMove(
-                relayStatusRef.current === 'connected',
+                relayStatusRef.current !== 'disconnected',
                 autoApplyRef.current
               )
             ) {
@@ -431,6 +463,10 @@ export const App: React.FC = () => {
   // 2. Wire Zero-Touch PC-to-Phone LAN Auto-Sync WebSocket Relay Client
   const handleRelayBoardMessage = useCallback(
     (msg: RelayBoardMessage) => {
+      if (relayStatusRef.current !== 'connected') return;
+      // Skip partial DOM frames during captures and promotion.
+      try { sanitizeFenForMaia(msg.fen.replace(' ? ', ' w ')); } catch { return; }
+      setReceivedBoard(true);
       const transition = processRelayBoardUpdate(
         {
           currentFen: fenRef.current,
@@ -446,7 +482,13 @@ export const App: React.FC = () => {
 
       clearAutoApplyTimer();
 
+      const previousFen = fenRef.current;
+      const prevSug = suggestionRef.current;
+      // A second frame can arrive before React renders the previous one.
+      fenRef.current = transition.nextFen;
+      myColorRef.current = transition.nextMyColor;
       if (transition.shouldCancelEngine) {
+        suggestionRef.current = null;
         searchSeqRef.current += 1;
         engineRef.current?.cancelActiveSearch();
         setSuggestion(null);
@@ -472,8 +514,7 @@ export const App: React.FC = () => {
 
       if (transition.kind === 'move-applied' && transition.appliedMoves.length > 0) {
         // Record each smoothly diffed move from PC into telemetry
-        const prevSug = suggestionRef.current;
-        const stepChess = new Chess(sanitizeFenForMaia(fenRef.current));
+        const stepChess = new Chess(sanitizeFenForMaia(previousFen));
         const newEntries: TelemetryEntry[] = [];
         const newFens: string[] = [];
 
@@ -485,7 +526,7 @@ export const App: React.FC = () => {
           const fenAfter = stepChess.fen();
           newFens.push(fenAfter);
 
-          const followedSug = prevSug && prevSug.uci === mv.uci ? prevSug : null;
+          const followedSug = prevSug?.fen === fenBefore && prevSug.uci === mv.uci ? prevSug : null;
           newEntries.push({
             id: createEntryId(),
             moveNumber: Math.floor(plyBefore / 2) + 1,
@@ -515,7 +556,7 @@ export const App: React.FC = () => {
 
         if (transition.userDeviated) {
           setDeviationBanner(
-            `Tracked your move ${transition.appliedMoves[0].san} — waiting for opponent`
+            `Synced your move · ${transition.appliedMoves[0].san}`
           );
           setTimeout(() => setDeviationBanner(null), 2600);
         } else {
@@ -537,8 +578,14 @@ export const App: React.FC = () => {
   useEffect(() => {
     const client = new RelayClient({
       onStatusChange: (status, detail) => {
+        relayStatusRef.current = status;
+        if (status !== 'disconnected') {
+          clearAutoApplyTimer();
+          setEditMode(false);
+        }
+        if (status !== 'connected') setReceivedBoard(false);
         setRelayStatus(status);
-        setRelayDetail(detail);
+        setRelayDetail(status === 'connected' ? undefined : detail);
       },
       onBoardUpdate: handleRelayBoardMessage,
     });
@@ -547,11 +594,12 @@ export const App: React.FC = () => {
       client.dispose();
       relayRef.current = null;
     };
-  }, [handleRelayBoardMessage]);
+  }, [handleRelayBoardMessage, clearAutoApplyTimer]);
 
   // 3. Recompute suggestion whenever board FEN, config, side, editMode, or worker readiness updates
   useEffect(() => {
-    if (editMode) {
+    if (editMode || waitingForBoard) {
+      searchSeqRef.current++;
       engineRef.current?.cancelActiveSearch();
       setSuggestion(null);
       setThinking(false);
@@ -571,6 +619,8 @@ export const App: React.FC = () => {
     config,
     myColor,
     editMode,
+    waitingForBoard,
+    syncActive,
     workerHealth.maiaReady,
     workerHealth.stockfishReady,
     runEngineSuggestion,
@@ -636,7 +686,7 @@ export const App: React.FC = () => {
   };
 
   const handleApplySuggestionPill = () => {
-    if (!suggestion || isLiveSynced) return;
+    if (!suggestion || syncActive) return;
     commitLocalMove(
       {
         from: suggestion.from as Square,
@@ -698,7 +748,12 @@ export const App: React.FC = () => {
   const handleRelayConnect = (url: string) => {
     setRelayUrl(url);
     try {
-      localStorage.setItem(RELAY_URL_STORAGE_KEY, url);
+      // Pairing paths are single-session secrets.
+      if (url.includes('://') && new URL(url).pathname !== '/') {
+        localStorage.removeItem(RELAY_URL_STORAGE_KEY);
+      } else {
+        localStorage.setItem(RELAY_URL_STORAGE_KEY, url);
+      }
     } catch {
       // ignore
     }
@@ -754,7 +809,7 @@ export const App: React.FC = () => {
                 title="Open PC LAN Sync settings"
               >
                 <span className="sync-dot" />
-                <span>{isLiveSynced ? 'Synced' : 'Standalone'}</span>
+                <span>{isLiveSynced ? 'Synced' : waitingForBoard ? 'Waiting' : 'Standalone'}</span>
               </button>
               <button
                 type="button"
@@ -881,14 +936,15 @@ export const App: React.FC = () => {
               orientation={boardOrientation}
             />
             <ChessBoard
-              fen={fen}
+              key={syncActive ? 'sync' : 'local'}
+              fen={preview ?? fen}
               orientation={boardOrientation}
               boardTheme={boardTheme}
-              suggestion={suggestion}
-              lastMove={lastMove}
+              suggestion={preview || waitingForBoard ? null : suggestion}
+              lastMove={preview ? suggestion : lastMove}
               smartOneTap={smartOneTap}
               autoQueen={autoQueen}
-              disabled={Boolean(gameOverLabel)}
+              disabled={syncActive || Boolean(gameOverLabel)}
               editMode={editMode}
               editBrush={editBrush}
               onEditSquare={handleEditSquare}
@@ -905,7 +961,9 @@ export const App: React.FC = () => {
             thinking={thinking}
             engineMode={config.mode}
             isMyTurn={isMyTurn}
-            isLiveSynced={isLiveSynced}
+            isLiveSynced={syncActive}
+            previewing={Boolean(preview)}
+            waitingForBoard={waitingForBoard}
             gameOverLabel={gameOverLabel}
             lowTimeMode={config.lowTimeMode}
             onApplySuggestion={handleApplySuggestionPill}
@@ -918,7 +976,7 @@ export const App: React.FC = () => {
               type="button"
               className="dock-btn"
               onClick={handleUndo}
-              disabled={fenHistory.length <= 1}
+              disabled={syncActive || fenHistory.length <= 1}
               title="Undo last move"
             >
               <Undo2 size={17} />
@@ -931,6 +989,7 @@ export const App: React.FC = () => {
                 type="button"
                 className="dock-split-half"
                 onClick={handleNewGame}
+                disabled={syncActive}
                 title="Start a fresh game"
               >
                 <RotateCcw size={15} />
@@ -1010,8 +1069,27 @@ export const App: React.FC = () => {
         onRelayUrlChange={setRelayUrl}
         relayStatus={relayStatus}
         relayDetail={relayDetail}
+        receivedBoard={receivedBoard}
+        host={host}
+        onStartHost={async (address) => {
+          const url = await invoke<string | null>('start_host', { address });
+          setHost({ url });
+          relayRef.current?.connect('ws://127.0.0.1:8765');
+        }}
+        onCheckRelayVersion={() => relayRef.current?.checkVersion() ?? Promise.resolve(null)}
+        autoPreview={autoPreview}
+        onAutoPreviewChange={(enabled) => {
+          setAutoPreview(enabled);
+          try { localStorage.setItem('ryan.preview', enabled ? '1' : '0'); } catch { /* session only */ }
+        }}
         onRelayConnect={handleRelayConnect}
-        onRelayDisconnect={() => relayRef.current?.disconnect()}
+        onRelayDisconnect={async () => {
+          if (host) {
+            await invoke('stop_host');
+            setHost(null);
+          }
+          relayRef.current?.disconnect();
+        }}
         onOpenQrScanner={() => setQrOpen(true)}
         maiaVariant={customMaia ? null : maiaVariant}
         onMaiaChange={(variant) => {

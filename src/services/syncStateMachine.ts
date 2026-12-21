@@ -7,6 +7,7 @@ import {
   sanitizeFenForMaia,
   STARTING_FEN,
   type Color,
+  type EngineSuggestion,
 } from '../engine';
 
 export interface RelayBoardMessage {
@@ -49,6 +50,35 @@ export function shouldAutoApplyMyMove(
 ): boolean {
   if (isLiveSynced) return false;
   return autoApplySetting;
+}
+
+// Project one legal move for display only. Every relay diff still starts at
+// the last confirmed FEN, including when two moves arrive together.
+export function previewReply(
+  fen: string,
+  myColor: Color,
+  suggestion: Pick<EngineSuggestion, 'fen' | 'from' | 'to' | 'promotion'> | null
+): string | null {
+  if (!suggestion || suggestion.fen !== fen || getTurnFromFen(fen) !== myColor) return null;
+  try {
+    const board = new Chess(fen);
+    if (board.isGameOver()) return null;
+    board.move({ from: suggestion.from, to: suggestion.to, promotion: suggestion.promotion });
+    return board.fen();
+  } catch {
+    return null;
+  }
+}
+
+// Share a repeatable draw for weighted choices on paired devices. Engines
+// can still differ if configured differently or given different search times.
+export function positionRandom(fen: string): () => number {
+  let seed = 2166136261;
+  for (const char of fen) seed = Math.imul(seed ^ char.charCodeAt(0), 16777619);
+  return () => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
 }
 
 /**

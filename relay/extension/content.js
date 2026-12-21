@@ -137,7 +137,7 @@
    * Strategy 3: Passive read of standard square-class boards (`piece wp square-52` etc.).
    */
   function readSquareClassBoard() {
-    const board = document.querySelector('wc-chess-board, chess-board, .board');
+    const board = document.querySelector('wc-chess-board, chess-board') || document.querySelector('.board');
     if (!board) return null;
 
     const isFlipped = board.classList.contains('flipped');
@@ -152,33 +152,45 @@
       const classes = Array.from(p.classList);
       const pieceToken = classes.find((c) => /^[wb][pnbrqk]$/.test(c));
       const sqToken = classes.find((c) => /^square-[1-8][1-8]$/.test(c));
-      if (!pieceToken || !sqToken) continue;
+      if (!pieceToken || !sqToken || p.classList.contains('ghost')) continue;
 
       const fileIdx = Number(sqToken[7]) - 1; // 1..8 -> 0..7
       const rankNum = Number(sqToken[8]); // 1..8
       const rankFromTop = 8 - rankNum;
       if (fileIdx < 0 || fileIdx > 7 || rankFromTop < 0 || rankFromTop > 7) continue;
 
+      if (grid[rankFromTop][fileIdx]) return null;
       const letter = pieceToken[1];
       grid[rankFromTop][fileIdx] = pieceToken[0] === 'w' ? letter.toUpperCase() : letter;
       pieceCount += 1;
     }
 
     if (pieceCount < 2) return null;
+    // When joining midgame, the occupied last-move highlight identifies
+    // who just played. With ambiguous highlights leave turn inference to the app.
+    const marks = board.querySelectorAll('.highlight');
+    const occupied = [];
+    for (const mark of marks) {
+      const sq = Array.from(mark.classList).find(c => /^square-[1-8][1-8]$/.test(c));
+      if (!sq) continue;
+      const piece = grid[8 - Number(sq[8])][Number(sq[7]) - 1];
+      if (piece) occupied.push(piece);
+    }
+    const turn = marks.length === 2 && occupied.length === 1
+      ? occupied[0] === occupied[0].toUpperCase() ? 'b' : 'w' : '?';
     return {
-      fen: `${matrixToPlacement(grid)} ? - - 0 1`,
+      fen: `${matrixToPlacement(grid)} ${turn} - - 0 1`,
       orientation,
       source: 'square-class-board',
     };
   }
 
-  function scanAndRelay() {
-    const reading =
-      readExplicitDataFen() || readChessgroundBoard() || readSquareClassBoard();
+  function scanAndRelay(refresh = false) {
+    const reading = readSquareClassBoard() || readChessgroundBoard() || readExplicitDataFen();
     if (!reading) return;
 
     const dedupeKey = `${reading.fen}|${reading.orientation || ''}`;
-    if (dedupeKey === lastSentKey) return;
+    if (!refresh && dedupeKey === lastSentKey) return;
     lastSentKey = dedupeKey;
 
     try {
@@ -188,7 +200,7 @@
         orientation: reading.orientation,
         timestamp: Date.now(),
         source: reading.source,
-      });
+      })?.catch(() => { lastSentKey = ''; });
     } catch {
       // Extension context may be reloading; ignore silently
     }
@@ -212,4 +224,9 @@
 
   // Initial passive read once loaded
   scanAndRelay();
+  // Wake a suspended extension worker and replay the current position on reconnect.
+  setInterval(() => { if (!document.hidden) scanAndRelay(true); }, 12000);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) scanAndRelay(true);
+  });
 })();

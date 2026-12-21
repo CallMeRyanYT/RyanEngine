@@ -58,12 +58,11 @@ async function fetchBinaryAsset(
     const res = await fetch(resolvedUrl);
     if (!res.ok) return null;
 
-    const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
-    // Vite dev server SPA fallback returns index.html with HTTP 200 when a file does not exist
-    if (contentType.includes('text/html')) return null;
-
+    // Tauri can label a valid .onnx response as text/html. Check the
+    // payload itself so an HTML fallback is rejected without losing weights.
     const bytes = await res.arrayBuffer();
     if (bytes.byteLength < minBytes) return null;
+    if (new TextDecoder().decode(bytes.slice(0, 64)).trimStart().startsWith('<')) return null;
 
     return { bytes, resolvedUrl };
   } catch {

@@ -8,6 +8,8 @@ interface SuggestionPillProps {
   engineMode: EngineMode;
   isMyTurn: boolean;
   isLiveSynced: boolean;
+  previewing: boolean;
+  waitingForBoard: boolean;
   gameOverLabel: string | null;
   lowTimeMode: boolean;
   onApplySuggestion: () => void;
@@ -23,6 +25,8 @@ export const SuggestionPill: React.FC<SuggestionPillProps> = ({
   engineMode,
   isMyTurn,
   isLiveSynced,
+  previewing,
+  waitingForBoard,
   gameOverLabel,
   lowTimeMode,
   onApplySuggestion,
@@ -80,9 +84,15 @@ export const SuggestionPill: React.FC<SuggestionPillProps> = ({
   let primaryText = 'Waiting for move';
   let subText = isLiveSynced ? 'PC Live Sync active' : 'Tap board to play';
 
-  if (gameOverLabel) {
+  if (waitingForBoard) {
+    primaryText = 'Waiting for PC board';
+    subText = 'See ? → Connect extension';
+  } else if (previewing && suggestion) {
+    primaryText = `Preview · ${suggestion.san}`;
+    subText = `App only · ${suggestion.from} → ${suggestion.to}`;
+  } else if (gameOverLabel) {
     primaryText = gameOverLabel;
-    subText = 'Start New Game below';
+    subText = isLiveSynced ? 'Waiting for the next board' : 'Start New Game below';
   } else if (thinking) {
     const modeLabel =
       engineMode === 'max-stockfish'

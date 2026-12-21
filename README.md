@@ -117,8 +117,8 @@ npm run tauri build
 
 Output installers and executable are generated under:
 - `src-tauri/target/release/ryanengine.exe`
-- `src-tauri/target/release/bundle/nsis/RyanEngine_1.0.0_x64-setup.exe`
-- `src-tauri/target/release/bundle/msi/RyanEngine_1.0.0_x64_en-US.msi`
+- `src-tauri/target/release/bundle/nsis/RyanEngine_1.2.0_x64-setup.exe`
+- `src-tauri/target/release/bundle/msi/RyanEngine_1.2.0_x64_en-US.msi`
 
 ---
 
@@ -147,39 +147,29 @@ The `.apk` files (e.g., `app-arm64-v8a-release.apk`) will be located under:
 
 ---
 
-## 6. Running the Silent PC-to-Phone LAN Relay
+## 6. Connect the read-only browser extension
 
-### Step A — Start the silent local relay server (`relay/server`)
+Use **? → Connect extension** in the Windows app for the same walkthrough. Only use engine assistance where permitted, such as practice and analysis.
 
-```bash
-cd relay/server
-npm install
-npm start
-```
+1. In the guide on Windows, click **Open extension folder**. Copy the folder path from File Explorer. Alternatively, extract **RyanEngine-Extension.zip** from [Releases](https://github.com/CallMeRyanYT/RyanEngine/releases/latest) or use `relay/extension` from this repository.
+2. In Chrome or Edge, navigate to `chrome://extensions` or `edge://extensions`. Enable **Developer mode**, then **Load unpacked** and select the folder containing `manifest.json`. After updating the extension files, click Reload on its card.
+3. In **Settings → PC board sync**, leave **This PC only** selected for local use or pick the adapter shared with Android. Start PC sync. Refresh a single Chess.com analysis or practice board. The status changes from **Waiting for board** to **Synced** after a position arrives.
+4. On Android, tap the QR button under **PC board sync** and scan the PC code. Alternatively paste the full link and press **Connect to PC**. Scan again after restarting the host. Only use a trusted private network. The QR contains a temporary access path and board data travels over unencrypted WebSockets.
+5. Enable **Auto-preview my reply** on each device that should show the piece moving. The preview shows a legal suggestion after the opponent moves. A different move on the browser replaces it. Only confirmed browser moves enter the history. Each device runs its own models, so settings and search speed can affect suggestions.
 
-The terminal prints your local LAN WebSocket URL (`ws://<LAN-IP>:8765`) along with a **scannable QR code**. Ensure Windows Firewall allows inbound TCP port `8765` on your **Private Wi-Fi** network.
+### Connection options
 
-### Step B — Load the strictly read-only extension (`relay/extension`)
+- **Wi-Fi or hotspot** — use a shared network that allows communication between clients.
+- **USB** — use a data cable, enable USB tethering on the phone and refresh the list of adapters in the Windows app. Choose the new adapter before starting PC sync.
+- **Bluetooth** — pair the devices, enable Bluetooth tethering and join the phone’s Personal Area Network on Windows. Select that adapter. These two methods require IP tethering support on both devices. Simple cable charging or Bluetooth pairing alone does not create a network.
 
-- **Chrome / Edge / Brave:**
-  1. Open `chrome://extensions` and toggle **Developer mode** ON.
-  2. Click **Load unpacked** and select the `relay/extension` folder.
-  3. *(For testing local `file://` pages like `test-board/index.html`)* Click **Details** on the extension and toggle **Allow access to file URLs** ON.
-- **Firefox:**
-  1. Open `about:debugging#/runtime/this-firefox`.
-  2. Click **Load Temporary Add-on...** and select `relay/extension/manifest.json`.
+If the phone cannot connect, check the chosen adapter and Windows Firewall for port 8765 on the trusted network. If the board is missing, reload the extension and board tab. Start from the initial position when possible, as board diagrams alone may omit the side to move or castling rights. For local testing, serve the included `test-board` directory on localhost.
 
-*(Notice there is no popup icon, no injected DOM elements, and zero automated input—the extension runs passively in `ISOLATED` world.)*
+The optional legacy Node server (`cd relay/server`, then `npm ci` and `npm start`) uses the same port. Stop it before using the integrated host. It does not implement pairing secrets or update checks.
 
-### Step C — Pair your phone (or Windows app) and test offline with `test-board/index.html`
+### Check for updates
 
-1. Open **RyanEngine** on your phone (or Windows `.exe`) -> tap **⚙ Settings** -> **Engine & Sync**.
-2. Tap the **QR icon** to scan the terminal QR code (or type `ws://<LAN-IP>:8765` manually) and tap **Connect to PC Relay**. The top bar status dot turns green (`Synced`).
-3. Open `test-board/index.html` in your PC browser (either directly via `file://` with file-URL access enabled, or serve locally via `npx serve .` and open `http://localhost:3000/test-board/index.html`).
-4. Make moves on `test-board/index.html`:
-   - Every move mirrors instantaneously to RyanEngine with smooth move diffing.
-   - Try playing a **different** move than RyanEngine's green arrow—RyanEngine immediately sends `stop` to Stockfish, cancels pending Maia-2 work, clears the old arrow, tracks your actual move, and resumes suggesting on your next turn.
-   - Click **Load Free-Queen Puzzle** on `test-board/index.html` to see the Sub-1000 Free-Material Punisher fire immediately (`Nxd5`).
+**Settings → Engine & Sync → Check for updates** compares the installed version with the latest GitHub release. On Windows, install GitHub CLI in its standard Program Files location and sign in with `gh auth login` using an account that can read the repository. A paired Android app can request just the version tag through the Windows app. For a direct check, supply a fine-grained token with read-only Contents access for this repo. The app clears that field on check. Use **GitHub** to open the latest release in a signed-in browser and choose a download. Installation is manual.
 
 ---
 

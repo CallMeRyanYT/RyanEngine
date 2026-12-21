@@ -1659,3 +1659,27 @@ textarea {
 .mt-12 {
   margin-top: 12px;
 }
+
+.pair-code {
+  text-align: center;
+  padding: 8px;
+  background: var(--bg-base);
+  border-radius: var(--radius-md);
+}
+.pair-code svg { display: block; margin: 0 auto; border-radius: 8px; }
+.pair-code code {
+  display: block;
+  margin-top: 6px;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+.input-row .text-input { min-width: 0; }
+.field-hint summary { cursor: pointer; color: var(--emerald-bright); }
+.modal-card { max-height: calc(100dvh - 32px); overflow-y: auto; }
+.setup-steps { padding-left: 22px; font-size: 13px; line-height: 1.5; color: #cbd5e1; }
+.setup-steps li { padding: 0 0 10px 4px; }
+.setup-steps li::marker { color: var(--emerald-bright); font-weight: bold; }
+.setup-steps strong { color: var(--text-primary); }
+.setup-steps code { overflow-wrap: anywhere; }
+.setup-steps .btn-secondary { margin-top: 8px; }

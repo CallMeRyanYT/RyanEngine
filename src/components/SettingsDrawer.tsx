@@ -6,12 +6,9 @@ import {
   Download,
   Edit3,
   FolderOpen,
-  QrCode,
   RotateCw,
   Sliders,
   Trash2,
-  Wifi,
-  WifiOff,
   X,
 } from 'lucide-react';
 import {
@@ -28,14 +25,15 @@ import {
   computeTelemetryStats,
   downloadTextFile,
 } from '../services/telemetryExport';
-import type { RelayConnectionState } from '../services/relayClient';
+import { SyncPanel, type SyncProps } from './SyncPanel';
+import { UpdatesPanel } from './UpdatesPanel';
 import type { WorkerHealthStatus } from '../services/workerBridge';
 import { ChessPieceSvg, type PieceCode } from './ChessPieces';
 import type { BoardTheme } from './ChessBoard';
 
 type DrawerTab = 'engine' | 'editor' | 'telemetry';
 
-interface SettingsDrawerProps {
+interface SettingsDrawerProps extends SyncProps {
   open: boolean;
   onClose: () => void;
   config: EngineConfig;
@@ -49,14 +47,7 @@ interface SettingsDrawerProps {
   onAutoApplyMyMoveChange: (v: boolean) => void;
   boardTheme: BoardTheme;
   onBoardThemeChange: (theme: BoardTheme) => void;
-  // Relay / Live Sync
-  relayUrl: string;
-  onRelayUrlChange: (url: string) => void;
-  relayStatus: RelayConnectionState;
-  relayDetail?: string;
-  onRelayConnect: (url: string) => void;
-  onRelayDisconnect: () => void;
-  onOpenQrScanner: () => void;
+  onCheckRelayVersion: () => Promise<string | null>;
   maiaVariant: 'normal' | 'rapid' | null;
   onMaiaChange: (variant: 'normal' | 'rapid') => void;
   workerHealth: WorkerHealthStatus;
@@ -94,13 +85,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   onAutoApplyMyMoveChange,
   boardTheme,
   onBoardThemeChange,
-  relayUrl,
-  onRelayUrlChange,
-  relayStatus,
-  relayDetail,
-  onRelayConnect,
-  onRelayDisconnect,
-  onOpenQrScanner,
+  onCheckRelayVersion,
   maiaVariant,
   onMaiaChange,
   workerHealth,
@@ -117,6 +102,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   onRotateBoard,
   telemetry,
   onClearTelemetry,
+  ...sync
 }) => {
   const [activeTab, setActiveTab] = useState<DrawerTab>('engine');
   const [fenDraft, setFenDraft] = useState(fen);
@@ -194,7 +180,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
 
   if (!open) return null;
 
-  const isConnected = relayStatus === 'connected';
+  const isConnected = sync.relayStatus !== 'disconnected';
   const preset = ELO_PRESETS[config.bracket];
 
   return (
@@ -207,7 +193,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
         <div className="drawer-header">
           <div>
             <h2>Settings &amp; Tools</h2>
-            <p className="drawer-subtitle">Engine tuning, LAN PC sync, board editor &amp; telemetry</p>
+            <p className="drawer-subtitle">Engine tuning, PC sync, board editor &amp; telemetry</p>
           </div>
           <button type="button" className="icon-btn" onClick={onClose} aria-label="Close drawer">
             <X size={20} />
@@ -251,67 +237,8 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
           {/* ============== TAB 1: ENGINE & LAN SYNC ============== */}
           {activeTab === 'engine' && (
             <div className="drawer-section-stack">
-              {/* Zero-Touch PC LAN Sync */}
-              <section className="panel-card">
-                <div className="panel-card__head">
-                  <h3>Zero-Touch PC LAN Sync</h3>
-                  <span className={`status-chip is-${relayStatus}`}>
-                    {isConnected ? <Wifi size={12} /> : <WifiOff size={12} />}
-                    {relayStatus === 'connected'
-                      ? 'Synced'
-                      : relayStatus === 'connecting'
-                      ? 'Connecting'
-                      : relayStatus === 'reconnecting'
-                      ? 'Reconnecting'
-                      : 'Standalone'}
-                  </span>
-                </div>
-
-                <div className="input-row">
-                  <input
-                    type="text"
-                    className="text-input"
-                    value={relayUrl}
-                    onChange={(e) => onRelayUrlChange(e.target.value)}
-                    placeholder="ws://192.168.1.50:8765"
-                    spellCheck={false}
-                  />
-                  <button
-                    type="button"
-                    className="btn-secondary icon-only"
-                    onClick={onOpenQrScanner}
-                    title="Scan terminal QR code"
-                  >
-                    <QrCode size={17} />
-                  </button>
-                </div>
-
-                <div className="button-row">
-                  {relayStatus === 'disconnected' ? (
-                    <button
-                      type="button"
-                      className="btn-primary flex-1"
-                      onClick={() => onRelayConnect(relayUrl)}
-                    >
-                      Connect to PC Relay
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="btn-danger flex-1"
-                      onClick={onRelayDisconnect}
-                    >
-                      Disconnect Relay
-                    </button>
-                  )}
-                </div>
-
-                {relayDetail && <p className="field-hint">{relayDetail}</p>}
-                <p className="field-hint">
-                  While Live Sync is connected, PC is the single source of truth—suggestions never
-                  auto-mutate the board, and manual deviations cancel &amp; re-sync automatically.
-                </p>
-              </section>
+              <SyncPanel {...sync} />
+              <UpdatesPanel connected={sync.relayStatus === 'connected'} viaRelay={onCheckRelayVersion} />
 
               {/* Engine Mode & Opening Persona */}
               <section className="panel-card">
@@ -572,7 +499,10 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
           )}
 
           {/* ============== TAB 2: BOARD EDITOR ============== */}
-          {activeTab === 'editor' && (
+          {activeTab === 'editor' && isConnected && (
+            <p className="panel-card">Disconnect PC sync to edit the board. Your confirmed position stays here.</p>
+          )}
+          {activeTab === 'editor' && !isConnected && (
             <div className="drawer-section-stack">
               <section className="panel-card">
                 <div className="panel-card__head">

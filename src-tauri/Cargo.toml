@@ -1,6 +1,6 @@
 [package]
 name = "ryanengine"
-version = "1.1.0"
+version = "1.2.0"
 description = "RyanEngine — 100% offline cross-platform blitz chess companion"
 authors = ["RyanEngine"]
 edition = "2021"
@@ -17,3 +17,11 @@ tauri = { version = "2", features = [] }
 tauri-plugin-websocket = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tauri-plugin-opener = "2"
+
+[target.'cfg(windows)'.dependencies]
+tokio = { version = "1", features = ["net", "sync", "macros", "time", "process"] }
+tokio-tungstenite = "0.30"
+futures-util = { version = "0.3", features = ["sink"] }
+if-addrs = "0.16"
+rand = "0.10"

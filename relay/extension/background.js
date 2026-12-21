@@ -6,7 +6,7 @@
  * Contains ZERO popup UI, ZERO DOM manipulation, and ZERO input automation.
  */
 
-const RELAY_URL = 'ws://localhost:8765';
+const RELAY_URL = 'ws://127.0.0.1:8765';
 
 /** @type {WebSocket | null} */
 let socket = null;
@@ -38,7 +38,6 @@ function ensureSocket() {
       ws.send(JSON.stringify({ type: 'hello', role: 'observer', client: 'ryanengine-extension' }));
       if (pendingLatestPayload) {
         ws.send(pendingLatestPayload);
-        pendingLatestPayload = null;
       }
     };
 
@@ -65,6 +64,7 @@ function forwardBoardState(msg) {
     source: msg.source || 'extension',
   });
 
+  pendingLatestPayload = payload;
   if (socket && socket.readyState === WebSocket.OPEN) {
     try {
       socket.send(payload);
@@ -74,7 +74,6 @@ function forwardBoardState(msg) {
     }
   }
 
-  pendingLatestPayload = payload;
   ensureSocket();
 }
 
@@ -85,5 +84,3 @@ runtimeApi.onMessage.addListener((message) => {
     forwardBoardState(message);
   }
 });
-
-ensureSocket();

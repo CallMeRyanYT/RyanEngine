@@ -37,6 +37,8 @@ export class RelayClient {
   private browserWs: WebSocket | null = null;
   private tauriWs: TauriWsInstance | null = null;
   private tauriUnlisten: (() => void) | null = null;
+  private generation = 0;
+  private finishCheck?: (tag: string | null) => void;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private backoffMs = 1000;
   private readonly minBackoffMs = 1000;
@@ -56,6 +58,22 @@ export class RelayClient {
 
   public getUrl(): string {
     return this.url;
+  }
+
+  public checkVersion(): Promise<string | null> {
+    if (this.status !== 'connected' || this.finishCheck) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const finish = (tag: string | null) => {
+        clearTimeout(timer);
+        if (this.finishCheck === finish) this.finishCheck = undefined;
+        resolve(tag);
+      };
+      const timer = setTimeout(() => finish(null), 14000);
+      this.finishCheck = finish;
+      const request = JSON.stringify({ type: 'check_update' });
+      if (this.tauriWs) void this.tauriWs.send(request).catch(() => finish(null));
+      else this.browserWs?.send(request);
+    });
   }
 
   public connect(rawUrl: string): void {
@@ -132,6 +150,8 @@ export class RelayClient {
   }
 
   private disconnectInternal(): void {
+    this.generation++;
+    this.finishCheck?.(null);
     this.clearReconnectTimer();
 
     if (this.browserWs) {
@@ -183,7 +203,11 @@ export class RelayClient {
 
   private handleIncomingText(rawText: string): void {
     try {
-      const parsed = JSON.parse(rawText) as Partial<RelayBoardMessage>;
+      const parsed = JSON.parse(rawText);
+      if (parsed?.type === 'release') {
+        this.finishCheck?.(typeof parsed.tag === 'string' ? parsed.tag : null);
+        return;
+      }
       if (parsed && parsed.type === 'board_state' && typeof parsed.fen === 'string') {
         this.callbacks.onBoardUpdate({
           type: 'board_state',
@@ -203,6 +227,7 @@ export class RelayClient {
 
   private async openSocket(): Promise<void> {
     if (!this.desiredConnected || !this.url) return;
+    this.disconnectInternal();
     this.setStatus(this.status === 'reconnecting' ? 'reconnecting' : 'connecting');
 
     if (isTauriRuntime()) {
@@ -213,12 +238,13 @@ export class RelayClient {
   }
 
   private async openTauriSocket(): Promise<void> {
+    const generation = this.generation;
     try {
       const mod = await import('@tauri-apps/plugin-websocket');
       const WebSocketPlugin = mod.default;
       const ws = (await WebSocketPlugin.connect(this.url)) as unknown as TauriWsInstance;
 
-      if (!this.desiredConnected) {
+      if (!this.desiredConnected || generation !== this.generation) {
         await ws.disconnect().catch(() => undefined);
         return;
       }
@@ -227,12 +253,8 @@ export class RelayClient {
       this.backoffMs = this.minBackoffMs;
       this.setStatus('connected', this.url);
 
-      // Identify ourselves as a read-only RyanEngine companion listener
-      void ws
-        .send(JSON.stringify({ type: 'hello', role: 'companion', client: 'ryanengine' }))
-        .catch(() => undefined);
-
       this.tauriUnlisten = ws.addListener((msg) => {
+        if (this.tauriWs !== ws) return;
         if (msg.type === 'Text' && typeof msg.data === 'string') {
           this.handleIncomingText(msg.data);
         } else if (msg.type === 'Close') {
@@ -240,7 +262,9 @@ export class RelayClient {
           this.scheduleReconnect('Relay closed');
         }
       });
+      await ws.send(JSON.stringify({ type: 'hello', role: 'companion', client: 'ryanengine' }));
     } catch (err) {
+      if (generation !== this.generation) return;
       this.disconnectInternal();
       this.scheduleReconnect(
         err instanceof Error ? err.message : 'Unable to reach PC relay'

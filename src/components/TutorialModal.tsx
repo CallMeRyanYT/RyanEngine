@@ -1,5 +1,7 @@
 import React, { useState } from 'react';
-import { ChevronLeft, ChevronRight, X } from 'lucide-react';
+import { invoke } from '@tauri-apps/api/core';
+import { windowsApp } from '../services/updates';
+import { ChevronLeft, ChevronRight, FolderOpen, Puzzle, X } from 'lucide-react';
 
 interface TutorialModalProps {
   open: boolean;
@@ -32,7 +34,7 @@ const CARDS = [
   },
   {
     title: '2. Live PC Sync vs. Standalone Phone',
-    body: 'Connect to the silent LAN PC Relay (via Settings → Scan QR) to mirror your PC browser board automatically with zero PC overlays. Play your own different move anytime—RyanEngine cancels, tracks your move, and resumes seamlessly. Offline on phone? Use Standalone mode and enable Auto-Apply My Move to tap only opponent moves.',
+    body: 'Open Connect extension for setup. PC sync follows your browser board. Enable Auto-preview my reply to see the suggested move played on this board only. In standalone mode, Auto-Apply My Move lets you tap just the opponent’s moves.',
     diagram: (
       <svg viewBox="0 0 280 110" className="tutorial-svg" aria-hidden="true">
         <rect x="14" y="20" width="90" height="62" rx="8" fill="#1e293b" stroke="#475569" />
@@ -45,7 +47,7 @@ const CARDS = [
 
         <rect x="180" y="14" width="84" height="76" rx="12" fill="#1e293b" stroke="#10b981" />
         <text x="222" y="45" fill="#f8fafc" fontSize="11" fontWeight="700" textAnchor="middle">RyanEngine</text>
-        <text x="222" y="60" fill="#34d399" fontSize="9" textAnchor="middle">Green Arrow</text>
+        <text x="222" y="60" fill="#34d399" fontSize="9" textAnchor="middle">Reply preview</text>
         <text x="222" y="73" fill="#94a3b8" fontSize="8.5" textAnchor="middle">Auto Deviation Sync</text>
       </svg>
     ),
@@ -90,6 +92,8 @@ const CARDS = [
 export const TutorialModal: React.FC<TutorialModalProps> = ({ open, onClose }) => {
   const [step, setStep] = useState(0);
 
+  const [setup, setSetup] = useState(false);
+  const [folder, setFolder] = useState('');
   if (!open) return null;
 
   const card = CARDS[step];
@@ -107,9 +111,9 @@ export const TutorialModal: React.FC<TutorialModalProps> = ({ open, onClose }) =
         <div className="modal-header">
           <div className="modal-title-group">
             <span className="tutorial-badge">Quick Guide</span>
-            <span className="tutorial-counter">
+            {!setup && <span className="tutorial-counter">
               {step + 1} / {CARDS.length}
-            </span>
+            </span>}
           </div>
           <div className="inline-actions">
             <button type="button" className="link-btn" onClick={onClose}>
@@ -121,7 +125,41 @@ export const TutorialModal: React.FC<TutorialModalProps> = ({ open, onClose }) =
           </div>
         </div>
 
-        <div className="tutorial-diagram-wrap">{card.diagram}</div>
+        <div className="segmented-control">
+          <button type="button" className={setup ? 'seg-btn' : 'seg-btn is-active'}
+            aria-pressed={!setup} onClick={() => setSetup(false)}>How to play</button>
+          <button type="button" className={setup ? 'seg-btn is-active' : 'seg-btn'}
+            aria-pressed={setup} onClick={() => setSetup(true)}>
+            <Puzzle size={12} /> Connect extension
+          </button>
+        </div>
+        {setup ? <>
+          <ol className="setup-steps">
+            <li><strong>Get the extension on Windows.</strong> Open RyanEngine → ? → Connect extension.
+              Select <strong>Open extension folder</strong> and copy the path from File Explorer.
+              {windowsApp && <div>
+                <button type="button" className="btn-secondary"
+                  onClick={() => void invoke<string>('open_extension').then(setFolder).catch(() =>
+                    setFolder('Download and unzip RyanEngine-Extension.zip from GitHub Releases.'))}>
+                  <FolderOpen size={15} /> Open extension folder
+                </button>
+                {folder && <p><code>{folder}</code></p>}
+              </div>}
+            </li>
+            <li><strong>Load it once.</strong> Open <code>chrome://extensions</code> or <code>edge://extensions</code>.
+              Turn on Developer mode, select <strong>Load unpacked</strong> and choose the folder containing <code>manifest.json</code>.</li>
+            <li><strong>Start on PC.</strong> In Settings → PC board sync, choose This PC only or a network for your phone.
+              Press <strong>Start PC sync</strong>. Refresh one Chess.com practice or analysis board. Look for Synced.</li>
+            <li><strong>Pair Android.</strong> Use the same Wi-Fi or enable USB tethering or Bluetooth tethering and join
+              its network on Windows. Refresh adapters before starting sync. Tap the QR icon in phone settings and scan the PC code.</li>
+            <li><strong>Preview a reply.</strong> Enable Auto-preview my reply on each device. Browser moves always take priority.
+              Use engine help only where permitted.</li>
+          </ol>
+          <p className="modal-hint">Still waiting? Check the extension is enabled, refresh the board tab, close extra boards
+            and check that both devices are on the selected private network. Scan a fresh code after restarting sync.</p>
+          <button type="button" className="btn-primary" onClick={onClose}>Done</button>
+        </> : <>
+        <div className="tutorial-diagram-wrap mt-12">{card.diagram}</div>
 
         <h3 className="tutorial-title">{card.title}</h3>
         <p className="tutorial-body">{card.body}</p>
@@ -162,6 +200,7 @@ export const TutorialModal: React.FC<TutorialModalProps> = ({ open, onClose }) =
             </button>
           )}
         </div>
+        </>}
       </div>
     </div>
   );
