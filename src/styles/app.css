@@ -1717,6 +1717,29 @@ textarea {
 .input-row .text-input { min-width: 0; }
 .field-hint summary { cursor: pointer; color: var(--emerald-bright); }
 .modal-card { max-height: calc(100dvh - 32px); overflow-y: auto; }
+.tutorial-modal { min-width: 0; overflow-wrap: anywhere; overscroll-behavior: contain; }
+.guide-nav { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 6px; margin: 12px 0; }
+.guide-nav button, .guide-search {
+  display: flex; align-items: center; gap: 7px; min-height: 44px; padding: 8px 10px;
+  color: var(--text-secondary); background: var(--bg-elevated); border: 1px solid var(--border-subtle);
+  border-radius: 10px; font-size: 12px; font-weight: 700; text-align: left;
+}
+.guide-nav svg, .guide-search svg { flex: none; }
+.guide-nav button[aria-pressed="true"] { color: #5eead4; background: #123331; border-color: #237569; }
+.guide-nav button:hover, .guide-answer summary:hover { color: var(--text-primary); }
+.guide-action { margin: 12px 0 4px; width: 100%; }
+.guide-search { background: var(--bg-base); margin-bottom: 8px; }
+.guide-search:focus-within { border-color: #5eead4; }
+.guide-search input { min-width: 0; flex: 1; font-size: 16px; background: none; color: var(--text-primary); border: none; outline: none; }
+.guide-answer { border-top: 1px solid var(--border-strong); padding: 12px 0; font-size: 13px; line-height: 1.55; }
+.guide-answer summary { font-weight: 700; cursor: pointer; }
+.guide-answer summary::marker, .guide-answer small { color: #5eead4; }
+.guide-answer small { display: inline-block; margin-right: 7px; font-size: 10px; text-transform: uppercase; letter-spacing: .05em; }
+.guide-answer p { color: var(--text-secondary); margin: 8px 0; }
+@media (max-width: 380px) {
+  .tutorial-modal { padding: 12px; }
+  .guide-nav button { padding: 6px; font-size: 11px; }
+}
 .setup-steps { padding-left: 22px; font-size: 13px; line-height: 1.5; color: #cbd5e1; }
 .setup-steps li { padding: 0 0 10px 4px; }
 .setup-steps li::marker { color: var(--emerald-bright); font-weight: bold; }

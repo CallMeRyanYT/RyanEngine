@@ -1,8 +1,9 @@
 import { usePresence } from './usePresence';
-import React, { useState } from 'react';
-import { invoke } from '@tauri-apps/api/core';
+import React, { useEffect, useRef, useState } from 'react';
+import { invoke, isTauri } from '@tauri-apps/api/core';
 import { windowsApp } from '../services/updates';
-import { ChevronLeft, ChevronRight, FolderOpen, Puzzle, X } from 'lucide-react';
+import { BookOpen, ChevronLeft, ChevronRight, ExternalLink, FolderOpen, KeyRound, Puzzle, Search, X } from 'lucide-react';
+import { HelpTopics } from './HelpTopics';
 
 interface TutorialModalProps {
   open: boolean;
@@ -54,7 +55,7 @@ const CARDS = [
   },
   {
     title: '3. 5-Min Blitz & ⚡ Low-Time Scramble',
-    body: 'The subtle circular Human Pace Ring around the suggestion pill guides natural 5+0 rhythm without ever blocking you. Under 45 seconds, tap ⚡ Low Time for sub-120ms practical moves, Smart One-Tap Move, and Auto-Queen promotion.',
+    body: 'The ring shows a suggested thinking time. Move whenever you’re ready. When the clock runs low, tap ⚡ Low Time for quicker suggestions and automatic queen promotion. You can enable Smart One-Tap Move in Settings.',
     diagram: (
       <svg viewBox="0 0 280 110" className="tutorial-svg" aria-hidden="true">
         <rect x="20" y="18" width="240" height="44" rx="22" fill="#1e293b" stroke="#10b981" strokeWidth="1.5" />
@@ -92,7 +93,19 @@ const CARDS = [
 export const TutorialModal: React.FC<TutorialModalProps> = ({ open, onClose }) => {
   const [step, setStep] = useState(0);
 
-  const [setup, setSetup] = useState(false);
+  const [tab, setTab] = useState<'play' | 'sync' | 'token' | 'help'>('play');
+  const [linkError, setLinkError] = useState(false);
+  const [query, setQuery] = useState('');
+  const panel = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const escape = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
+    window.addEventListener('keydown', escape);
+    return () => window.removeEventListener('keydown', escape);
+  }, [open, onClose]);
+  useEffect(() => {
+    if (panel.current) panel.current.scrollTop = 0;
+  }, [tab, step, open]);
   const [folder, setFolder] = useState('');
   if (!usePresence(open)) return null;
 
@@ -103,6 +116,7 @@ export const TutorialModal: React.FC<TutorialModalProps> = ({ open, onClose }) =
     <div className="modal-backdrop" data-open={open} inert={!open} onClick={onClose}>
       <div
         className="modal-card tutorial-modal"
+        ref={panel}
         onClick={(e) => e.stopPropagation()}
         role="dialog"
         aria-modal="true"
@@ -111,13 +125,13 @@ export const TutorialModal: React.FC<TutorialModalProps> = ({ open, onClose }) =
         <div className="modal-header">
           <div className="modal-title-group">
             <span className="tutorial-badge">Quick Guide</span>
-            {!setup && <span className="tutorial-counter">
+            {tab === 'play' && <span className="tutorial-counter">
               {step + 1} / {CARDS.length}
             </span>}
           </div>
           <div className="inline-actions">
             <button type="button" className="link-btn" onClick={onClose}>
-              Skip
+              {tab === 'play' ? 'Skip' : 'Done'}
             </button>
             <button type="button" className="icon-btn" onClick={onClose} aria-label="Close tutorial">
               <X size={18} />
@@ -125,22 +139,44 @@ export const TutorialModal: React.FC<TutorialModalProps> = ({ open, onClose }) =
           </div>
         </div>
 
-        <div className="segmented-control">
-          <button type="button" className={setup ? 'seg-btn' : 'seg-btn is-active'}
-            aria-pressed={!setup} onClick={() => setSetup(false)}>How to play</button>
-          <button type="button" className={setup ? 'seg-btn is-active' : 'seg-btn'}
-            aria-pressed={setup} onClick={() => setSetup(true)}>
-            <Puzzle size={12} /> Connect extension
-          </button>
+        <div className="guide-nav" role="group" aria-label="Guide sections">
+          {([['play', 'How to play', BookOpen], ['sync', 'Connect extension', Puzzle],
+            ['token', 'GitHub token', KeyRound], ['help', 'Troubleshooting', Search]] as const)
+            .map(([id, label, Icon]) => (
+              <button key={id} type="button" aria-pressed={tab === id} onClick={() => { setQuery(''); setTab(id); }}>
+                <Icon size={15} /> {label}
+              </button>
+            ))}
         </div>
-        {setup ? <>
+        {tab === 'help' ? <HelpTopics key={query} initialQuery={query} onToken={() => setTab('token')} /> : tab === 'token' ? <>
+          <h3 className="tutorial-title">Get a fine-grained GitHub token</h3>
+          <p className="modal-hint">Only needed for private updates. Both Maia models work offline without a token.</p>
+          <button type="button" className="btn-primary guide-action" onClick={() => {
+            setLinkError(false);
+            if (isTauri()) void invoke('open_token_settings').catch(() => setLinkError(true));
+            else window.open('https://github.com/settings/personal-access-tokens/new', '_blank', 'noopener,noreferrer');
+          }}><ExternalLink size={16} /> Open GitHub token setup</button>
+          {linkError && <p role="alert">Open GitHub in your browser and follow step 1.</p>}
+          <ol className="setup-steps">
+            <li>Sign in to GitHub with an account that can open <strong>CallMeRyanYT/RyanEngine</strong>. The button opens the creation form. To find it manually, go to Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token.</li>
+            <li>Name it <strong>RyanEngine updates</strong> and set an expiration. Select <strong>CallMeRyanYT</strong> as Resource owner. If missing, see the access note below.</li>
+            <li>Under Repository access, choose <strong>Only select repositories</strong> and select <strong>RyanEngine</strong>.</li>
+            <li>Choose Add permissions → Repositories → <strong>Contents → Read-only</strong>. Leave the automatic Metadata access in place. No write access is needed.</li>
+            <li>Generate the token and copy it immediately. In RyanEngine open Settings → Engine &amp; Sync → App Updates. Paste just the token in <strong>Private GitHub Token</strong> and press <strong>Test</strong>. Look for Connected and a version.</li>
+          </ol>
+          <details className="guide-answer"><summary>Owner or repository missing?</summary>
+            <p>A fine-grained token cannot grant access you lack. A collaborator on another person's private repository may be unable to select its owner. Sign in with the correct account. If you can view Releases, download there manually. Otherwise ask the owner for access. Never use someone else's token.</p>
+          </details>
+          <p className="modal-hint">The app saves the token locally on this device. Clear the field to remove it here. If exposed, revoke it in GitHub immediately and create a replacement. Keep it out of screenshots, chat and the sync URL.</p>
+          <button type="button" className="btn-secondary guide-action" onClick={() => { setQuery('Updates'); setTab('help'); }}>Troubleshoot updates</button>
+        </> : tab === 'sync' ? <>
           <ol className="setup-steps">
             <li><strong>Get the extension on Windows.</strong> Open RyanEngine → ? → Connect extension.
               Select <strong>Open extension folder</strong> and copy the path from File Explorer.
               {windowsApp && <div>
                 <button type="button" className="btn-secondary"
                   onClick={() => void invoke<string>('open_extension').then(setFolder).catch(() =>
-                    setFolder('Download and unzip RyanEngine-Extension.zip from GitHub Releases.'))}>
+                    setFolder('Use the extension ZIP from the v1.4.5 release. Unzip it before loading.'))}>
                   <FolderOpen size={15} /> Open extension folder
                 </button>
                 {folder && <p><code>{folder}</code></p>}
@@ -157,14 +193,14 @@ export const TutorialModal: React.FC<TutorialModalProps> = ({ open, onClose }) =
           </ol>
           <p className="modal-hint">Still waiting? Check the extension is enabled, refresh the board tab, close extra boards
             and check that both devices are on the selected private network. Scan a fresh code after restarting sync.</p>
-          <button type="button" className="btn-primary" onClick={onClose}>Done</button>
+          <button type="button" className="btn-secondary guide-action" onClick={() => { setQuery('Sync'); setTab('help'); }}>Troubleshoot sync</button>
         </> : <>
         <div key={step} className="tutorial-diagram-wrap mt-12">{card.diagram}</div>
 
         <h3 className="tutorial-title">{card.title}</h3>
         <p className="tutorial-body">{card.body}</p>
 
-        <div className="tutorial-dots" aria-hidden="true">
+        <div className="tutorial-dots">
           {CARDS.map((c, idx) => (
             <button
               key={c.title}
