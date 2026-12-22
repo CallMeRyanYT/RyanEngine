@@ -2,6 +2,7 @@ import { Chess } from 'chess.js';
 import {
   cleanCastlingRights,
   diffFenMoveWithTurnRecovery,
+  getPlyFromFen,
   getTurnFromFen,
   isStartingPlacement,
   placementOnlyFromFen,
@@ -23,6 +24,8 @@ export interface SyncStateInput {
   currentFen: string;
   myColor: Color;
   activeSuggestionUci: string | null;
+  /** Per-game ply counter maintained across Live Sync frames (immune to DOM fullmove=1) */
+  syncedPlyCount?: number;
 }
 
 export interface SyncTransition {
@@ -33,6 +36,8 @@ export interface SyncTransition {
   appliedMoves: Array<{ uci: string; san: string; from: string; to: string; promotion?: string }>;
   /** Sanitized FEN immediately prior to applying `appliedMoves` (populated on `move-applied`) */
   baseFenBeforeMove?: string;
+  /** Updated per-game ply count (increments on every distinct board transition; resets only on new game) */
+  nextSyncedPlyCount: number;
   /** True when the user played a different move on PC than what RyanEngine suggested */
   userDeviated: boolean;
   /** True whenever any pending Stockfish / Maia-2 job must be immediately cancelled */
@@ -118,6 +123,7 @@ export function processRelayBoardUpdate(
   const currentIsStart = isStartingPlacement(state.currentFen);
   const currentTurn = getTurnFromFen(state.currentFen);
   const incomingExplicitTurn = explicitTurnFromFen(msg.fen);
+  const currentPly = Math.max(0, state.syncedPlyCount ?? getPlyFromFen(state.currentFen));
 
   // Fresh starting position (or starting position with stale non-white turn) -> clean new game
   if (incomingIsStart && (!currentIsStart || currentTurn !== 'w')) {
@@ -127,6 +133,7 @@ export function processRelayBoardUpdate(
       nextMyColor,
       orientationChanged,
       appliedMoves: [],
+      nextSyncedPlyCount: 0,
       userDeviated: false,
       shouldCancelEngine: true,
       shouldSuggest: nextMyColor === 'w',
@@ -158,6 +165,7 @@ export function processRelayBoardUpdate(
         nextMyColor,
         orientationChanged,
         appliedMoves: [],
+        nextSyncedPlyCount: currentPly,
         userDeviated: false,
         shouldCancelEngine: true,
         shouldSuggest: !gameOver && incomingExplicitTurn === nextMyColor,
@@ -179,6 +187,7 @@ export function processRelayBoardUpdate(
         nextMyColor,
         orientationChanged: true,
         appliedMoves: [],
+        nextSyncedPlyCount: currentPly,
         userDeviated: false,
         shouldCancelEngine: true,
         shouldSuggest: !gameOver && currentTurn === nextMyColor,
@@ -192,6 +201,7 @@ export function processRelayBoardUpdate(
       nextMyColor,
       orientationChanged: false,
       appliedMoves: [],
+      nextSyncedPlyCount: currentPly,
       userDeviated: false,
       shouldCancelEngine: false,
       shouldSuggest: false,
@@ -236,6 +246,7 @@ export function processRelayBoardUpdate(
       orientationChanged,
       appliedMoves: diff.moves,
       baseFenBeforeMove: baseFen,
+      nextSyncedPlyCount: currentPly + diff.moves.length,
       userDeviated,
       shouldCancelEngine: true,
       shouldSuggest: !gameOver && nextTurn === nextMyColor,
@@ -278,6 +289,7 @@ export function processRelayBoardUpdate(
         nextMyColor,
         orientationChanged,
         appliedMoves: [],
+        nextSyncedPlyCount: currentPly,
         userDeviated: false,
         shouldCancelEngine: false,
         shouldSuggest: false,
@@ -295,6 +307,9 @@ export function processRelayBoardUpdate(
     nextMyColor,
     orientationChanged,
     appliedMoves: [],
+    nextSyncedPlyCount: incomingIsStart
+      ? 0
+      : Math.max(currentPly + 1, getPlyFromFen(adoptedFen)),
     userDeviated: false,
     shouldCancelEngine: true,
     shouldSuggest,

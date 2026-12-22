@@ -22,6 +22,8 @@ export interface SelectionInput {
   lastMoveToSquare?: string | null;
   /** Running per-game imperfection state (cooldown, mistake count, avgCPL, safe blunder budget) */
   gameState?: GameImperfectionState;
+  /** Real per-game ply count tracked by Live Sync (overrides FEN fullmove=1 from DOM scrapers) */
+  plyOverride?: number;
   rng?: () => number;
 }
 
@@ -39,6 +41,8 @@ export interface SelectionOutput {
   cpl: number;
   /** True when move was injected by the Safe Blunder Switch */
   isSafeBlunder: boolean;
+  /** Exact diagnostic of the Safe Blunder gate for Telemetry */
+  blunderGateStatus: string;
   /** True when Stockfish Move #1 was 50-165cp better than Move #2 in a non-obvious critical position */
   isCriticalPosition: boolean;
   /** True when chosen move matched Stockfish #1 (cpl === 0) */
@@ -408,6 +412,7 @@ export function selectMove(input: SelectionInput): SelectionOutput {
       bestMate: mate,
       cpl: 0,
       isSafeBlunder: false,
+      blunderGateStatus: 'Skipped: forced single legal move',
       isCriticalPosition: false,
       matchedSfTop1: true,
       matchedSfTop3: true,
@@ -459,6 +464,7 @@ export function selectMove(input: SelectionInput): SelectionOutput {
       bestMate: bestLine?.mate ?? null,
       cpl,
       isSafeBlunder: false,
+      blunderGateStatus: 'Skipped: Pure Maia mode',
       isCriticalPosition: false,
       matchedSfTop1: bestLine ? picked.uci === bestLine.uci : true,
       matchedSfTop3:
@@ -530,6 +536,7 @@ export function selectMove(input: SelectionInput): SelectionOutput {
       bestMate,
       cpl: 0,
       isSafeBlunder: false,
+      blunderGateStatus: 'Inactive: Max Stockfish mode',
       isCriticalPosition: false,
       matchedSfTop1: true,
       matchedSfTop3: true,
@@ -566,7 +573,7 @@ export function selectMove(input: SelectionInput): SelectionOutput {
   const imperfectionLevel = input.config.imperfectionLevel ?? 'natural';
   const impScale = IMPERFECTION_LEVEL_SCALES[imperfectionLevel] ?? IMPERFECTION_LEVEL_SCALES.natural;
   const imperfectionActive = impScale.probScale > 0;
-  const ply = getPlyFromFen(cleanedFen);
+  const ply = Math.max(getPlyFromFen(cleanedFen), input.plyOverride ?? 0);
 
   const top3UciSet = new Set(evaluatedLines.slice(0, 3).map((l) => l.uci));
   const top2To5UciSet = new Set(evaluatedLines.slice(1, 5).map((l) => l.uci));
@@ -628,11 +635,16 @@ export function selectMove(input: SelectionInput): SelectionOutput {
     return true;
   };
 
+  let blunderGateStatus = input.config.safeBlundersEnabled
+    ? 'Skipped: not evaluated'
+    : 'Off (enable in Settings)';
+
   const makeFinalOutput = (
     chosenLine: UciCandidateLine,
     reason: SelectionReason,
     weightedCandidates: Array<{ line: UciCandidateLine; weight: number }>,
-    isSafeBlunder = false
+    isSafeBlunder = false,
+    gateOverride?: string
   ): SelectionOutput => {
     // For missing forced mate-in-4+ into a winning non-mate line, cap displayed CPL at 450
     const rawDrop =
@@ -650,6 +662,7 @@ export function selectMove(input: SelectionInput): SelectionOutput {
       bestMate,
       cpl,
       isSafeBlunder,
+      blunderGateStatus: gateOverride ?? blunderGateStatus,
       isCriticalPosition,
       matchedSfTop1: !isSafeBlunder && (chosenLine.uci === bestLine.uci || cpl === 0),
       matchedSfTop3: top3UciSet.has(chosenLine.uci),
@@ -664,7 +677,9 @@ export function selectMove(input: SelectionInput): SelectionOutput {
     return makeFinalOutput(
       bestLine,
       'punisher-mate',
-      evaluatedLines.slice(0, 3).map((line, idx) => ({ line, weight: idx === 0 ? 1 : 0.05 }))
+      evaluatedLines.slice(0, 3).map((line, idx) => ({ line, weight: idx === 0 ? 1 : 0.05 })),
+      false,
+      input.config.safeBlundersEnabled ? 'Skipped: forced mate <= 3' : 'Off (enable in Settings)'
     );
   }
 
@@ -678,14 +693,30 @@ export function selectMove(input: SelectionInput): SelectionOutput {
   const armedBlunder = Boolean(input.gameState?.armedBlunder);
   const blunderBudget = input.config.safeBlunderBudget ?? 1;
 
+  const positionFloorCp = input.config.bracket === 'under-1000' ? -20 : 50;
+  const passesPositionFloor = bestMoverCp >= positionFloorCp;
+
   const safeBlunderEligible =
     input.config.mode === 'human-weighted' &&
     input.config.safeBlundersEnabled &&
     !input.config.lowTimeMode &&
     ((ply >= 20 && movesSinceLastBlunder >= 8 && safeBlundersMade < blunderBudget) || armedBlunder);
 
-  const passesPositionFloor =
-    input.config.bracket === 'under-1000' ? bestMoverCp >= -20 : bestMoverCp >= 50;
+  if (input.config.mode === 'human-weighted' && input.config.safeBlundersEnabled) {
+    if (input.config.lowTimeMode) {
+      blunderGateStatus = 'Skipped: Low Time active';
+    } else if (!armedBlunder && safeBlundersMade >= blunderBudget) {
+      blunderGateStatus = `Budget reached (${safeBlundersMade}/${blunderBudget})`;
+    } else if (!armedBlunder && ply < 20) {
+      blunderGateStatus = `Skipped: ply ${ply} < 20`;
+    } else if (!armedBlunder && movesSinceLastBlunder < 8) {
+      blunderGateStatus = `Skipped: cooldown ${movesSinceLastBlunder}/8 moves`;
+    } else if (!passesPositionFloor) {
+      const sign = bestMoverCp >= 0 ? '+' : '';
+      const floorSign = positionFloorCp >= 0 ? '+' : '';
+      blunderGateStatus = `Skipped: eval ${sign}${Math.round(bestMoverCp)} cp < ${floorSign}${positionFloorCp} cp floor`;
+    }
+  }
 
   if (safeBlunderEligible && passesPositionFloor) {
     // Combine Stockfish MultiPV lines + extra `searchmoves`-scored Maia candidates
@@ -715,6 +746,11 @@ export function selectMove(input: SelectionInput): SelectionOutput {
       return true;
     };
 
+    const minBlunderDropCp = armedBlunder ? 180 : 200;
+    const tier1MinDropCp = armedBlunder ? 180 : 205;
+    const tier2MaxDropCp = armedBlunder ? 450 : 285;
+    let rngSkippedCandidate: { tier: string; san: string; drop: number } | null = null;
+
     // --- TIER 1: Cushion Blunder (Preferred, Zero Risk of Losing) ---
     // Eligible whenever bestMoverCp >= +340 (or forced mate >= M4)
     const isTier1Eligible =
@@ -732,7 +768,7 @@ export function selectMove(input: SelectionInput): SelectionOutput {
             if (line.mate !== null && line.mate > 0 && line.mate <= 3) return false;
           } else {
             const cpDrop = bestMoverCp - line.moverCp;
-            if (cpDrop < 205 || cpDrop > 450) return false;
+            if (cpDrop < tier1MinDropCp || cpDrop > 450) return false;
           }
 
           if (hasRealMaia) {
@@ -749,20 +785,36 @@ export function selectMove(input: SelectionInput): SelectionOutput {
       const tier1Cands = primaryT1.length > 0 ? primaryT1 : filterTier1(0.04);
       const tier1Chance = safeBlundersMade === 0 ? 0.68 : 0.48;
 
-      if (tier1Cands.length > 0 && (armedBlunder || rng() < tier1Chance)) {
-        const weightedT1 = tier1Cands.map((line) => ({
-          line,
-          weight: hasRealMaia
-            ? Math.max(0.05, maiaProbByUci.get(line.uci) ?? 0.05)
-            : Math.max(0.1, 1 - Math.abs(bestMoverCp - line.moverCp - 290) / 300),
-        }));
-        const chosen = weightedSample(weightedT1, rng);
-        return makeFinalOutput(
-          chosen.line,
-          'safe-blunder-cushion',
-          [...weightedT1, { line: bestLine, weight: 0.15 }],
-          true
-        );
+      if (tier1Cands.length > 0) {
+        if (armedBlunder || rng() < tier1Chance) {
+          const weightedT1 = tier1Cands.map((line) => ({
+            line,
+            weight: hasRealMaia
+              ? Math.max(0.05, maiaProbByUci.get(line.uci) ?? 0.05)
+              : Math.max(0.1, 1 - Math.abs(bestMoverCp - line.moverCp - 290) / 300),
+          }));
+          const chosen = weightedSample(weightedT1, rng);
+          const chosenDrop = Math.round(
+            bestMate !== null && bestMate >= 4 && chosen.line.mate === null
+              ? Math.min(450, Math.max(250, 500 - Math.min(250, Math.max(0, chosen.line.moverCp - 140))))
+              : Math.max(0, bestMoverCp - chosen.line.moverCp)
+          );
+          const maiaPct = Math.round((maiaProbByUci.get(chosen.line.uci) ?? 0) * 100);
+          return makeFinalOutput(
+            chosen.line,
+            'safe-blunder-cushion',
+            [...weightedT1, { line: bestLine, weight: 0.15 }],
+            true,
+            `Fired (Tier 1 Cushion, -${chosenDrop} cp, Maia ${maiaPct}%)`
+          );
+        } else {
+          const topT1 = tier1Cands[0];
+          rngSkippedCandidate = {
+            tier: 'Tier 1',
+            san: moveByUci.get(topT1.uci)!.san,
+            drop: Math.round(Math.max(0, bestMoverCp - topT1.moverCp)),
+          };
+        }
       }
     }
 
@@ -777,7 +829,7 @@ export function selectMove(input: SelectionInput): SelectionOutput {
         allBlunderCandidates.filter((line) => {
           if (!passesNonNegotiableSafeBlunderVetoes(line)) return false;
           const cpDrop = bestMoverCp - line.moverCp;
-          if (cpDrop < 200 || cpDrop > 285) return false;
+          if (cpDrop < minBlunderDropCp || cpDrop > tier2MaxDropCp) return false;
           if (line.moverCp < tier2PostFloor) return false;
 
           if (hasRealMaia) {
@@ -786,26 +838,56 @@ export function selectMove(input: SelectionInput): SelectionOutput {
           return line.multipv <= 8;
         });
 
-      const primaryT2 = filterTier2(0.14);
+      const primaryT2 = filterTier2(armedBlunder ? 0.08 : 0.14);
       const tier2Cands =
-        primaryT2.length > 0 ? primaryT2 : ply >= 36 ? filterTier2(0.08) : [];
+        primaryT2.length > 0 ? primaryT2 : ply >= 36 || armedBlunder ? filterTier2(0.08) : [];
       const tier2Chance = ply >= 40 ? 0.38 : 0.28;
 
-      if (tier2Cands.length > 0 && (armedBlunder || rng() < tier2Chance)) {
-        const weightedT2 = tier2Cands.map((line) => ({
-          line,
-          weight: hasRealMaia
-            ? Math.max(0.08, maiaProbByUci.get(line.uci) ?? 0.08)
-            : Math.max(0.1, 1 - (bestMoverCp - line.moverCp - 200) / 150),
-        }));
-        const chosen = weightedSample(weightedT2, rng);
-        return makeFinalOutput(
-          chosen.line,
-          'safe-blunder-oversight',
-          [...weightedT2, { line: bestLine, weight: 0.15 }],
-          true
-        );
+      if (tier2Cands.length > 0) {
+        if (armedBlunder || rng() < tier2Chance) {
+          const weightedT2 = tier2Cands.map((line) => ({
+            line,
+            weight: hasRealMaia
+              ? Math.max(0.08, maiaProbByUci.get(line.uci) ?? 0.08)
+              : Math.max(0.1, 1 - (bestMoverCp - line.moverCp - minBlunderDropCp) / 150),
+          }));
+          const chosen = weightedSample(weightedT2, rng);
+          const chosenDrop = Math.round(Math.max(0, bestMoverCp - chosen.line.moverCp));
+          const maiaPct = Math.round((maiaProbByUci.get(chosen.line.uci) ?? 0) * 100);
+          return makeFinalOutput(
+            chosen.line,
+            'safe-blunder-oversight',
+            [...weightedT2, { line: bestLine, weight: 0.15 }],
+            true,
+            `Fired (Tier 2 Oversight, -${chosenDrop} cp, Maia ${maiaPct}%)`
+          );
+        } else if (!rngSkippedCandidate) {
+          const topT2 = tier2Cands[0];
+          rngSkippedCandidate = {
+            tier: 'Tier 2',
+            san: moveByUci.get(topT2.uci)!.san,
+            drop: Math.round(Math.max(0, bestMoverCp - topT2.moverCp)),
+          };
+        }
       }
+    }
+
+    if (rngSkippedCandidate) {
+      blunderGateStatus = `Skipped: RNG roll (${rngSkippedCandidate.tier} ready: ${rngSkippedCandidate.san} -${rngSkippedCandidate.drop} cp)`;
+    } else {
+      // Find closest veto-passing candidate drop for clear diagnostic visibility
+      let closestSafeDrop: number | null = null;
+      for (const cand of allBlunderCandidates) {
+        if (!passesNonNegotiableSafeBlunderVetoes(cand)) continue;
+        const d = Math.round(Math.max(0, bestMoverCp - cand.moverCp));
+        if (d <= 450 && (closestSafeDrop === null || d > closestSafeDrop)) {
+          closestSafeDrop = d;
+        }
+      }
+      const rangeStr = armedBlunder ? '180-450' : '200-450';
+      blunderGateStatus = `Skipped: no safe ${rangeStr} cp candidate (closest: ${
+        closestSafeDrop !== null ? `-${closestSafeDrop} cp` : 'none'
+      })`;
     }
   }
 

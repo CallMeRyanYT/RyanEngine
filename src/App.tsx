@@ -249,6 +249,8 @@ export const App: React.FC = () => {
   const lastDispatchedAutoMoveKeyRef = useRef<string>('');
   const searchSeqRef = useRef(0);
   const autoApplyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const syncedPlyCountRef = useRef(0);
+  const [latestBlunderGate, setLatestBlunderGate] = useState<string | null>(null);
 
   fenRef.current = fen;
   myColorRef.current = myColor;
@@ -425,9 +427,12 @@ export const App: React.FC = () => {
       setThinking(true);
 
       try {
+        const isLiveSyncActive = relayStatusRef.current === 'connected';
         const result = await controller.suggestMove(targetFen, targetConfig, {
           lastMoveToSquare: lastMoveRef.current?.to ?? null,
-          rng: relayStatusRef.current === 'connected' ? positionRandom(targetFen) : undefined,
+          plyOverride: isLiveSyncActive ? syncedPlyCountRef.current : undefined,
+          deferStateCommit: isLiveSyncActive,
+          rng: isLiveSyncActive ? positionRandom(targetFen) : undefined,
         });
 
         // Drop stale result if board changed or another search superseded it
@@ -444,6 +449,7 @@ export const App: React.FC = () => {
         setSuggestion(result);
         setEvalWhiteCp(result.evalWhiteCp);
         setEvalWhiteMate(result.evalWhiteMate);
+        setLatestBlunderGate(result.blunderGateStatus ?? null);
         const gs = controller.getGameImperfectionState();
         setSafeBlundersMade(gs.safeBlundersMade);
         setArmedBlunder(gs.armedBlunder);
@@ -590,9 +596,11 @@ export const App: React.FC = () => {
           currentFen: fenRef.current,
           myColor: myColorRef.current,
           activeSuggestionUci: suggestionRef.current?.uci ?? null,
+          syncedPlyCount: syncedPlyCountRef.current,
         },
         msg
       );
+      syncedPlyCountRef.current = transition.nextSyncedPlyCount;
 
       setLastSyncDebug({
         rawFen: msg.fen,
@@ -633,9 +641,11 @@ export const App: React.FC = () => {
 
       if (transition.shouldResetGame) {
         lastMoveRef.current = null;
+        syncedPlyCountRef.current = 0;
         engineRef.current?.resetGame();
         setSafeBlundersMade(0);
         setArmedBlunder(false);
+        setLatestBlunderGate(null);
         setFen(transition.nextFen);
         setFenHistory([transition.nextFen]);
         setLastMove(null);
@@ -651,16 +661,39 @@ export const App: React.FC = () => {
         const stepChess = new Chess(sanitizeFenForMaia(transition.baseFenBeforeMove ?? previousFen));
         const newEntries: TelemetryEntry[] = [];
         const newFens: string[] = [];
+        const basePlyBeforeMoves = Math.max(
+          0,
+          transition.nextSyncedPlyCount - transition.appliedMoves.length
+        );
 
-        for (const mv of transition.appliedMoves) {
+        for (let idx = 0; idx < transition.appliedMoves.length; idx += 1) {
+          const mv = transition.appliedMoves[idx];
           const fenBefore = stepChess.fen();
-          const plyBefore = getPlyFromFen(fenBefore);
+          const plyBefore = Math.max(getPlyFromFen(fenBefore), basePlyBeforeMoves + idx);
           const side = stepChess.turn();
           stepChess.move({ from: mv.from, to: mv.to, promotion: mv.promotion });
           const fenAfter = stepChess.fen();
           newFens.push(fenAfter);
 
-          const followedSug = prevSug?.fen === fenBefore && prevSug.uci === mv.uci ? prevSug : null;
+          const followedSug =
+            prevSug &&
+            placementOnlyFromFen(prevSug.fen) === placementOnlyFromFen(fenBefore) &&
+            prevSug.uci === mv.uci
+              ? prevSug
+              : null;
+
+          // Commit Live Sync game-imperfection / Safe Blunder state ONLY once the board reflects the played move
+          if (followedSug) {
+            engineRef.current?.commitPlayedSuggestion(followedSug);
+            const gs = engineRef.current?.getGameImperfectionState();
+            if (gs) {
+              setSafeBlundersMade(gs.safeBlundersMade);
+              setArmedBlunder(gs.armedBlunder);
+            }
+          } else if (side === transition.nextMyColor) {
+            engineRef.current?.recordExternalMove();
+          }
+
           newEntries.push({
             id: createEntryId(),
             moveNumber: Math.floor(plyBefore / 2) + 1,
@@ -678,6 +711,7 @@ export const App: React.FC = () => {
             postMoveWhiteMate: followedSug ? followedSug.postMoveWhiteMate : null,
             cpl: followedSug ? followedSug.cpl : null,
             isSafeBlunder: followedSug ? followedSug.isSafeBlunder : false,
+            blunderGateStatus: followedSug ? followedSug.blunderGateStatus : undefined,
             isCriticalPosition: followedSug ? followedSug.isCriticalPosition : false,
             matchedSfTop1: followedSug ? followedSug.matchedSfTop1 : undefined,
             matchedSfTop3: followedSug ? followedSug.matchedSfTop3 : undefined,
@@ -707,15 +741,11 @@ export const App: React.FC = () => {
       }
 
       if (transition.kind === 'fen-reset') {
-        engineRef.current?.resetGame();
-        setTelemetry([]);
-        setSafeBlundersMade(0);
-        setArmedBlunder(false);
-        setEvalWhiteCp(0);
-        setEvalWhiteMate(null);
+        // Non-new-game FEN recovery / turn correction: NEVER wipe Safe Blunder counters,
+        // armed state, syncedPlyCount, or telemetry! Only adopt the synced board position.
         lastMoveRef.current = null;
         setFen(transition.nextFen);
-        setFenHistory([transition.nextFen]);
+        setFenHistory((prev) => [...prev, transition.nextFen]);
         setLastMove(null);
         setDeviationBanner(null);
       }
@@ -1047,6 +1077,15 @@ export const App: React.FC = () => {
     const nextArmed = !armedBlunder;
     engineRef.current?.setArmedBlunder(nextArmed);
     setArmedBlunder(nextArmed);
+    if (
+      nextArmed &&
+      !editModeRef.current &&
+      !waitingForBoard &&
+      !gameOverLabel &&
+      getTurnFromFen(fenRef.current) === myColorRef.current
+    ) {
+      void runEngineSuggestion(fenRef.current, configRef.current, myColorRef.current);
+    }
   };
 
   const handleKillAutoMove = () => {
@@ -1129,8 +1168,10 @@ export const App: React.FC = () => {
     relayRef.current?.sendCancelMove();
     void cancelAccessibilityMove();
     engineRef.current?.resetGame();
+    syncedPlyCountRef.current = 0;
     setSafeBlundersMade(0);
     setArmedBlunder(false);
+    setLatestBlunderGate(null);
     if (syncActive) {
       if (!ignoredPlacement.current && fenRef.current !== STARTING_FEN) {
         ignoredPlacement.current = placementOnlyFromFen(fenRef.current);
@@ -1698,6 +1739,8 @@ export const App: React.FC = () => {
         safeBlundersMade={safeBlundersMade}
         armedBlunder={armedBlunder}
         onToggleArmBlunder={handleToggleArmBlunder}
+        latestBlunderGate={latestBlunderGate}
+        syncedPlyCount={syncedPlyCountRef.current}
         smartOneTap={smartOneTap}
         onSmartOneTapChange={setSmartOneTap}
         autoQueen={autoQueen}

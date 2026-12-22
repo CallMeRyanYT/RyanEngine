@@ -26,6 +26,13 @@ export interface SuggestOptions {
   rng?: () => number;
   /** External AbortSignal for instant deviation cancellation */
   signal?: AbortSignal;
+  /** Real per-game ply count tracked by Live Sync (overrides FEN fullmove=1 from DOM scrapers) */
+  plyOverride?: number;
+  /**
+   * When true (Live Sync mode), do NOT increment `safeBlundersMade` / clear `armedBlunder`
+   * until the synced board confirms the suggested move was actually played via `commitPlayedSuggestion`.
+   */
+  deferStateCommit?: boolean;
 }
 
 /**
@@ -131,6 +138,38 @@ export class RyanEngineController {
     return this.gameState.armedBlunder;
   }
 
+  /**
+   * Commit a previously suggested engine move into per-game imperfection / Safe Blunder state
+   * (called by Live Sync as soon as the synced PC/Phone board reflects that the move was played).
+   */
+  public commitPlayedSuggestion(
+    sug: Pick<
+      EngineSuggestion,
+      'cpl' | 'isCriticalPosition' | 'matchedSfTop1' | 'matchedSfTop3' | 'isSafeBlunder' | 'reason'
+    >
+  ): void {
+    if (sug.reason === 'book') return;
+    this.recordSelectionIntoGameState(
+      sug.cpl,
+      sug.isCriticalPosition,
+      sug.matchedSfTop1,
+      sug.matchedSfTop3,
+      sug.isSafeBlunder,
+      sug.reason
+    );
+  }
+
+  /**
+   * Advance move cooldown counters when the user plays their own move in Live Sync
+   * (never resets or consumes Safe Blunder budget or armed state).
+   */
+  public recordExternalMove(): void {
+    this.gameState.movesSinceLastBlunder += 1;
+    this.gameState.movesSinceLastMistake += 1;
+    this.gameState.consecutiveTop1Streak = 0;
+    this.gameState.consecutiveTop3Streak = 0;
+  }
+
   private recordSelectionIntoGameState(
     cpl: number,
     isCriticalPosition: boolean,
@@ -228,7 +267,7 @@ export class RyanEngineController {
     options.signal?.addEventListener('abort', onExternalAbort, { once: true });
 
     const turn = getTurnFromFen(cleanedFen);
-    const ply = getPlyFromFen(cleanedFen);
+    const ply = Math.max(getPlyFromFen(cleanedFen), options.plyOverride ?? 0);
     const tacticalTension = computeTacticalTension(chess, legalMoves);
     // ONLY used to convert side-to-move `moverCp` to UI Eval Bar `whiteCp`!
     const signToWhite = turn === 'w' ? 1 : -1;
@@ -279,6 +318,9 @@ export class RyanEngineController {
             postMoveWhiteMate: null,
             cpl: 0,
             isSafeBlunder: false,
+            blunderGateStatus: config.safeBlundersEnabled
+              ? 'Skipped: opening book'
+              : 'Off (enable in Settings)',
             isCriticalPosition: false,
             matchedSfTop1: true,
             matchedSfTop3: true,
@@ -381,7 +423,7 @@ export class RyanEngineController {
           if (missingMaiaTop6.length > 0 && !jobAbort.signal.aborted) {
             try {
               const probeRes = await this.uciEngine.analyze(cleanedFen, {
-                movetimeMs: 85,
+                movetimeMs: 110,
                 multiPv: missingMaiaTop6.length,
                 searchMoves: missingMaiaTop6,
                 signal: jobAbort.signal,
@@ -407,6 +449,7 @@ export class RyanEngineController {
         extraBlunderLines,
         lastMoveToSquare: options.lastMoveToSquare ?? null,
         gameState: this.gameState,
+        plyOverride: ply,
         rng: options.rng,
       });
 
@@ -481,14 +524,16 @@ export class RyanEngineController {
         return null;
       }
 
-      this.recordSelectionIntoGameState(
-        selected.cpl,
-        selected.isCriticalPosition,
-        selected.matchedSfTop1,
-        selected.matchedSfTop3,
-        selected.isSafeBlunder,
-        selected.reason
-      );
+      if (!options.deferStateCommit) {
+        this.recordSelectionIntoGameState(
+          selected.cpl,
+          selected.isCriticalPosition,
+          selected.matchedSfTop1,
+          selected.matchedSfTop3,
+          selected.isSafeBlunder,
+          selected.reason
+        );
+      }
 
       // --- STAGE 4: Cognitive Pacing Model ---
       const entropyBits = policy.isFallback
@@ -551,6 +596,7 @@ export class RyanEngineController {
         postMoveWhiteMate,
         cpl: Math.round(selected.cpl),
         isSafeBlunder: selected.isSafeBlunder,
+        blunderGateStatus: selected.blunderGateStatus,
         isCriticalPosition: selected.isCriticalPosition,
         matchedSfTop1: selected.matchedSfTop1,
         matchedSfTop3: selected.matchedSfTop3,

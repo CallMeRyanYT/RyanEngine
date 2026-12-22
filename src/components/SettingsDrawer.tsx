@@ -59,6 +59,8 @@ interface SettingsDrawerProps extends SyncProps {
   safeBlundersMade: number;
   armedBlunder: boolean;
   onToggleArmBlunder: () => void;
+  latestBlunderGate?: string | null;
+  syncedPlyCount?: number;
   smartOneTap: boolean;
   onSmartOneTapChange: (v: boolean) => void;
   autoQueen: boolean;
@@ -109,6 +111,8 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   safeBlundersMade,
   armedBlunder,
   onToggleArmBlunder,
+  latestBlunderGate,
+  syncedPlyCount,
   smartOneTap,
   onSmartOneTapChange,
   autoQueen,
@@ -907,6 +911,23 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                     </strong>
                   </div>
                 </div>
+                <div className="health-list mt-12">
+                  <div className="health-row">
+                    <span>Blunder Gate</span>
+                    <strong
+                      className={
+                        latestBlunderGate?.startsWith('Fired')
+                          ? 'text-emerald'
+                          : latestBlunderGate?.startsWith('Skipped')
+                          ? 'text-amber'
+                          : ''
+                      }
+                    >
+                      {latestBlunderGate ??
+                        (config.safeBlundersEnabled ? 'Waiting for your turn' : 'Off (enable in Settings)')}
+                    </strong>
+                  </div>
+                </div>
               </section>
 
               <section className="panel-card">
@@ -917,6 +938,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                       <span>Side to Move / Orientation</span>
                       <strong className="text-emerald">
                         {lastSyncDebug.turn === 'w' ? 'White (w)' : 'Black (b)'} · {lastSyncDebug.orientation}
+                        {typeof syncedPlyCount === 'number' ? ` · Ply ${syncedPlyCount}` : ''}
                       </strong>
                     </div>
                     <div className="health-row">

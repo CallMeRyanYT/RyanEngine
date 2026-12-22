@@ -231,6 +231,8 @@ export interface EngineSuggestion {
   cpl: number;
   /** True when this move was an intentional Safe Blunder injection */
   isSafeBlunder: boolean;
+  /** Human-readable diagnostic describing why Safe Blunder fired or was skipped on this move */
+  blunderGateStatus?: string;
   /** True when Stockfish Move #1 was 50-165cp better than Move #2 (non-forced critical position) */
   isCriticalPosition: boolean;
   /** True when the chosen move matched Stockfish's #1 move (cpl === 0) */
@@ -274,6 +276,7 @@ export interface TelemetryEntry {
   postMoveWhiteMate?: number | null;
   cpl: number | null;
   isSafeBlunder?: boolean;
+  blunderGateStatus?: string;
   isCriticalPosition?: boolean;
   matchedSfTop1?: boolean;
   matchedSfTop3?: boolean;
