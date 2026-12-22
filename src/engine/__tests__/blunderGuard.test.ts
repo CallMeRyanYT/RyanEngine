@@ -899,4 +899,198 @@ describe('Blunder Guard Regression Suite', () => {
     });
     expect(move13Armed.uci).not.toBe('d8d5');
   });
+
+  it('Quiet Critical-Move Relaxation: applies 0.55x penalty to non-obvious quiet SF #1 (gap >= 45cp, Maia < 0.30)', () => {
+    const fen = 'r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 0 7';
+    const config = createDefaultEngineConfig('1000-plus', 'natural'); // maxCpDrop = 65
+    // b2b4 is a subtle quiet pawn break (+88) with gap = 48cp (>= 45) over c1e3 (+40) and c1g5 (+36)
+    const sfAnalysis = {
+      bestMove: 'b2b4',
+      depth: 14,
+      elapsedMs: 120,
+      lines: [
+        { multipv: 1, uci: 'b2b4', moverCp: 88, mate: null, depth: 14, pv: ['b2b4'] },
+        { multipv: 2, uci: 'c1e3', moverCp: 40, mate: null, depth: 14, pv: ['c1e3'] },
+        { multipv: 3, uci: 'c1g5', moverCp: 36, mate: null, depth: 14, pv: ['c1g5'] },
+        { multipv: 4, uci: 'h2h3', moverCp: 32, mate: null, depth: 14, pv: ['h2h3'] },
+      ],
+    };
+
+    const nonObviousPolicy = {
+      moves: [
+        { uci: 'b2b4', san: 'b4', probability: 0.20 }, // < 0.30 -> relaxes!
+        { uci: 'c1e3', san: 'Be3', probability: 0.25 },
+        { uci: 'c1g5', san: 'Bg5', probability: 0.25 },
+        { uci: 'h2h3', san: 'h3', probability: 0.15 },
+      ],
+      winProbability: 0.56,
+      modelName: 'test-maia',
+      isFallback: false,
+      inferenceMs: 10,
+    };
+    const obviousPolicy = {
+      ...nonObviousPolicy,
+      moves: [
+        { uci: 'b2b4', san: 'b4', probability: 0.34 }, // >= 0.30 -> does NOT relax!
+        { uci: 'c1e3', san: 'Be3', probability: 0.25 },
+        { uci: 'c1g5', san: 'Bg5', probability: 0.25 },
+        { uci: 'h2h3', san: 'h3', probability: 0.15 },
+      ],
+    };
+
+    const relaxed = selectMove({
+      fen,
+      config,
+      policy: nonObviousPolicy,
+      uci: sfAnalysis,
+      rng: () => 0.95,
+    });
+    const obvious = selectMove({
+      fen,
+      config,
+      policy: obviousPolicy,
+      uci: sfAnalysis,
+      rng: () => 0.95,
+    });
+
+    const wRelaxed = relaxed.topCandidates.find((c) => c.uci === 'b2b4')?.weight ?? 0;
+    const wObvious = obvious.topCandidates.find((c) => c.uci === 'b2b4')?.weight ?? 0;
+    expect(wObvious).toBeGreaterThan(0);
+    // Non-obvious quiet #1 gets relaxed significantly relative to obvious >= 0.30 quiet #1
+    expect(wRelaxed).toBeLessThan(wObvious * 0.65);
+
+    // Captures / checks (e.g. Bxf7+ = c4f7) MUST NOT trigger quiet-move relaxation
+    const captureSf = {
+      bestMove: 'c4f7',
+      depth: 14,
+      elapsedMs: 120,
+      lines: [
+        { multipv: 1, uci: 'c4f7', moverCp: 88, mate: null, depth: 14, pv: ['c4f7'] },
+        { multipv: 2, uci: 'c1e3', moverCp: 40, mate: null, depth: 14, pv: ['c1e3'] },
+      ],
+    };
+    const captureOut = selectMove({
+      fen,
+      config,
+      policy: {
+        ...nonObviousPolicy,
+        moves: [
+          { uci: 'c4f7', san: 'Bxf7+', probability: 0.20 },
+          { uci: 'c1e3', san: 'Be3', probability: 0.25 },
+        ],
+      },
+      uci: captureSf,
+      rng: () => 0.95,
+    });
+    const wCapture = captureOut.topCandidates.find((c) => c.uci === 'c4f7')?.weight ?? 0;
+    expect(wCapture).toBeGreaterThan(wRelaxed);
+  });
+
+  it('Soft Top-3 Streak Breaker: boosts safe Maia-plausible #4-#7 after 4 (<1000) / 5 (1000+) moves without throwing edge', () => {
+    const fen = 'r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 0 7';
+    const config = createDefaultEngineConfig('under-1000', 'natural'); // top3StreakCap = 4
+    const sfAnalysis = {
+      bestMove: 'c1g5',
+      depth: 14,
+      elapsedMs: 120,
+      lines: [
+        { multipv: 1, uci: 'c1g5', moverCp: 40, mate: null, depth: 14, pv: ['c1g5'] },
+        { multipv: 2, uci: 'c1e3', moverCp: 35, mate: null, depth: 14, pv: ['c1e3'] },
+        { multipv: 3, uci: 'h2h3', moverCp: 30, mate: null, depth: 14, pv: ['h2h3'] },
+        { multipv: 4, uci: 'a2a3', moverCp: 20, mate: null, depth: 14, pv: ['a2a3'] }, // safe #4!
+        { multipv: 5, uci: 'c4b3', moverCp: 15, mate: null, depth: 14, pv: ['c4b3'] }, // safe #5!
+      ],
+    };
+    const policy = {
+      moves: [
+        { uci: 'c1g5', san: 'Bg5', probability: 0.35 },
+        { uci: 'c1e3', san: 'Be3', probability: 0.30 },
+        { uci: 'h2h3', san: 'h3', probability: 0.20 },
+        { uci: 'a2a3', san: 'a3', probability: 0.08 },
+        { uci: 'c4b3', san: 'Bb3', probability: 0.07 },
+      ],
+      winProbability: 0.54,
+      modelName: 'test-maia',
+      isFallback: false,
+      inferenceMs: 10,
+    };
+
+    const baseGs = {
+      minorMistakesMade: 0,
+      movesSinceLastMistake: 1,
+      consecutiveTop1Streak: 0,
+      consecutiveTop3Streak: 0,
+      safeBlundersMade: 0,
+      movesSinceLastBlunder: 8,
+      armedBlunder: false,
+      engineMovesPlayed: 6,
+      totalCpl: 40,
+      avgCPL: 6.7,
+      criticalPositionsSeen: 0,
+      criticalTopHits: 0,
+      sfTop1Matches: 2,
+      sfTop3Matches: 5,
+    };
+
+    const beforeStreak = selectMove({
+      fen,
+      config,
+      policy,
+      uci: sfAnalysis,
+      gameState: baseGs,
+      rng: () => 0.5,
+    });
+    const atTop3Cap = selectMove({
+      fen,
+      config,
+      policy,
+      uci: sfAnalysis,
+      gameState: { ...baseGs, consecutiveTop3Streak: 4 },
+      rng: () => 0.5,
+    });
+
+    const deepWeightBefore = beforeStreak.topCandidates
+      .filter((c) => c.uci === 'a2a3' || c.uci === 'c4b3')
+      .reduce((acc, c) => acc + c.weight, 0);
+    const deepWeightAtCap = atTop3Cap.topCandidates
+      .filter((c) => c.uci === 'a2a3' || c.uci === 'c4b3')
+      .reduce((acc, c) => acc + c.weight, 0);
+
+    const oddsBefore = deepWeightBefore / Math.max(1e-6, 1 - deepWeightBefore);
+    const oddsAtCap = deepWeightAtCap / Math.max(1e-6, 1 - deepWeightAtCap);
+    expect(deepWeightAtCap).toBeGreaterThan(deepWeightBefore);
+    expect(oddsAtCap).toBeGreaterThan(oddsBefore * 3.0);
+
+    // Must NOT boost a #4 move that throws away a >= +150 winning edge below +100
+    const losingDeepSf = {
+      bestMove: 'c1g5',
+      depth: 14,
+      elapsedMs: 120,
+      lines: [
+        { multipv: 1, uci: 'c1g5', moverCp: 170, mate: null, depth: 14, pv: ['c1g5'] },
+        { multipv: 2, uci: 'c1e3', moverCp: 165, mate: null, depth: 14, pv: ['c1e3'] },
+        { multipv: 3, uci: 'h2h3', moverCp: 155, mate: null, depth: 14, pv: ['h2h3'] },
+        { multipv: 4, uci: 'a2a3', moverCp: 75, mate: null, depth: 14, pv: ['a2a3'] }, // drops +170 -> +75 (< +100)
+      ],
+    };
+    const noThrowBefore = selectMove({
+      fen,
+      config,
+      policy,
+      uci: losingDeepSf,
+      gameState: baseGs,
+      rng: () => 0.5,
+    });
+    const noThrowAtCap = selectMove({
+      fen,
+      config,
+      policy,
+      uci: losingDeepSf,
+      gameState: { ...baseGs, consecutiveTop3Streak: 5 },
+      rng: () => 0.5,
+    });
+    const wLoseBefore = noThrowBefore.topCandidates.find((c) => c.uci === 'a2a3')?.weight ?? 0;
+    const wLoseAtCap = noThrowAtCap.topCandidates.find((c) => c.uci === 'a2a3')?.weight ?? 0;
+    expect(wLoseAtCap).toBeCloseTo(wLoseBefore, 5);
+  });
 });

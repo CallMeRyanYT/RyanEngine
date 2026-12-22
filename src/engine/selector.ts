@@ -45,6 +45,8 @@ export interface SelectionOutput {
   matchedSfTop1: boolean;
   /** True when chosen move was inside Stockfish's Top 3 MultiPV moves */
   matchedSfTop3: boolean;
+  /** Stockfish criticality gap (bestMoverCp - secondBestMoverCp) in centipawns */
+  critGapCp: number;
   reason: SelectionReason;
   topCandidates: CandidateSummary[];
 }
@@ -66,6 +68,16 @@ const HARD_MINOR_MISTAKE_CEILING = 175;
 const HARD_CRUISE_CEILING = 250;
 /** Multiplier applied to Stockfish #1 weight when consecutiveTop1Streak >= streakCap */
 const STREAK_BREAKER_TOP1_PENALTY = 0.25;
+/** Multiplier applied to Stockfish #1 weight when it is a non-obvious quiet critical move */
+const QUIET_CRITICAL_TOP1_PENALTY = 0.55;
+/** Weight boost for safe Maia-plausible #4-#7 candidates when consecutiveTop3Streak >= top3StreakCap */
+const TOP3_STREAK_DEEP_BOOST = 4.0;
+/** Stronger boost if Top-3 streak persists past cap */
+const TOP3_STREAK_DEEP_BOOST_EXTRA = 7.0;
+/** Gentle Top-3 dampening while the soft Top-3 streak breaker is armed and a safe #4-#7 exists */
+const TOP3_STREAK_TOP3_DAMPEN = 0.40;
+/** Stronger Top-3 dampening if Top-3 streak persists past cap */
+const TOP3_STREAK_TOP3_DAMPEN_EXTRA = 0.22;
 
 /**
  * Sample an item from weighted probabilities using `rng()`.
@@ -399,6 +411,7 @@ export function selectMove(input: SelectionInput): SelectionOutput {
       isCriticalPosition: false,
       matchedSfTop1: true,
       matchedSfTop3: true,
+      critGapCp: 0,
       reason: 'forced',
       topCandidates: [
         {
@@ -452,6 +465,10 @@ export function selectMove(input: SelectionInput): SelectionOutput {
         evaluatedLines.length === 0
           ? true
           : evaluatedLines.slice(0, 3).some((l) => l.uci === picked.uci),
+      critGapCp:
+        evaluatedLines.length >= 2
+          ? Math.max(0, evaluatedLines[0].moverCp - evaluatedLines[1].moverCp)
+          : 0,
       reason: 'pure-maia',
       topCandidates: [...weighted]
         .sort((a, b) => b.weight - a.weight)
@@ -516,6 +533,7 @@ export function selectMove(input: SelectionInput): SelectionOutput {
       isCriticalPosition: false,
       matchedSfTop1: true,
       matchedSfTop3: true,
+      critGapCp: secondLine ? Math.max(0, bestMoverCp - secondLine.moverCp) : 0,
       reason: 'max-stockfish',
       topCandidates: buildTopCandidates(
         evaluatedLines.slice(0, 3).map((line, idx) => ({ line, weight: idx === 0 ? 1 : 0.01 }))
@@ -551,9 +569,64 @@ export function selectMove(input: SelectionInput): SelectionOutput {
   const ply = getPlyFromFen(cleanedFen);
 
   const top3UciSet = new Set(evaluatedLines.slice(0, 3).map((l) => l.uci));
+  const top2To5UciSet = new Set(evaluatedLines.slice(1, 5).map((l) => l.uci));
+  const rank4To7UciSet = new Set(evaluatedLines.slice(3, 7).map((l) => l.uci));
   const consecutiveTop1Streak = input.gameState?.consecutiveTop1Streak ?? 0;
+  const consecutiveTop3Streak = input.gameState?.consecutiveTop3Streak ?? 0;
   const streakCap = Math.max(1, input.config.streakCap ?? 3);
+  const top3StreakCap = Math.max(
+    2,
+    input.config.top3StreakCap ?? (input.config.bracket === 'under-1000' ? 4 : 5)
+  );
   const streakBreakerArmed = imperfectionActive && consecutiveTop1Streak >= streakCap;
+  const top3StreakBreakerArmed =
+    imperfectionActive &&
+    input.config.mode === 'human-weighted' &&
+    consecutiveTop3Streak >= top3StreakCap;
+
+  // Quiet Critical-Move Relaxation:
+  // Detect quiet SF #1 (no capture, no check, no promotion, no king evasion, no Q/R rescue)
+  // with moderate/high criticality (cpGap >= 45) where Maia doesn't see it as overwhelmingly obvious (< 0.30).
+  const isBestMoveQuiet =
+    !bestMoveObj.captured &&
+    !bestMoveObj.promotion &&
+    !bestMoveObj.san.includes('+') &&
+    !bestMoveObj.san.includes('#') &&
+    !isForcedCheckEvasion &&
+    !isMajorPieceRescue;
+  const bestMaiaProbEarly = maiaProbByUci.get(bestLine.uci) ?? 0;
+  const quietCriticalRelaxArmed = Boolean(
+    imperfectionActive &&
+      input.config.mode === 'human-weighted' &&
+      secondLine &&
+      isBestMoveQuiet &&
+      topGap >= 45 &&
+      !hasForcedMateIn4(bestLine) &&
+      hasRealMaia &&
+      bestMaiaProbEarly < 0.3
+  );
+
+  // Safe Maia-plausible #4-#7 predicate for Soft Top-3 Streak Breaker:
+  // Never loses a winning edge, never walks into mate-in-4, never hangs a major piece cleanly.
+  const isSafePlausibleDeepAlt = (
+    line: UciCandidateLine,
+    defendingTight: boolean
+  ): boolean => {
+    if (!rank4To7UciSet.has(line.uci)) return false;
+    const moveObj = moveByUci.get(line.uci);
+    if (!moveObj) return false;
+    const cpDrop = Math.max(0, bestMoverCp - line.moverCp);
+    if (bestMoverCp >= 150 && line.moverCp < 100) return false;
+    if (bestMoverCp >= -50 && line.moverCp < -130) return false;
+    if (defendingTight && cpDrop > 35) return false;
+    if (allowsMateIn4(line)) return false;
+    if (hangsMajorPieceCleanly(cleanedFen, moveObj, cpDrop)) return false;
+    if (allowsCleanQueenOrRookHangIn1Ply(cleanedFen, moveObj)) return false;
+    if (hasRealMaia) {
+      return (maiaProbByUci.get(line.uci) ?? 0) >= 0.03;
+    }
+    return true;
+  };
 
   const makeFinalOutput = (
     chosenLine: UciCandidateLine,
@@ -580,6 +653,7 @@ export function selectMove(input: SelectionInput): SelectionOutput {
       isCriticalPosition,
       matchedSfTop1: !isSafeBlunder && (chosenLine.uci === bestLine.uci || cpl === 0),
       matchedSfTop3: top3UciSet.has(chosenLine.uci),
+      critGapCp: Math.max(0, topGap),
       reason,
       topCandidates: buildTopCandidates(weightedCandidates),
     };
@@ -814,10 +888,31 @@ export function selectMove(input: SelectionInput): SelectionOutput {
       });
 
       const maxLogit = Math.max(...scored.map((s) => s.logit));
+      const hasCruiseQuietAlt = cruisePool.some((l) => top2To5UciSet.has(l.uci));
+      const hasCruiseDeepAlt =
+        top3StreakBreakerArmed && cruisePool.some((l) => isSafePlausibleDeepAlt(l, false));
+      const cruiseDeepBoost =
+        consecutiveTop3Streak > top3StreakCap
+          ? TOP3_STREAK_DEEP_BOOST_EXTRA
+          : TOP3_STREAK_DEEP_BOOST;
+      const cruiseTop3Dampen =
+        consecutiveTop3Streak > top3StreakCap
+          ? TOP3_STREAK_TOP3_DAMPEN_EXTRA
+          : TOP3_STREAK_TOP3_DAMPEN;
       const weighted = scored.map((s) => {
         let weight = Math.exp(s.logit - maxLogit);
         if (streakBreakerArmed && s.line.uci === bestLine.uci) {
           weight *= STREAK_BREAKER_TOP1_PENALTY;
+        }
+        if (quietCriticalRelaxArmed && hasCruiseQuietAlt && s.line.uci === bestLine.uci) {
+          weight *= QUIET_CRITICAL_TOP1_PENALTY;
+        }
+        if (hasCruiseDeepAlt) {
+          if (isSafePlausibleDeepAlt(s.line, false)) {
+            weight *= cruiseDeepBoost;
+          } else if (top3UciSet.has(s.line.uci)) {
+            weight *= cruiseTop3Dampen;
+          }
         }
         return { line: s.line, weight };
       });
@@ -845,8 +940,8 @@ export function selectMove(input: SelectionInput): SelectionOutput {
       input.config.criticalMissChance * impScale.probScale * postBlunderTighten
     );
 
-    // Check Moves #2–#4 for natural human candidates passing the Safety Floor
-    const criticalAlts = evaluatedLines.slice(1, 4).filter((line) => {
+    // Check Moves #2–#5 for natural human candidates passing the Safety Floor
+    const criticalAlts = evaluatedLines.slice(1, 5).filter((line) => {
       const moveObj = moveByUci.get(line.uci)!;
       const cpDrop = bestMoverCp - line.moverCp;
       if (cpDrop > HARD_MINOR_MISTAKE_CEILING) return false;
@@ -873,12 +968,17 @@ export function selectMove(input: SelectionInput): SelectionOutput {
     });
 
     if (criticalAlts.length > 0 && rng() < criticalMissProb) {
-      const weightedAlts = criticalAlts.map((line) => ({
-        line,
-        weight: hasRealMaia
+      const hasDeepCritAlt =
+        top3StreakBreakerArmed && criticalAlts.some((l) => isSafePlausibleDeepAlt(l, false));
+      const weightedAlts = criticalAlts.map((line) => {
+        let weight = hasRealMaia
           ? Math.max(0.05, Math.pow(maiaProbByUci.get(line.uci) ?? 0.08, 0.75))
-          : Math.max(0.1, 1 - (bestMoverCp - line.moverCp) / 210),
-      }));
+          : Math.max(0.1, 1 - (bestMoverCp - line.moverCp) / 210);
+        if (hasDeepCritAlt && isSafePlausibleDeepAlt(line, false)) {
+          weight *= 2.0;
+        }
+        return { line, weight };
+      });
       const pickedAlt = weightedSample(weightedAlts, rng);
       return makeFinalOutput(pickedAlt.line, 'critical-imperfection', [
         ...weightedAlts,
@@ -1004,10 +1104,25 @@ export function selectMove(input: SelectionInput): SelectionOutput {
     });
 
     const maxLogit = Math.max(...scored.map((s) => s.logit));
+    const sfFallbackDefending = bestMoverCp <= -50;
+    const hasSfFallbackDeepAlt =
+      top3StreakBreakerArmed &&
+      safePool.some((l) => isSafePlausibleDeepAlt(l, sfFallbackDefending));
+    const sfDeepBoost =
+      consecutiveTop3Streak > top3StreakCap
+        ? TOP3_STREAK_DEEP_BOOST_EXTRA
+        : TOP3_STREAK_DEEP_BOOST;
     const weighted = scored.map((s) => {
       let weight = Math.exp(s.logit - maxLogit);
       if (streakBreakerArmed && hasAltInSafePool && s.line.uci === bestLine.uci) {
         weight *= STREAK_BREAKER_TOP1_PENALTY;
+      }
+      if (hasSfFallbackDeepAlt) {
+        if (isSafePlausibleDeepAlt(s.line, sfFallbackDefending)) {
+          weight *= sfDeepBoost;
+        } else if (top3UciSet.has(s.line.uci)) {
+          weight *= TOP3_STREAK_TOP3_DAMPEN;
+        }
       }
       return { line: s.line, weight };
     });
@@ -1025,12 +1140,22 @@ export function selectMove(input: SelectionInput): SelectionOutput {
   const humanSafeMoves = safePool.filter((line) => {
     const p = maiaProbByUci.get(line.uci) ?? 0;
     if (p >= minP) return true;
+    if (top3StreakBreakerArmed && isSafePlausibleDeepAlt(line, defendingUnderPressure)) {
+      return true;
+    }
+    if (quietCriticalRelaxArmed && top2To5UciSet.has(line.uci) && p >= 0.04) {
+      return true;
+    }
     if (!imperfectionActive || p < 0.015) return false;
     return !top3UciSet.has(line.uci) ||
       (!defendingUnderPressure && line.uci !== bestLine.uci && bestMoverCp - line.moverCp <= 34);
   });
   const rankingPool = humanSafeMoves.length > 0 ? humanSafeMoves : safePool;
   const hasSafeMaiaAlt = rankingPool.some((l) => l.uci !== bestLine.uci);
+  const hasSafeQuietTop2To5Alt = rankingPool.some((l) => top2To5UciSet.has(l.uci));
+  const hasSafeDeepTop3BreakAlt =
+    top3StreakBreakerArmed &&
+    rankingPool.some((l) => isSafePlausibleDeepAlt(l, defendingUnderPressure));
   const hasCloseSafeAlt = rankingPool.some(
     (l) => l.uci !== bestLine.uci && bestMoverCp - l.moverCp <= 34
   );
@@ -1091,11 +1216,38 @@ export function selectMove(input: SelectionInput): SelectionOutput {
   });
 
   const maxLogit = Math.max(...scored.map((s) => s.logit));
+  const deepTop3Boost =
+    consecutiveTop3Streak > top3StreakCap
+      ? TOP3_STREAK_DEEP_BOOST_EXTRA
+      : TOP3_STREAK_DEEP_BOOST;
+  const deepTop3Dampen =
+    consecutiveTop3Streak > top3StreakCap
+      ? TOP3_STREAK_TOP3_DAMPEN_EXTRA
+      : TOP3_STREAK_TOP3_DAMPEN;
   const weighted = scored.map((s) => {
     let weight = Math.exp(s.logit - maxLogit);
     // Consecutive #1-Move Streak Breaker: 0.25x penalty on SF #1 when safe #2-#8 Maia candidate exists
     if (streakBreakerArmed && hasSafeMaiaAlt && s.line.uci === bestLine.uci) {
       weight *= STREAK_BREAKER_TOP1_PENALTY;
+    }
+    // Quiet Critical-Move Relaxation: 0.55x weight penalty on non-obvious quiet SF #1 (gap >= 45cp, Maia < 0.30)
+    if (quietCriticalRelaxArmed && !defendingUnderPressure && hasSafeQuietTop2To5Alt) {
+      if (s.line.uci === bestLine.uci) {
+        weight *= QUIET_CRITICAL_TOP1_PENALTY;
+      } else if (
+        top2To5UciSet.has(s.line.uci) &&
+        solidHumanStyleBonus(moveByUci.get(s.line.uci)!) > 0
+      ) {
+        weight *= 1.15;
+      }
+    }
+    // Soft Top-3 Streak Breaker: boost safe Maia-plausible #4-#7 candidates after 4 (<1000) / 5 (1000+) Top-3 moves
+    if (hasSafeDeepTop3BreakAlt) {
+      if (isSafePlausibleDeepAlt(s.line, defendingUnderPressure)) {
+        weight *= deepTop3Boost;
+      } else if (top3UciSet.has(s.line.uci)) {
+        weight *= deepTop3Dampen;
+      }
     }
     return { line: s.line, weight };
   });

@@ -3,7 +3,7 @@ import { getPlyFromFen, getTurnFromFen, sanitizeFenForMaia, uciToParts } from '.
 import { lookupOpeningBook } from './openingBook';
 import { selectMove } from './selector';
 import { isAbortError } from './stockfishParser';
-import { CognitiveTimer, computePolicyEntropy } from './timing';
+import { CognitiveTimer, computePolicyEntropy, computeTacticalTension } from './timing';
 import type {
   EngineConfig,
   EngineSuggestion,
@@ -40,6 +40,7 @@ function createInitialGameState(): GameImperfectionState {
     minorMistakesMade: 0,
     movesSinceLastMistake: 5,
     consecutiveTop1Streak: 0,
+    consecutiveTop3Streak: 0,
     safeBlundersMade: 0,
     movesSinceLastBlunder: 8,
     armedBlunder: false,
@@ -165,13 +166,14 @@ export class RyanEngineController {
       }
     }
 
+    const isForcedChoice =
+      reason === 'forced' ||
+      reason === 'punisher-mate' ||
+      reason === 'punisher-blunder' ||
+      reason === 'blunder-guard-fallback';
+
     if (matchedSfTop1) {
       this.gameState.sfTop1Matches += 1;
-      const isForcedChoice =
-        reason === 'forced' ||
-        reason === 'punisher-mate' ||
-        reason === 'punisher-blunder' ||
-        reason === 'blunder-guard-fallback';
       if (!isForcedChoice) {
         this.gameState.consecutiveTop1Streak += 1;
       }
@@ -181,6 +183,12 @@ export class RyanEngineController {
 
     if (matchedSfTop3) {
       this.gameState.sfTop3Matches += 1;
+      if (!isForcedChoice) {
+        this.gameState.consecutiveTop3Streak =
+          (this.gameState.consecutiveTop3Streak ?? 0) + 1;
+      }
+    } else {
+      this.gameState.consecutiveTop3Streak = 0;
     }
   }
 
@@ -221,6 +229,7 @@ export class RyanEngineController {
 
     const turn = getTurnFromFen(cleanedFen);
     const ply = getPlyFromFen(cleanedFen);
+    const tacticalTension = computeTacticalTension(chess, legalMoves);
     // ONLY used to convert side-to-move `moverCp` to UI Eval Bar `whiteCp`!
     const signToWhite = turn === 'w' ? 1 : -1;
 
@@ -248,6 +257,8 @@ export class RyanEngineController {
             isForcedMateIn1: false,
             lowTimeMode: config.lowTimeMode,
             remainingSeconds: options.remainingSeconds,
+            critGapCp: 0,
+            tacticalTension,
           });
 
           const evalWhiteCp = 15;
@@ -271,6 +282,8 @@ export class RyanEngineController {
             isCriticalPosition: false,
             matchedSfTop1: true,
             matchedSfTop3: true,
+            critGapCp: 0,
+            tacticalTension,
             maiaProb: bookHit.probability,
             maiaIsFallback: this.policyModel.isFallback,
             reason: 'book',
@@ -507,6 +520,8 @@ export class RyanEngineController {
         isForcedMateIn1,
         lowTimeMode: config.lowTimeMode,
         remainingSeconds: options.remainingSeconds,
+        critGapCp: isMaxStockfish ? undefined : selected.critGapCp,
+        tacticalTension,
       });
 
       // Strict separation:
@@ -539,6 +554,8 @@ export class RyanEngineController {
         isCriticalPosition: selected.isCriticalPosition,
         matchedSfTop1: selected.matchedSfTop1,
         matchedSfTop3: selected.matchedSfTop3,
+        critGapCp: selected.critGapCp,
+        tacticalTension,
         maiaProb: selected.maiaProb,
         maiaIsFallback: policy.isFallback,
         reason: selected.reason,

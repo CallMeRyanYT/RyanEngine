@@ -1,4 +1,52 @@
+import type { Chess, Move } from 'chess.js';
 import type { PolicyMove, TimingContext, TimingEstimate } from './types';
+
+/**
+ * Estimate tactical piece tension in [0, 1] directly from the board state:
+ * - King currently in check
+ * - Distinct minor/major piece and pawn capture targets available
+ * - Own non-pawn pieces currently attacked by the opponent
+ */
+export function computeTacticalTension(
+  chess: Chess,
+  legalMoves: ReadonlyArray<Move>
+): number {
+  let score = 0;
+
+  if (chess.inCheck()) {
+    score += 0.35;
+  }
+
+  const pieceCaptureTargets = new Set<string>();
+  const pawnCaptureTargets = new Set<string>();
+  for (const m of legalMoves) {
+    if (!m.captured) continue;
+    if (m.captured === 'p') {
+      pawnCaptureTargets.add(m.to);
+    } else {
+      pieceCaptureTargets.add(m.to);
+    }
+  }
+  score += Math.min(0.45, pieceCaptureTargets.size * 0.18);
+  score += Math.min(0.16, pawnCaptureTargets.size * 0.08);
+
+  const ownColor = chess.turn();
+  const oppColor = ownColor === 'w' ? 'b' : 'w';
+  let attackedOwnPieces = 0;
+  const board = chess.board();
+  for (let r = 0; r < 8; r++) {
+    for (let f = 0; f < 8; f++) {
+      const sq = board[r][f];
+      if (!sq || sq.color !== ownColor || sq.type === 'p' || sq.type === 'k') continue;
+      if (chess.isAttacked(sq.square, oppColor)) {
+        attackedOwnPieces += 1;
+      }
+    }
+  }
+  score += Math.min(0.45, attackedOwnPieces * 0.16);
+
+  return Math.max(0, Math.min(1, Number(score.toFixed(3))));
+}
 
 /**
  * Compute Shannon entropy (in bits) of a human move probability distribution.
@@ -81,17 +129,43 @@ export class CognitiveTimer {
     const entropy = Math.max(0, ctx.maiaEntropyBits);
     const z = this.sampleAr1Residual();
 
-    // Base 5+0 Blitz median think time (~2.6s in normal middlegame, ~0.75s in scramble)
-    let baseMedianMs = ctx.lowTimeMode ? 760 : 2550;
-    let sigma = ctx.lowTimeMode ? 0.28 : 0.42;
+    const hasCrit = typeof ctx.critGapCp === 'number' && Number.isFinite(ctx.critGapCp);
+    const gap = hasCrit ? Math.max(0, ctx.critGapCp!) : 20;
+    const tension = Math.max(0, Math.min(1, ctx.tacticalTension ?? 0.2));
+
+    // Base 5+0 Blitz median think time (~2.85s routine middlegame, ~0.78s scramble)
+    // Natural human log-normal spread (sigma = 0.52) keeps tempo CV varied and time<->pressure r in 0.25–0.45
+    let baseMedianMs = ctx.lowTimeMode ? 780 : 2850;
+    let sigma = ctx.lowTimeMode ? 0.30 : 0.52;
     let reason: TimingEstimate['reason'] = ctx.lowTimeMode ? 'scramble' : 'normal';
 
-    // Entropy multiplier: high ambiguity (~2.5-3.5 bits) adds time; consensus (~0.3 bits) speeds up
+    // Entropy multiplier: high ambiguity (~2.5-3.5 bits) adds time; consensus speeds up
     const entropyFactor = ctx.lowTimeMode
-      ? 0.78 + Math.min(entropy, 3.0) * 0.14
-      : 0.68 + Math.min(entropy, 3.5) * 0.24;
+      ? 0.80 + Math.min(entropy, 3.0) * 0.13
+      : 0.74 + Math.min(entropy, 3.5) * 0.20;
 
-    let multiplier = phaseFactor * entropyFactor;
+    // Position criticality multiplier driven by Stockfish Crit gap (bestMoverCp - secondBestMoverCp):
+    // - Routine / low-crit (<25 cp): fast (~1.8s–4.5s)
+    // - Moderate ramp (25..60 cp): smooth transition (~4.2s–8.5s)
+    // - High-crit / sharp tactical (>=60 cp): noticeably longer (~9.0s–16.0s in 5+0 Blitz)
+    let rawCritFactor: number;
+    if (gap < 25) {
+      rawCritFactor = 0.88 + (gap / 25) * 0.16; // 0.88 .. 1.04
+    } else if (gap < 60) {
+      rawCritFactor = 1.04 + ((gap - 25) / 35) * 1.26; // 1.04 .. 2.30
+    } else {
+      rawCritFactor = 2.30 + Math.min(1, (gap - 60) / 140) * 0.85; // 2.30 .. 3.15
+    }
+    const critFactor = ctx.lowTimeMode
+      ? 1 + (rawCritFactor - 1) * 0.38
+      : rawCritFactor;
+
+    // Tactical piece tension factor (checks, hanging pieces, multi-piece clashes)
+    const tensionFactor = ctx.lowTimeMode
+      ? 0.94 + tension * 0.20
+      : 0.90 + tension * 0.32;
+
+    let multiplier = phaseFactor * entropyFactor * critFactor * tensionFactor;
 
     // Sharp human speedups for intuitive / obvious situations
     if (ctx.legalMoveCount <= 1) {
@@ -105,36 +179,44 @@ export class CognitiveTimer {
       multiplier = 1.0;
       reason = 'mate';
     } else if (ctx.isBookMove) {
-      baseMedianMs = ctx.lowTimeMode ? 400 : 880;
+      baseMedianMs = ctx.lowTimeMode ? 400 : 920;
       sigma = 0.28;
       multiplier = 0.85 + Math.min(ctx.ply, 10) * 0.03;
       reason = 'book';
     } else if (ctx.isRecapture && ctx.topMaiaProb >= 0.42) {
-      baseMedianMs = ctx.lowTimeMode ? 420 : 950;
-      sigma = 0.26;
-      multiplier = 0.92;
+      // Obvious recaptures stay brisk (1.8s–3.6s normal, ~0.5s scramble) even if Crit gap is large
+      baseMedianMs = ctx.lowTimeMode ? 460 : 2250;
+      sigma = 0.24;
+      multiplier = 0.88 + tension * 0.22;
       reason = 'recapture';
-    } else if (ctx.topMaiaProb >= 0.78) {
-      // Very clear human move consensus
-      multiplier *= 0.65;
+    } else {
+      if (!ctx.lowTimeMode && hasCrit && gap >= 60) {
+        reason = 'critical';
+      }
+      if (ctx.topMaiaProb >= 0.78) {
+        // Very clear human move consensus: noticeably faster on routine moves, gentle on sharp tactics
+        multiplier *= gap >= 60 ? 0.84 : 0.70;
+      }
     }
 
-    // Optional remaining clock scaling (for official bot use when clock is known)
+    // Optional remaining clock scaling (5+0 Blitz clock pressure compresses deep thinks naturally)
     if (typeof ctx.remainingSeconds === 'number' && ctx.remainingSeconds > 0) {
       if (ctx.remainingSeconds < 15) {
-        multiplier *= 0.35;
+        multiplier *= 0.28;
       } else if (ctx.remainingSeconds < 45) {
-        multiplier *= 0.55;
+        multiplier *= 0.46;
       } else if (ctx.remainingSeconds < 90) {
-        multiplier *= 0.78;
+        multiplier *= 0.72;
+      } else if (ctx.remainingSeconds < 150) {
+        multiplier *= 0.88;
       }
     }
 
     const medianMs = baseMedianMs * multiplier;
     const rawLogNormal = medianMs * Math.exp(sigma * z);
 
-    const floorMs = ctx.lowTimeMode ? 280 : 420;
-    const ceilingMs = ctx.lowTimeMode ? 2400 : 12500;
+    const floorMs = ctx.lowTimeMode ? 280 : 450;
+    const ceilingMs = ctx.lowTimeMode ? 3200 : 16500;
     const targetMs = Math.round(Math.max(floorMs, Math.min(ceilingMs, rawLogNormal)));
     const minMs = Math.round(Math.max(floorMs, medianMs * Math.exp(-sigma)));
     const maxMs = Math.round(Math.min(ceilingMs, medianMs * Math.exp(sigma)));

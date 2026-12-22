@@ -5,6 +5,7 @@ import { Chess } from 'chess.js';
 import {
   CognitiveTimer,
   computePhaseMultiplier,
+  computeTacticalTension,
   createDefaultEngineConfig,
   diffFenMove,
   ELO_PRESETS,
@@ -285,7 +286,8 @@ describe('Stage 4 — Cognitive Pacing Model & UCI Parser', () => {
   });
 
   it('speeds up sharply on forced moves and compresses in Low-Time mode', () => {
-    const timer = new CognitiveTimer({ rng: () => 0.5 });
+    // cos(2*pi*0.25) = 0 -> exact z = 0 median draw for deterministic band verification
+    const timer = new CognitiveTimer({ rng: () => 0.25 });
     const forced = timer.estimate({
       ply: 30,
       legalMoveCount: 1,
@@ -320,6 +322,80 @@ describe('Stage 4 — Cognitive Pacing Model & UCI Parser', () => {
     expect(forced.reason).toBe('forced');
     expect(forced.targetMs).toBeLessThan(normal.targetMs);
     expect(scramble.targetMs).toBeLessThan(normal.targetMs);
+  });
+
+  it('couples Pace Ring timing to Stockfish Crit gap and tactical tension with clock compression', () => {
+    const quietChess = new Chess(STARTING_FEN);
+    const sharpChess = new Chess('r1bqk2r/pppp1ppp/2n5/2b1p3/2B1n3/2N2N2/PPPP1PPP/R1BQK2R w KQkq - 0 5');
+    const quietTension = computeTacticalTension(quietChess, quietChess.moves({ verbose: true }));
+    const sharpTension = computeTacticalTension(sharpChess, sharpChess.moves({ verbose: true }));
+    expect(quietTension).toBeLessThan(0.2);
+    expect(sharpTension).toBeGreaterThanOrEqual(0.45);
+
+    // cos(2*pi*0.25) = 0 -> exact z = 0 median draw for deterministic band verification
+    const timer = new CognitiveTimer({ rng: () => 0.25 });
+    const routine = timer.estimate({
+      ply: 26,
+      legalMoveCount: 32,
+      maiaEntropyBits: 1.9,
+      topMaiaProb: 0.32,
+      isBookMove: false,
+      isRecapture: false,
+      isForcedMateIn1: false,
+      lowTimeMode: false,
+      critGapCp: 12,
+      tacticalTension: 0.15,
+      remainingSeconds: 240,
+    });
+    const recapture = timer.estimate({
+      ply: 26,
+      legalMoveCount: 32,
+      maiaEntropyBits: 1.1,
+      topMaiaProb: 0.68,
+      isBookMove: false,
+      isRecapture: true,
+      isForcedMateIn1: false,
+      lowTimeMode: false,
+      critGapCp: 280,
+      tacticalTension: 0.55,
+      remainingSeconds: 240,
+    });
+    const highCrit = timer.estimate({
+      ply: 26,
+      legalMoveCount: 32,
+      maiaEntropyBits: 1.9,
+      topMaiaProb: 0.28,
+      isBookMove: false,
+      isRecapture: false,
+      isForcedMateIn1: false,
+      lowTimeMode: false,
+      critGapCp: 85,
+      tacticalTension: 0.65,
+      remainingSeconds: 240,
+    });
+    const highCritLowClock = timer.estimate({
+      ply: 26,
+      legalMoveCount: 32,
+      maiaEntropyBits: 1.9,
+      topMaiaProb: 0.28,
+      isBookMove: false,
+      isRecapture: false,
+      isForcedMateIn1: false,
+      lowTimeMode: false,
+      critGapCp: 85,
+      tacticalTension: 0.65,
+      remainingSeconds: 25,
+    });
+
+    expect(routine.targetMs).toBeGreaterThanOrEqual(1800);
+    expect(routine.targetMs).toBeLessThanOrEqual(4500);
+    expect(recapture.reason).toBe('recapture');
+    expect(recapture.targetMs).toBeGreaterThanOrEqual(1800);
+    expect(recapture.targetMs).toBeLessThanOrEqual(4500);
+    expect(highCrit.reason).toBe('critical');
+    expect(highCrit.targetMs).toBeGreaterThanOrEqual(9000);
+    expect(highCrit.targetMs).toBeLessThanOrEqual(16500);
+    expect(highCritLowClock.targetMs).toBeLessThan(highCrit.targetMs * 0.65);
   });
 
   it('parses UCI MultiPV moverCp and exact mate normalization (+100000 - N / -100000 + |N|)', () => {

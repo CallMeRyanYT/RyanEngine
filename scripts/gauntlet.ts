@@ -169,8 +169,52 @@ interface GameStats {
   totalMaiaProb: number;
   sfTop1Matches: number;
   sfTop3Matches: number;
+  maxTop3Streak: number;
+  top3Streaks: number[];
+  quietCritPositions: number;
+  quietCritTop1Hits: number;
+  timingSamples: Array<{
+    timeMs: number;
+    critGapCp: number;
+    tension: number;
+    isRecapture: boolean;
+    reason: string;
+  }>;
   totalComputeMs: number;
   blunderNotes: string[];
+}
+
+function pearsonCorrelation(xs: number[], ys: number[]): number {
+  const n = Math.min(xs.length, ys.length);
+  if (n < 3) return 0;
+  let sumX = 0;
+  let sumY = 0;
+  for (let i = 0; i < n; i++) {
+    sumX += xs[i];
+    sumY += ys[i];
+  }
+  const meanX = sumX / n;
+  const meanY = sumY / n;
+  let num = 0;
+  let denX = 0;
+  let denY = 0;
+  for (let i = 0; i < n; i++) {
+    const dx = xs[i] - meanX;
+    const dy = ys[i] - meanY;
+    num += dx * dy;
+    denX += dx * dx;
+    denY += dy * dy;
+  }
+  const den = Math.sqrt(denX * denY);
+  return den > 1e-9 ? num / den : 0;
+}
+
+function coefficientOfVariation(values: number[]): number {
+  if (values.length < 2) return 0;
+  const mean = values.reduce((a, b) => a + b, 0) / values.length;
+  if (mean <= 1e-9) return 0;
+  const variance = values.reduce((acc, v) => acc + (v - mean) * (v - mean), 0) / values.length;
+  return Math.sqrt(variance) / mean;
 }
 
 interface TierSpec {
@@ -252,12 +296,19 @@ async function playSingleGame(
     totalMaiaProb: 0,
     sfTop1Matches: 0,
     sfTop3Matches: 0,
+    maxTop3Streak: 0,
+    top3Streaks: [],
+    quietCritPositions: 0,
+    quietCritTop1Hits: 0,
+    timingSamples: [],
     totalComputeMs: 0,
     blunderNotes: [],
   };
 
   let lastMoveTo: string | null = null;
   let lastEvalMoverCp = 0;
+  let remainingSeconds = 300;
+  let currentTop3Streak = 0;
   const MAX_PLIES = 160;
 
   while (!chess.isGameOver() && stats.plies < MAX_PLIES) {
@@ -267,9 +318,11 @@ async function playSingleGame(
     if (turn === ryanColor) {
       const sug = await ryan.suggestMove(fen, config, {
         lastMoveToSquare: lastMoveTo,
+        remainingSeconds,
       });
       if (!sug) break;
 
+      const isInCheckBefore = chess.inCheck();
       const mv = chess.move({
         from: sug.from,
         to: sug.to,
@@ -279,6 +332,7 @@ async function playSingleGame(
         throw new Error(`RyanEngine suggested illegal move ${sug.uci} on ${fen}`);
       }
 
+      remainingSeconds = Math.max(5, remainingSeconds - sug.timing.targetMs / 1000);
       lastMoveTo = mv.to;
       lastEvalMoverCp = sug.evalMoverCp;
       stats.ryanMoves += 1;
@@ -292,12 +346,56 @@ async function playSingleGame(
         stats.maxCpl = Math.max(stats.maxCpl, sug.cpl);
         stats.totalMaiaProb += sug.maiaProb;
 
+        const isForcedChoice =
+          sug.reason === 'forced' ||
+          sug.reason === 'punisher-mate' ||
+          sug.reason === 'punisher-blunder' ||
+          sug.reason === 'blunder-guard-fallback';
+
         if (sug.matchedSfTop1) {
           stats.sfTop1Matches += 1;
         }
         if (sug.matchedSfTop3) {
           stats.sfTop3Matches += 1;
+          if (!isForcedChoice) {
+            currentTop3Streak += 1;
+            if (currentTop3Streak > stats.maxTop3Streak) {
+              stats.maxTop3Streak = currentTop3Streak;
+            }
+          }
+        } else {
+          if (currentTop3Streak > 0) {
+            stats.top3Streaks.push(currentTop3Streak);
+          }
+          currentTop3Streak = 0;
         }
+
+        // Track quiet critical positions (non-capture, non-check, gap >= 45, non-obvious Maia < 0.30)
+        const critGap = sug.critGapCp ?? 0;
+        const sfBestCand = sug.topCandidates.find((c) => c.cpDrop === 0);
+        const sfBestSan = sfBestCand?.san ?? (sug.matchedSfTop1 ? sug.san : '');
+        const sfBestMaia = sfBestCand?.maiaProb ?? (sug.matchedSfTop1 ? sug.maiaProb : 1);
+        const isQuietBest =
+          Boolean(sfBestSan) &&
+          !sfBestSan.includes('x') &&
+          !sfBestSan.includes('+') &&
+          !sfBestSan.includes('#') &&
+          !sfBestSan.includes('=') &&
+          !isInCheckBefore;
+        if (isQuietBest && critGap >= 45 && sfBestMaia < 0.3) {
+          stats.quietCritPositions += 1;
+          if (sug.matchedSfTop1) {
+            stats.quietCritTop1Hits += 1;
+          }
+        }
+
+        stats.timingSamples.push({
+          timeMs: sug.timing.targetMs,
+          critGapCp: critGap,
+          tension: sug.tacticalTension ?? 0,
+          isRecapture: sug.timing.reason === 'recapture',
+          reason: sug.timing.reason,
+        });
         if (sug.isCriticalPosition) {
           stats.criticalPositions += 1;
           if (sug.matchedSfTop1) {
@@ -331,6 +429,10 @@ async function playSingleGame(
     }
 
     stats.plies += 1;
+  }
+
+  if (currentTop3Streak > 0) {
+    stats.top3Streaks.push(currentTop3Streak);
   }
 
   if (chess.isCheckmate()) {
@@ -466,6 +568,11 @@ async function main() {
     let totalSf1All = 0;
     let totalSf3All = 0;
     let totalBlundersAll = 0;
+    let maxTop3StreakAll = 0;
+    const allTop3Streaks: number[] = [];
+    let quietCritTotalAll = 0;
+    let quietCritHitsAll = 0;
+    const allTimingSamples: GameStats['timingSamples'] = [];
 
     for (const tier of MATCH_MATRIX) {
       let wins = 0;
@@ -504,12 +611,17 @@ async function main() {
         sfTop3 += res.sfTop3Matches;
         totalMs += res.totalComputeMs;
         totalRyanMoves += res.ryanMoves;
+        maxTop3StreakAll = Math.max(maxTop3StreakAll, res.maxTop3Streak);
+        allTop3Streaks.push(...res.top3Streaks);
+        quietCritTotalAll += res.quietCritPositions;
+        quietCritHitsAll += res.quietCritTop1Hits;
+        allTimingSamples.push(...res.timingSamples);
 
         const gAvgCpl = res.engineMoves > 0 ? (res.totalCpl / res.engineMoves).toFixed(1) : '0.0';
         const gSf1 = res.engineMoves > 0 ? ((res.sfTop1Matches / res.engineMoves) * 100).toFixed(0) : '0';
         const gSf3 = res.engineMoves > 0 ? ((res.sfTop3Matches / res.engineMoves) * 100).toFixed(0) : '0';
         console.log(
-          `  [${tier.bracket.padEnd(10)} vs ${tier.opponentElo}] Game ${g + 1}/${tier.games} (${color === 'w' ? 'White' : 'Black'}): ${res.result.toUpperCase().padEnd(4)} in ${String(res.plies).padStart(3)} plies (${res.termination}) | AvgCPL=${gAvgCpl} Top1=${gSf1}% Top3=${gSf3}% Mist=${res.minorMistakes} Crit=${res.criticalTopHits}/${res.criticalPositions} Blund=${res.catastrophicBlunders}`
+          `  [${tier.bracket.padEnd(10)} vs ${tier.opponentElo}] Game ${g + 1}/${tier.games} (${color === 'w' ? 'White' : 'Black'}): ${res.result.toUpperCase().padEnd(4)} in ${String(res.plies).padStart(3)} plies (${res.termination}) | AvgCPL=${gAvgCpl} Top1=${gSf1}% Top3=${gSf3}% MaxT3Strk=${res.maxTop3Streak} Mist=${res.minorMistakes} Crit=${res.criticalTopHits}/${res.criticalPositions} Blund=${res.catastrophicBlunders}`
         );
         for (const note of res.blunderNotes) {
           console.log(`     ! BLUNDER: ${note}`);
@@ -609,6 +721,41 @@ async function main() {
     console.log(`Overall Crit Top-Move% : ${overallCritTopPct !== null ? overallCritTopPct.toFixed(1) + '%' : 'N/A'} (${totalCritHitsAll}/${totalCritPosAll}) [target <= 68%] -> ${critBandOk ? 'PASS' : 'NEEDS TUNE'}`);
     console.log(`Overall Mistake >100cp : ${overallMistakePct.toFixed(1)}% (${totalMistakesAll}/${totalEngineMovesAll}) [target > 0%] -> ${mistakeOk ? 'PASS' : 'NEEDS TUNE'}`);
     console.log(`Total Blunders (>250)  : ${totalBlundersAll}`);
+
+    const avgTop3Streak =
+      allTop3Streaks.length > 0
+        ? allTop3Streaks.reduce((a, b) => a + b, 0) / allTop3Streaks.length
+        : 0;
+    const quietCritPct =
+      quietCritTotalAll > 0 ? (quietCritHitsAll / quietCritTotalAll) * 100 : null;
+    const timingTimes = allTimingSamples.map((s) => s.timeMs);
+    const timingRawGap = allTimingSamples.map((s) => Math.min(200, s.critGapCp));
+    const timingPressure = allTimingSamples.map(
+      (s) => (Math.min(200, s.critGapCp) / 200) * 0.72 + s.tension * 0.28
+    );
+    const rTimeGap = pearsonCorrelation(timingTimes, timingRawGap);
+    const rTimePressure = pearsonCorrelation(timingTimes, timingPressure);
+    const tempoCv = coefficientOfVariation(timingTimes);
+    const routineTimes = allTimingSamples
+      .filter((s) => s.critGapCp < 25 || s.isRecapture)
+      .map((s) => s.timeMs);
+    const highCritTimes = allTimingSamples
+      .filter((s) => s.critGapCp >= 60 && !s.isRecapture && s.reason !== 'forced' && s.reason !== 'mate')
+      .map((s) => s.timeMs);
+    const avgRoutineSec =
+      routineTimes.length > 0
+        ? routineTimes.reduce((a, b) => a + b, 0) / routineTimes.length / 1000
+        : 0;
+    const avgHighCritSec =
+      highCritTimes.length > 0
+        ? highCritTimes.reduce((a, b) => a + b, 0) / highCritTimes.length / 1000
+        : 0;
+
+    console.log(`Top-3 Streak (Avg/Max) : avg=${avgTop3Streak.toFixed(2)} | max=${maxTop3StreakAll} (across ${allTop3Streaks.length} streaks)`);
+    console.log(`Quiet Crit Top-1%      : ${quietCritPct !== null ? quietCritPct.toFixed(1) + '%' : 'N/A'} (${quietCritHitsAll}/${quietCritTotalAll})`);
+    console.log(`Pace Ring Routine Avg  : ${avgRoutineSec.toFixed(2)}s (n=${routineTimes.length}, target 1.8–4.5s)`);
+    console.log(`Pace Ring High-Crit Avg: ${avgHighCritSec.toFixed(2)}s (n=${highCritTimes.length}, target 9–16s at full clock)`);
+    console.log(`Time<->Pressure Corr r : r(pressure)=${rTimePressure.toFixed(3)} | r(critGap)=${rTimeGap.toFixed(3)} | tempo CV=${tempoCv.toFixed(3)}`);
     }
 
     // 4. Dedicated Safe Blunder Switch Verification Batch (Safe Blunders: ON, Budget 1–2)

@@ -20,6 +20,8 @@ export interface EloPreset {
   temperature: number;
   /** Max consecutive non-forced SF #1 moves before applying 0.25x streak-breaker penalty */
   streakCap: number;
+  /** Max consecutive non-forced SF Top-3 moves before boosting safe Maia-plausible #4-#7 moves */
+  top3StreakCap: number;
   /** Probability of choosing natural #2/#3 human move in a critical position (50-165cp gap) */
   criticalMissChance: number;
   /** Probability of injecting a safe budgeted minor mistake (100-maxMinorMistakeCp) after cooldown */
@@ -52,6 +54,7 @@ export interface EngineConfig {
   maxCpDrop: number;
   temperature: number;
   streakCap: number;
+  top3StreakCap?: number;
   criticalMissChance: number;
   minorMistakeChance: number;
   maxMinorMistakeCp: number;
@@ -64,6 +67,7 @@ export interface GameImperfectionState {
   minorMistakesMade: number;
   movesSinceLastMistake: number;
   consecutiveTop1Streak: number;
+  consecutiveTop3Streak?: number;
   safeBlundersMade: number;
   movesSinceLastBlunder: number;
   armedBlunder: boolean;
@@ -159,6 +163,10 @@ export interface TimingContext {
   isForcedMateIn1: boolean;
   lowTimeMode: boolean;
   remainingSeconds?: number;
+  /** Stockfish criticality gap (bestMoverCp - secondBestMoverCp) in centipawns */
+  critGapCp?: number;
+  /** Normalized board tactical piece tension in [0, 1] */
+  tacticalTension?: number;
 }
 
 export interface TimingEstimate {
@@ -168,7 +176,7 @@ export interface TimingEstimate {
   maxMs: number;
   phaseFactor: number;
   entropyBits: number;
-  reason: 'book' | 'forced' | 'recapture' | 'mate' | 'scramble' | 'normal';
+  reason: 'book' | 'forced' | 'recapture' | 'mate' | 'critical' | 'scramble' | 'normal';
 }
 
 export type SelectionReason =
@@ -229,6 +237,10 @@ export interface EngineSuggestion {
   matchedSfTop1: boolean;
   /** True when the chosen move was inside Stockfish's Top 3 MultiPV moves */
   matchedSfTop3: boolean;
+  /** Stockfish criticality gap (bestMoverCp - secondBestMoverCp) in centipawns */
+  critGapCp?: number;
+  /** Normalized board tactical piece tension in [0, 1] */
+  tacticalTension?: number;
   maiaProb: number;
   maiaIsFallback: boolean;
   reason: SelectionReason;
