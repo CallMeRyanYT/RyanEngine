@@ -38,6 +38,8 @@ export interface EloPreset {
 
 export type SafeBlunderBudget = 1 | 2;
 
+export type CloseLossPhase = 'off' | 'opening' | 'drifting' | 'fighting-down';
+
 export interface EngineConfig {
   bracket: EloBracketId;
   mode: EngineMode;
@@ -48,6 +50,8 @@ export interface EngineConfig {
   safeBlundersEnabled: boolean;
   /** Max intentional non-game-losing blunders per game (1 or 2) */
   safeBlunderBudget: SafeBlunderBudget;
+  /** Close Loss Mode: 3-phase competitive slide to barely lose naturally (Human-Weighted ONLY; OFF by default) */
+  closeLossMode?: boolean;
   selfElo: number;
   oppoElo: number;
   minP: number;
@@ -71,6 +75,8 @@ export interface GameImperfectionState {
   safeBlundersMade: number;
   movesSinceLastBlunder: number;
   armedBlunder: boolean;
+  closeLossSlipsMade?: number;
+  movesSinceCloseLossSlip?: number;
   engineMovesPlayed: number;
   totalCpl: number;
   avgCPL: number;
@@ -167,6 +173,8 @@ export interface TimingContext {
   critGapCp?: number;
   /** Normalized board tactical piece tension in [0, 1] */
   tacticalTension?: number;
+  /** True when the chosen move is a Phase 2 Close Loss realistic slip (pauses naturally 6-12s) */
+  isCloseLossSlip?: boolean;
 }
 
 export interface TimingEstimate {
@@ -189,6 +197,8 @@ export type SelectionReason =
   | 'budgeted-mistake'
   | 'safe-blunder-cushion'
   | 'safe-blunder-oversight'
+  | 'close-loss-drift'
+  | 'close-loss-resistance'
   | 'low-time-practical'
   | 'sf-human-fallback'
   | 'blunder-guard-fallback'
@@ -233,6 +243,8 @@ export interface EngineSuggestion {
   isSafeBlunder: boolean;
   /** Human-readable diagnostic describing why Safe Blunder fired or was skipped on this move */
   blunderGateStatus?: string;
+  /** Active Close Loss Mode phase for this suggestion (`off` when inactive) */
+  closeLossPhase?: CloseLossPhase;
   /** True when Stockfish Move #1 was 50-165cp better than Move #2 (non-forced critical position) */
   isCriticalPosition: boolean;
   /** True when the chosen move matched Stockfish's #1 move (cpl === 0) */
@@ -277,6 +289,7 @@ export interface TelemetryEntry {
   cpl: number | null;
   isSafeBlunder?: boolean;
   blunderGateStatus?: string;
+  closeLossPhase?: CloseLossPhase;
   isCriticalPosition?: boolean;
   matchedSfTop1?: boolean;
   matchedSfTop3?: boolean;

@@ -183,6 +183,13 @@ export class CognitiveTimer {
       sigma = 0.28;
       multiplier = 0.85 + Math.min(ctx.ply, 10) * 0.03;
       reason = 'book';
+    } else if (ctx.isCloseLossSlip) {
+      // Natural 6s–12s pause right before a Phase 2 Close Loss slip so clock pacing
+      // reflects genuine human calculation/miscalculation instead of speed-throwing.
+      baseMedianMs = ctx.lowTimeMode ? 1250 : 8600;
+      sigma = ctx.lowTimeMode ? 0.24 : 0.20;
+      multiplier = ctx.lowTimeMode ? 1.0 : 0.92 + tension * 0.18;
+      reason = ctx.lowTimeMode ? 'scramble' : 'critical';
     } else if (ctx.isRecapture && ctx.topMaiaProb >= 0.42) {
       // Obvious recaptures stay brisk (1.8s–3.6s normal, ~0.5s scramble) even if Crit gap is large
       baseMedianMs = ctx.lowTimeMode ? 460 : 2250;
@@ -215,8 +222,13 @@ export class CognitiveTimer {
     const medianMs = baseMedianMs * multiplier;
     const rawLogNormal = medianMs * Math.exp(sigma * z);
 
-    const floorMs = ctx.lowTimeMode ? 280 : 450;
-    const ceilingMs = ctx.lowTimeMode ? 3200 : 16500;
+    const isHealthyCloseLossSlip = Boolean(
+      ctx.isCloseLossSlip &&
+        !ctx.lowTimeMode &&
+        !(typeof ctx.remainingSeconds === 'number' && ctx.remainingSeconds < 90)
+    );
+    const floorMs = isHealthyCloseLossSlip ? 6000 : ctx.lowTimeMode ? 280 : 450;
+    const ceilingMs = isHealthyCloseLossSlip ? 12000 : ctx.lowTimeMode ? 3200 : 16500;
     const targetMs = Math.round(Math.max(floorMs, Math.min(ceilingMs, rawLogNormal)));
     const minMs = Math.round(Math.max(floorMs, medianMs * Math.exp(-sigma)));
     const maxMs = Math.round(Math.min(ceilingMs, medianMs * Math.exp(sigma)));

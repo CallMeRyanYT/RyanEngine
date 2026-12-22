@@ -3,6 +3,7 @@ import { getPlyFromFen, sanitizeFenForMaia } from './fen';
 import { IMPERFECTION_LEVEL_SCALES } from './presets';
 import type {
   CandidateSummary,
+  CloseLossPhase,
   EngineConfig,
   GameImperfectionState,
   HumanPolicyResult,
@@ -43,6 +44,8 @@ export interface SelectionOutput {
   isSafeBlunder: boolean;
   /** Exact diagnostic of the Safe Blunder gate for Telemetry */
   blunderGateStatus: string;
+  /** Active Close Loss Mode phase for this move (`off` when disabled or non-Human-Weighted) */
+  closeLossPhase: CloseLossPhase;
   /** True when Stockfish Move #1 was 50-165cp better than Move #2 in a non-obvious critical position */
   isCriticalPosition: boolean;
   /** True when chosen move matched Stockfish #1 (cpl === 0) */
@@ -131,6 +134,64 @@ function hangsMajorPieceCleanly(baseFen: string, move: Move, cpDrop: number): bo
     return true;
   }
   return cpDrop >= 170;
+}
+
+/**
+ * Strict anti-sandbagging check for Close Loss Mode:
+ * Blocks any move that walks into mate-in-1 OR leaves ANY of our Queens cleanly
+ * hanging in 1 ply (undefended capture or captured by a lower-value piece), while
+ * allowing equal Queen-for-Queen trades (`QxQ`).
+ */
+export function allowsCleanQueenHangIn1Ply(baseFen: string, move: Move): boolean {
+  const probe = new Chess(baseFen);
+  const applied = probe.move({
+    from: move.from,
+    to: move.to,
+    promotion: move.promotion,
+  });
+  if (!applied) return true;
+
+  const oppMoves = probe.moves({ verbose: true });
+  for (const opp of oppMoves) {
+    if (opp.san.includes('#')) {
+      return true;
+    }
+    if (opp.captured !== 'q') {
+      continue;
+    }
+    // Equal Queen-for-Queen trade is legitimate human play, NOT a Queen hang
+    if (move.captured === 'q' && opp.to === move.to) {
+      continue;
+    }
+    const attackerVal = PIECE_VALUES[opp.piece] ?? 0;
+    // Lower-value attacker winning our Queen immediately (e.g. p/n/b/r takes Q)
+    if (attackerVal < PIECE_VALUES.q) {
+      return true;
+    }
+    // Queen captures our Queen: check if we can legally recapture
+    const afterOpp = new Chess(probe.fen());
+    const didCap = afterOpp.move({
+      from: opp.from,
+      to: opp.to,
+      promotion: opp.promotion,
+    });
+    if (didCap) {
+      const canRecapture = afterOpp
+        .moves({ verbose: true })
+        .some((recap) => recap.to === opp.to);
+      if (!canRecapture) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Check if a candidate allows opponent mate-in-1 or mate-in-2.
+ */
+function allowsMateIn2(line: UciCandidateLine): boolean {
+  return line.mate !== null && line.mate < 0 && Math.abs(line.mate) <= 2;
 }
 
 /**
@@ -413,6 +474,12 @@ export function selectMove(input: SelectionInput): SelectionOutput {
       cpl: 0,
       isSafeBlunder: false,
       blunderGateStatus: 'Skipped: forced single legal move',
+      closeLossPhase:
+        input.config.mode === 'human-weighted' && input.config.closeLossMode
+          ? getPlyFromFen(cleanedFen) <= 20
+            ? 'opening'
+            : 'fighting-down'
+          : 'off',
       isCriticalPosition: false,
       matchedSfTop1: true,
       matchedSfTop3: true,
@@ -465,6 +532,7 @@ export function selectMove(input: SelectionInput): SelectionOutput {
       cpl,
       isSafeBlunder: false,
       blunderGateStatus: 'Skipped: Pure Maia mode',
+      closeLossPhase: 'off',
       isCriticalPosition: false,
       matchedSfTop1: bestLine ? picked.uci === bestLine.uci : true,
       matchedSfTop3:
@@ -537,6 +605,7 @@ export function selectMove(input: SelectionInput): SelectionOutput {
       cpl: 0,
       isSafeBlunder: false,
       blunderGateStatus: 'Inactive: Max Stockfish mode',
+      closeLossPhase: 'off',
       isCriticalPosition: false,
       matchedSfTop1: true,
       matchedSfTop3: true,
@@ -638,19 +707,29 @@ export function selectMove(input: SelectionInput): SelectionOutput {
   let blunderGateStatus = input.config.safeBlundersEnabled
     ? 'Skipped: not evaluated'
     : 'Off (enable in Settings)';
+  let activeCloseLossPhase: CloseLossPhase = 'off';
 
   const makeFinalOutput = (
     chosenLine: UciCandidateLine,
     reason: SelectionReason,
     weightedCandidates: Array<{ line: UciCandidateLine; weight: number }>,
     isSafeBlunder = false,
-    gateOverride?: string
+    gateOverride?: string,
+    phaseOverride?: CloseLossPhase
   ): SelectionOutput => {
-    // For missing forced mate-in-4+ into a winning non-mate line, cap displayed CPL at 450
-    const rawDrop =
-      bestMate !== null && bestMate >= 4 && chosenLine.mate === null
-        ? Math.min(450, Math.max(250, 500 - Math.min(250, Math.max(0, chosenLine.moverCp - 140))))
-        : Math.max(0, bestMoverCp - chosenLine.moverCp);
+    // Cap mate sentinel arithmetic so ACPL reflects real chess centipawns instead of 100000-scale spikes
+    let rawDrop: number;
+    if (bestMate !== null && bestMate > 0 && chosenLine.mate === null) {
+      rawDrop = Math.min(450, Math.max(250, 500 - Math.min(250, Math.max(0, chosenLine.moverCp - 140))));
+    } else if (bestMate !== null && bestMate > 0 && chosenLine.mate !== null && chosenLine.mate > 0) {
+      rawDrop = Math.min(250, Math.max(0, (chosenLine.mate - bestMate) * 40));
+    } else if ((bestMate === null || bestMate > 0) && chosenLine.mate !== null && chosenLine.mate < 0) {
+      rawDrop = 450;
+    } else if (bestMate !== null && bestMate < 0 && chosenLine.mate !== null && chosenLine.mate < 0) {
+      rawDrop = Math.min(250, Math.max(0, (Math.abs(bestMate) - Math.abs(chosenLine.mate)) * 45));
+    } else {
+      rawDrop = Math.max(0, bestMoverCp - chosenLine.moverCp);
+    }
     const cpl = Math.max(0, rawDrop);
     return {
       uci: chosenLine.uci,
@@ -663,6 +742,7 @@ export function selectMove(input: SelectionInput): SelectionOutput {
       cpl,
       isSafeBlunder,
       blunderGateStatus: gateOverride ?? blunderGateStatus,
+      closeLossPhase: phaseOverride ?? activeCloseLossPhase,
       isCriticalPosition,
       matchedSfTop1: !isSafeBlunder && (chosenLine.uci === bestLine.uci || cpl === 0),
       matchedSfTop3: top3UciSet.has(chosenLine.uci),
@@ -671,6 +751,368 @@ export function selectMove(input: SelectionInput): SelectionOutput {
       topCandidates: buildTopCandidates(weightedCandidates),
     };
   };
+
+  // ============================================================================
+  // CLOSE LOSS MODE (Human-Weighted Mode ONLY — 3-Phase Competitive Slide)
+  // Plays realistic human chess and naturally barely loses while strictly
+  // blocking 1-move Queen hangs, mate-in-1/2 blunders, and bizarre 0% moves.
+  // ============================================================================
+  const closeLossEnabled =
+    input.config.mode === 'human-weighted' && Boolean(input.config.closeLossMode);
+
+  if (closeLossEnabled) {
+    const closeLossSlipsMade = input.gameState?.closeLossSlipsMade ?? 0;
+    const movesSinceCloseLossSlip = input.gameState?.movesSinceCloseLossSlip ?? 4;
+
+    // Combine Stockfish MultiPV lines + extra `searchmoves`-scored Maia candidates
+    const clPoolMap = new Map<string, UciCandidateLine>();
+    for (const l of evaluatedLines) clPoolMap.set(l.uci, l);
+    for (const extra of input.extraBlunderLines ?? []) {
+      if (!moveByUci.has(extra.uci)) continue;
+      if (!clPoolMap.has(extra.uci)) {
+        clPoolMap.set(extra.uci, extra);
+      }
+    }
+    const allClLines = Array.from(clPoolMap.values()).sort((a, b) => b.moverCp - a.moverCp);
+
+    const queenSafe = allClLines.filter((line) => {
+      const moveObj = moveByUci.get(line.uci);
+      if (!moveObj) return false;
+      return !allowsCleanQueenHangIn1Ply(cleanedFen, moveObj);
+    });
+    const anyAvoidsMate2 = (queenSafe.length ? queenSafe : allClLines).some((l) => !allowsMateIn2(l));
+    const noQueenHangLines = queenSafe.filter((l) => !anyAvoidsMate2 || !allowsMateIn2(l));
+    const baseSafeClLines =
+      noQueenHangLines.length > 0
+        ? noQueenHangLines
+        : allClLines.filter((l) => !anyAvoidsMate2 || !allowsMateIn2(l));
+    const antiSandbagPool = baseSafeClLines.length > 0 ? baseSafeClLines : allClLines;
+
+    const filterMinMaia = (pool: UciCandidateLine[], minProb: number): UciCandidateLine[] => {
+      if (!hasRealMaia) return pool;
+      const filtered = pool.filter((l) => (maiaProbByUci.get(l.uci) ?? 0) >= minProb);
+      return filtered.length > 0 ? filtered : pool;
+    };
+
+    const pickByMaia = (
+      pool: UciCandidateLine[],
+      phase: CloseLossPhase,
+      reason: SelectionReason,
+      gateLabel: string
+    ): SelectionOutput => {
+      const weighted = pool.map((line) => {
+        const move = moveByUci.get(line.uci)!;
+        const pawnPush = !move.captured && move.piece === 'p' && 'fgh'.includes(move.from[0]);
+        const weight = hasRealMaia
+          ? Math.max(0.02, Math.pow(maiaProbByUci.get(line.uci) ?? 0.05, 0.85))
+          : 1;
+        const kingMove = move.piece === 'k' && !move.isKingsideCastle() && !move.isQueensideCastle();
+        return { line, weight: weight * (kingMove && ply >= 20 ? 9 : pawnPush && ply <= 40 ? 2 : 1) };
+      });
+      const chosen = weightedSample(weighted, rng);
+      return makeFinalOutput(chosen.line, reason, weighted, false, gateLabel, phase);
+    };
+
+    // --- PHASE 1: Normal Competitive Opening (Plies 1–20 / Moves 1–10) ---
+    if (ply <= 20) {
+      activeCloseLossPhase = 'opening';
+      // Keep an early advantage near equal before it grows into a forced win.
+      const openingLead = input.config.bracket === 'under-1000' ? 30 : 45;
+      if (ply >= 13 && (bestMoverCp >= openingLead || (bestMate !== null && bestMate > 0))) {
+        const equalBand = antiSandbagPool.filter(
+          (l) => l.moverCp >= -150 && l.moverCp <= 0 && (!hasRealMaia || (maiaProbByUci.get(l.uci) ?? 0) >= 0.02)
+        );
+        if (equalBand.length > 0) {
+          return pickByMaia(
+            equalBand,
+            'opening',
+            'close-loss-drift',
+            'Close Loss · Phase 1: Equalizing opening'
+          );
+        }
+        const closeOpening = antiSandbagPool.filter(
+          (l) => l.mate === null && l.moverCp >= -140 && (bestMate !== null || bestMoverCp - l.moverCp <= 300)
+        );
+        const commonSafe = filterMinMaia(closeOpening.length ? closeOpening : antiSandbagPool, 0.02);
+        const softer = [...commonSafe].sort((a, b) => a.moverCp - b.moverCp).slice(0, 2);
+        return pickByMaia(
+          softer,
+          'opening',
+          'close-loss-drift',
+          'Close Loss · Phase 1: Soft opening'
+        );
+      }
+      // Normal opening selection can reintroduce a vetoed capture or mate.
+      if (noQueenHangLines.length && noQueenHangLines.length < allClLines.length) {
+        const safeBest = noQueenHangLines[0].moverCp;
+        const safeOpening = noQueenHangLines.filter((l) => safeBest - l.moverCp <= 80);
+        return pickByMaia(safeOpening, 'opening', 'human-weighted', 'Close Loss · Phase 1: Safe opening');
+      }
+      // Otherwise fall through to normal Human-Weighted play tagged `opening` (skip Safe Blunder injection)
+      blunderGateStatus = 'Close Loss · Phase 1: Normal opening';
+    } else if (
+      bestMoverCp <= -120 ||
+      (ply > 20 && bestMoverCp >= 60)
+    ) {
+      // --- PHASE 3: Fighting Resistance (Down >= 1.2 pawns OR Prevent Comebacks / Crushing past Move 10) ---
+      activeCloseLossPhase = 'fighting-down';
+
+      // Prevent Accidental Crushing / Comebacks any time past move 10 (bestMoverCp >= +60)
+      if (bestMoverCp >= 60 || (bestMate !== null && bestMate > 0)) {
+        // Prefer gradual drift. Allow a missed capture that keeps the game balanced.
+        const closeLines = antiSandbagPool.filter(
+          (l) => ((bestMate !== null || bestMoverCp <= 500) && l.moverCp >= -140 && l.moverCp <= 100) ||
+            (bestMate === null && bestMoverCp - l.moverCp <= 320)
+        );
+        if (!closeLines.length || (bestMate === 1 && ply >= 48)) {
+          return pickByMaia(antiSandbagPool.slice(0, 1), 'fighting-down', 'close-loss-resistance', 'Close Loss · Forced finish');
+        }
+        const cbSlip = closeLines.filter(
+          (l) =>
+            l.moverCp >= -280 &&
+            l.moverCp <= -90 &&
+            (!hasRealMaia || (maiaProbByUci.get(l.uci) ?? 0) >= 0.025)
+        );
+        const cb12 =
+          cbSlip.length > 0
+            ? cbSlip
+            : closeLines.filter(
+                (l) =>
+                  l.moverCp >= -320 &&
+                  l.moverCp <= 30 &&
+                  (!hasRealMaia || (maiaProbByUci.get(l.uci) ?? 0) >= 0.12)
+              );
+        const cb08 =
+          cb12.length > 0
+            ? cb12
+            : closeLines.filter(
+                (l) =>
+                  l.moverCp >= -360 &&
+                  l.moverCp <= 50 &&
+                  (!hasRealMaia || (maiaProbByUci.get(l.uci) ?? 0) >= 0.08)
+              );
+        if (cb08.length > 0) {
+          return pickByMaia(
+            cb08,
+            ply < 52 ? 'drifting' : 'fighting-down',
+            ply < 52 ? 'close-loss-drift' : 'close-loss-resistance',
+            ply < 52
+              ? 'Close Loss · Phase 2: Missed refutation'
+              : 'Close Loss · Phase 3: Missed comeback'
+          );
+        }
+        // When common moves all win, prefer a quiet alternative within one minor piece.
+        const alternatives = closeLines.filter((l) => l.moverCp < bestMoverCp);
+        const lowestCommon = [...filterMinMaia(alternatives.length ? alternatives : closeLines, 0.02)]
+          .sort((a, b) => a.moverCp - b.moverCp)
+          .slice(0, 1);
+        return pickByMaia(
+          lowestCommon,
+          ply < 52 ? 'drifting' : 'fighting-down',
+          ply < 52 ? 'close-loss-drift' : 'close-loss-resistance',
+          'Close Loss · Phase 3: Gentle decline'
+        );
+      }
+
+      // Once behind, allow a missed defense instead of prolonging every endgame.
+      if (ply >= 24 && bestMoverCp <= -120) {
+        // If every evaluated continuation is a forced loss, don't shuffle to
+        // prolong it. Still rule out immediate mates and clean queen hangs.
+        const forcedLoss = allClLines.every((l) => l.mate !== null && l.mate < 0);
+        if (forcedLoss && queenSafe.length) {
+          const finish = queenSafe.filter((l) => l.mate === -2);
+          if (finish.length) {
+            return pickByMaia(finish, 'fighting-down', 'close-loss-resistance', 'Close Loss · Forced loss');
+          }
+        }
+        // Otherwise keep the one/two-move mate and queen safety vetoes above.
+        const missedThreat = noQueenHangLines.filter(
+          (l) => l.mate !== null && l.mate <= -3
+        );
+        if (missedThreat.length) {
+          const shortest = Math.max(...missedThreat.map((l) => l.mate!));
+          const nearMate = missedThreat.filter((l) => l.mate === shortest);
+          return pickByMaia(
+            nearMate,
+            'fighting-down',
+            'close-loss-resistance',
+            'Close Loss · Phase 3: Missed defense'
+          );
+        }
+        const endgamePool = filterMinMaia(antiSandbagPool, 0.005).filter(
+          (l) => l.uci === bestLine.uci || bestMoverCp - l.moverCp <= 195
+        );
+        const poolToUse = endgamePool.length > 0 ? endgamePool : filterMinMaia(antiSandbagPool, 0.08);
+        const hasAlt = poolToUse.some((l) => l.uci !== bestLine.uci);
+        const weighted = poolToUse.map((line) => {
+          const mv = moveByUci.get(line.uci)!;
+          const cpDrop = Math.max(0, bestMoverCp - line.moverCp);
+          const maiaProb = maiaProbByUci.get(line.uci) ?? 0.08;
+          // Favor premature king activity over counterattacks that restart the game.
+          const advances = mv.color === 'w' ? mv.to[1] > mv.from[1] : mv.to[1] < mv.from[1];
+          const activity = mv.piece === 'k' ? (advances ? 48 : 8) : mv.captured || mv.san.endsWith('+') ? 0.25 : 1;
+          let w = (hasRealMaia ? Math.pow(maiaProb, 0.72) : 1) * Math.exp(-cpDrop / 190) * activity;
+          if (hasAlt && line.uci === bestLine.uci) w *= 0.28;
+          if (hasAlt && top3UciSet.has(line.uci)) w *= 0.55;
+          return { line, weight: Math.max(0.02, w) };
+        });
+        const chosen = weightedSample(weighted, rng);
+        return makeFinalOutput(
+          chosen.line,
+          'close-loss-resistance',
+          weighted,
+          false,
+          'Close Loss · Phase 3: Endgame conversion',
+          'fighting-down'
+        );
+      }
+
+      // Defend competitively before move 13.
+      const fightPool = filterMinMaia(antiSandbagPool, 0.08).filter(
+        (l) => l.uci === bestLine.uci || bestMoverCp - l.moverCp <= 165
+      );
+      const poolToUse = fightPool.length > 0 ? fightPool : filterMinMaia(antiSandbagPool, 0.08);
+      const hasCloseAlt = poolToUse.some(
+        (l) => l.uci !== bestLine.uci && bestMoverCp - l.moverCp <= 115
+      );
+      const hasDeepFightAlt = poolToUse.some((l) => !top3UciSet.has(l.uci));
+      const weighted = poolToUse.map((line) => {
+        const cpDrop = Math.max(0, bestMoverCp - line.moverCp);
+        const maiaProb = maiaProbByUci.get(line.uci) ?? 0.08;
+        let w = (hasRealMaia ? Math.pow(maiaProb, 0.78) : 1) * Math.exp(-cpDrop / 115);
+        if (hasCloseAlt && line.uci === bestLine.uci) w *= 0.28;
+        if (hasDeepFightAlt && !top3UciSet.has(line.uci)) w *= 1.65;
+        return { line, weight: Math.max(0.02, w) };
+      });
+      const chosen = weightedSample(weighted, rng);
+      return makeFinalOutput(
+        chosen.line,
+        'close-loss-resistance',
+        weighted,
+        false,
+        'Close Loss · Phase 3: Fighting Down',
+        'fighting-down'
+      );
+    } else {
+      // --- PHASE 2: Controlled Realistic Drift (Moves 11–26+, bestMoverCp > -120) ---
+      activeCloseLossPhase = 'drifting';
+
+      // 2A. Never Crush Opponent if bestMoverCp >= +60 (or forced mate)
+      if (bestMoverCp >= 60 || (bestMate !== null && bestMate > 0)) {
+        const preferredSlip = antiSandbagPool.filter(
+          (l) =>
+            l.moverCp >= -320 &&
+            l.moverCp <= -110 &&
+            (!hasRealMaia || (maiaProbByUci.get(l.uci) ?? 0) >= 0.14)
+        );
+        const equalBand14 =
+          preferredSlip.length > 0
+            ? preferredSlip
+            : antiSandbagPool.filter(
+                (l) =>
+                  l.moverCp >= -360 &&
+                  l.moverCp <= 40 &&
+                  (!hasRealMaia || (maiaProbByUci.get(l.uci) ?? 0) >= 0.14)
+              );
+        const equalBand08 =
+          equalBand14.length > 0
+            ? equalBand14
+            : antiSandbagPool.filter(
+                (l) =>
+                  l.moverCp >= -380 &&
+                  l.moverCp <= 50 &&
+                  (!hasRealMaia || (maiaProbByUci.get(l.uci) ?? 0) >= 0.08)
+              );
+        if (equalBand08.length > 0) {
+          return pickByMaia(
+            equalBand08,
+            'drifting',
+            'close-loss-drift',
+            'Close Loss · Phase 2: Missed refutation'
+          );
+        }
+        // If every safe move is > +50, pick the softest common Maia >= 0.08 move (never hangs Queen or M2!)
+        const lowestSafe = [...filterMinMaia(antiSandbagPool, 0.08)]
+          .sort((a, b) => a.moverCp - b.moverCp)
+          .slice(0, 3);
+        return pickByMaia(
+          lowestSafe,
+          'drifting',
+          'close-loss-drift',
+          'Close Loss · Phase 2: Soft drift'
+        );
+      }
+
+      // 2B. Inject Realistic Rating-Appropriate Slips (-130 to -320 cp, Maia >= 0.14)
+      // Allow additional slips whenever opponent hands position back above -120 cp
+      if (closeLossSlipsMade === 0 || movesSinceCloseLossSlip >= 2 || bestMoverCp >= 0) {
+        const slipPrimary = antiSandbagPool.filter((l) => {
+          const cpDrop = bestMoverCp - l.moverCp;
+          return (
+            l.moverCp >= -320 &&
+            l.moverCp <= -130 &&
+            cpDrop >= 80 &&
+            cpDrop <= 380 &&
+            (!hasRealMaia || (maiaProbByUci.get(l.uci) ?? 0) >= 0.14)
+          );
+        });
+        const slipFallback =
+          slipPrimary.length > 0
+            ? slipPrimary
+            : ply >= 22
+            ? antiSandbagPool.filter((l) => {
+                const cpDrop = bestMoverCp - l.moverCp;
+                return (
+                  l.moverCp >= -340 &&
+                  l.moverCp <= -130 &&
+                  cpDrop >= 80 &&
+                  cpDrop <= 380 &&
+                  (!hasRealMaia || (maiaProbByUci.get(l.uci) ?? 0) >= 0.025)
+                );
+              })
+            : [];
+        const slipChance =
+          closeLossSlipsMade === 0 ? 0.95 : 0.80;
+        if (slipFallback.length > 0 && rng() < slipChance) {
+          return pickByMaia(
+            slipFallback,
+            'drifting',
+            'close-loss-drift',
+            'Close Loss · Phase 2: Drift Slip'
+          );
+        }
+      }
+
+      // 2C. Gentle Natural Drift Fallback (realistic 50–90 ACPL, Top-1 <= 36%, Top-3 <= 62%)
+      const gentleBand = filterMinMaia(antiSandbagPool, 0.01).filter(
+        (l) => l.moverCp >= -220 && l.moverCp <= 10 && (l.uci === bestLine.uci || bestMoverCp - l.moverCp <= 145)
+      );
+      const driftPool = gentleBand.length > 0 ? gentleBand : filterMinMaia(antiSandbagPool, 0.08);
+      const hasDriftAlt = driftPool.some((l) => l.uci !== bestLine.uci);
+      const hasDeepDriftAlt = driftPool.some((l) => !top3UciSet.has(l.uci));
+      const weightedDrift = driftPool.map((line) => {
+        const cpDrop = Math.max(0, bestMoverCp - line.moverCp);
+        const maiaProb = maiaProbByUci.get(line.uci) ?? 0.08;
+        const sweetSpot = cpDrop >= 25 && cpDrop <= 130 ? 1.65 : cpDrop > 130 ? 0.60 : 0.80;
+        let w = (hasRealMaia ? Math.pow(maiaProb, 0.75) : 1) * sweetSpot;
+        const move = moveByUci.get(line.uci)!;
+        if (move.piece === 'k') w *= 18;
+        if (!move.captured && move.piece === 'p' && 'fgh'.includes(move.from[0])) w *= 2;
+        if (hasDriftAlt && line.uci === bestLine.uci) w *= 0.20;
+        if (hasDeepDriftAlt && top3UciSet.has(line.uci)) w *= 0.45;
+        return { line, weight: Math.max(0.02, w) };
+      });
+      const chosenDrift = weightedSample(weightedDrift, rng);
+      return makeFinalOutput(
+        chosenDrift.line,
+        'close-loss-drift',
+        weightedDrift,
+        false,
+        'Close Loss · Phase 2: Natural drift',
+        'drifting'
+      );
+    }
+  }
 
   // --- Always Take Trivial Forced Mate <= 3 Immediately ---
   if (hasForcedMateIn3(bestLine)) {
@@ -697,6 +1139,7 @@ export function selectMove(input: SelectionInput): SelectionOutput {
   const passesPositionFloor = bestMoverCp >= positionFloorCp;
 
   const safeBlunderEligible =
+    !closeLossEnabled &&
     input.config.mode === 'human-weighted' &&
     input.config.safeBlundersEnabled &&
     !input.config.lowTimeMode &&

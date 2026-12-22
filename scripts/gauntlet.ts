@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { Chess } from 'chess.js';
 import * as ort from 'onnxruntime-web';
 import {
+  allowsCleanQueenHangIn1Ply,
   BRACKET_ORDER,
   createDefaultEngineConfig,
   Maia2OnnxPolicyModel,
@@ -164,6 +165,7 @@ interface GameStats {
   minorMistakes: number; // CPL >= 100
   safeBlundersInjected: number; // Intentional Safe Blunders (CPL >= 200)
   catastrophicBlunders: number; // Unintentional CPL > 250 (or clean Q/R hang)
+  queenHangs: number; // Clean 1-move Queen hangs (must ALWAYS be 0 in Close Loss!)
   criticalPositions: number;
   criticalTopHits: number;
   totalMaiaProb: number;
@@ -224,6 +226,7 @@ interface TierSpec {
   minScorePct: number;
   safeBlundersEnabled?: boolean;
   safeBlunderBudget?: 1 | 2;
+  closeLossMode?: boolean;
 }
 
 const MATCH_MATRIX: TierSpec[] = [
@@ -260,6 +263,23 @@ const SAFE_BLUNDER_MATRIX: TierSpec[] = [
   },
 ];
 
+const CLOSE_LOSS_MATRIX: TierSpec[] = [
+  {
+    bracket: 'under-1000',
+    opponentElo: 900,
+    games: 4,
+    minScorePct: 0,
+    closeLossMode: true,
+  },
+  {
+    bracket: '1000-plus',
+    opponentElo: 1350,
+    games: 4,
+    minScorePct: 0,
+    closeLossMode: true,
+  },
+];
+
 async function playSingleGame(
   ryan: RyanEngineController,
   opponent: StockfishOpponent,
@@ -272,6 +292,7 @@ async function playSingleGame(
   config.persona = gameIndex % 2 === 0 ? 'solid' : 'aggressive';
   config.safeBlundersEnabled = Boolean(tier.safeBlundersEnabled);
   config.safeBlunderBudget = tier.safeBlunderBudget ?? 1;
+  config.closeLossMode = Boolean(tier.closeLossMode);
 
   ryan.resetGame();
   await opponent.configureElo(tier.opponentElo);
@@ -291,6 +312,7 @@ async function playSingleGame(
     minorMistakes: 0,
     safeBlundersInjected: 0,
     catastrophicBlunders: 0,
+    queenHangs: 0,
     criticalPositions: 0,
     criticalTopHits: 0,
     totalMaiaProb: 0,
@@ -323,6 +345,17 @@ async function playSingleGame(
       if (!sug) break;
 
       const isInCheckBefore = chess.inCheck();
+      if (tier.closeLossMode) {
+        const legalMoves = chess.moves({ verbose: true });
+        const preMoveObj = legalMoves.find(
+          (m) => m.from === sug.from && m.to === sug.to && (m.promotion ?? undefined) === sug.promotion
+        );
+        const hasNonHangingAlternative = legalMoves.some((m) => !allowsCleanQueenHangIn1Ply(fen, m));
+        if (preMoveObj && hasNonHangingAlternative && allowsCleanQueenHangIn1Ply(fen, preMoveObj)) {
+          stats.queenHangs += 1;
+          stats.blunderNotes.push(`Ply ${stats.plies + 1} (${ryanColor}): 1-ply Q hang ${sug.san} on ${fen}`);
+        }
+      }
       const mv = chess.move({
         from: sug.from,
         to: sug.to,
@@ -497,12 +530,16 @@ async function main() {
   await opponent.init();
 
   const safeBlunderOnly = process.argv.includes('--safe-blunder-only');
+  const closeLossOnly = process.argv.includes('--close-loss-only');
   let allPassed = true;
 
   try {
-    // 1. Dedicated Move-13 Regression Check
-    console.log('\n[1/4] Move-13 Regression Check (13... Qxd5?? FEN):');
     let move13Pass = true;
+    let avgLowMs = 0;
+
+    if (!closeLossOnly) {
+    // 1. Dedicated Move-13 Regression Check
+    console.log('\n[1/5] Move-13 Regression Check (13... Qxd5?? FEN):');
     for (const bracket of BRACKET_ORDER) {
       const cfg = createDefaultEngineConfig(bracket, 'natural');
       const sug = await ryan.suggestMove(MOVE_13_FEN, cfg);
@@ -520,7 +557,7 @@ async function main() {
     if (!move13Pass) allPassed = false;
 
     // 2. Low-Time Scramble Latency Benchmark
-    console.log('\n[2/4] Low-Time Scramble Latency Benchmark (6 middlegame FENs):');
+    console.log('\n[2/5] Low-Time Scramble Latency Benchmark (6 middlegame FENs):');
     const lowCfg = { ...createDefaultEngineConfig('1000-plus', 'natural'), lowTimeMode: true };
     const lowTimes: number[] = [];
     for (const fen of LOW_TIME_BENCH_FENS) {
@@ -532,12 +569,13 @@ async function main() {
         `  ${dt.toString().padStart(4)} ms -> ${sug?.san.padEnd(5)} | CPL=${sug?.cpl} | reason=${sug?.reason}`
       );
     }
-    const avgLowMs = Math.round(lowTimes.reduce((a, b) => a + b, 0) / lowTimes.length);
+    avgLowMs = Math.round(lowTimes.reduce((a, b) => a + b, 0) / lowTimes.length);
     console.log(`  Average Low-Time Latency: ${avgLowMs} ms`);
+    }
 
-    if (!safeBlunderOnly) {
+    if (!safeBlunderOnly && !closeLossOnly) {
       // 3. 16-Game Self-Play Gauntlet with 2-Mode Low-Suspicion Tuning (Safe Blunders OFF)
-      console.log('\n[3/4] Running 16-Game Gauntlet (2-Mode Low-Suspicion Human-Weighted)...\n');
+      console.log('\n[3/5] Running 16-Game Gauntlet (2-Mode Low-Suspicion Human-Weighted)...\n');
 
     const tierSummaries: Array<{
       bracket: EloBracketId;
@@ -758,8 +796,9 @@ async function main() {
     console.log(`Time<->Pressure Corr r : r(pressure)=${rTimePressure.toFixed(3)} | r(critGap)=${rTimeGap.toFixed(3)} | tempo CV=${tempoCv.toFixed(3)}`);
     }
 
+    if (!closeLossOnly) {
     // 4. Dedicated Safe Blunder Switch Verification Batch (Safe Blunders: ON, Budget 1–2)
-    console.log('\n[4/4] Running Safe Blunder Switch Batch (Safe Blunders: ON, Budget 1–2)...\n');
+    console.log('\n[4/5] Running Safe Blunder Switch Batch (Safe Blunders: ON, Budget 1–2)...\n');
     const sbSummaries: Array<{
       bracket: EloBracketId;
       opponentElo: number;
@@ -853,7 +892,81 @@ async function main() {
     }
     console.log('=========================================================================================================');
     console.log(`Overall Avg Safe Blunders/Game : ${overallAvgSB.toFixed(2)} (${totalInjectedSB}/${totalGamesSB} games)`);
-    console.log(`OVERALL GAUNTLET               : ${allPassed ? 'PASS' : 'NEEDS TUNE'}`);
+    }
+
+    // 5. Close Loss Verification Batch (4 games <1000 vs 900, 4 games 1000+ vs 1350)
+    console.log('\n[5/5] Running Close Loss Verification Batch (8 games: <1000 vs 900, 1000+ vs 1350)...\n');
+    let clGames = 0;
+    let clWins = 0;
+    let clDraws = 0;
+    let clLosses = 0;
+    let clPlies = 0;
+    let clQueenHangs = 0;
+    let clTotalCpl = 0;
+    let clEngineMoves = 0;
+    let clTotalMaia = 0;
+    let clTop1 = 0;
+    let clTop3 = 0;
+
+    for (const tier of CLOSE_LOSS_MATRIX) {
+      for (let g = 0; g < tier.games; g++) {
+        const color: Color = g % 2 === 0 ? 'w' : 'b';
+        const res = await playSingleGame(ryan, opponent, tier, color, g);
+        clGames += 1;
+        if (res.result === 'win') clWins += 1;
+        else if (res.result === 'draw') clDraws += 1;
+        else clLosses += 1;
+        clPlies += res.plies;
+        clQueenHangs += res.queenHangs;
+        clTotalCpl += res.totalCpl;
+        clEngineMoves += res.engineMoves;
+        clTotalMaia += res.totalMaiaProb;
+        clTop1 += res.sfTop1Matches;
+        clTop3 += res.sfTop3Matches;
+
+        const gMoves = (res.plies / 2).toFixed(1);
+        const gAcpl = res.engineMoves > 0 ? (res.totalCpl / res.engineMoves).toFixed(1) : '0.0';
+        const gMaia = res.engineMoves > 0 ? ((res.totalMaiaProb / res.engineMoves) * 100).toFixed(1) : '0.0';
+        const gTop1 = res.engineMoves > 0 ? ((res.sfTop1Matches / res.engineMoves) * 100).toFixed(0) : '0';
+        const gTop3 = res.engineMoves > 0 ? ((res.sfTop3Matches / res.engineMoves) * 100).toFixed(0) : '0';
+        console.log(
+          `  [CL ${tier.bracket.padEnd(10)} vs ${tier.opponentElo}] Game ${g + 1}/${tier.games} (${color === 'w' ? 'White' : 'Black'}): ${res.result.toUpperCase().padEnd(4)} in ${gMoves.padStart(4)} moves (${res.termination}) | ACPL=${gAcpl} Maia=${gMaia}% Top1=${gTop1}% Top3=${gTop3}% QHangs=${res.queenHangs}`
+        );
+        for (const note of res.blunderNotes) {
+          if (note.includes('Q hang')) console.log(`     ! ${note}`);
+        }
+      }
+    }
+
+    const clAvgMoves = clGames > 0 ? clPlies / clGames / 2 : 0;
+    const clAcpl = clEngineMoves > 0 ? clTotalCpl / clEngineMoves : 0;
+    const clMaiaPct = clEngineMoves > 0 ? (clTotalMaia / clEngineMoves) * 100 : 0;
+    const clTop1Pct = clEngineMoves > 0 ? (clTop1 / clEngineMoves) * 100 : 100;
+    const clTop3Pct = clEngineMoves > 0 ? (clTop3 / clEngineMoves) * 100 : 100;
+    const clLossOrDrawPct = clGames > 0 ? ((clLosses + clDraws) / clGames) * 100 : 0;
+
+    const clLengthOk = clAvgMoves >= 25 && clAvgMoves <= 48;
+    const clNoQHangOk = clQueenHangs === 0;
+    const clAcplOk = clAcpl >= 50 && clAcpl <= 95;
+    const clMaiaOk = clMaiaPct >= 18;
+    const clTop1Ok = clTop1Pct <= 36;
+    const clTop3Ok = clTop3Pct <= 62;
+    const clRateOk = clLossOrDrawPct >= 75;
+    const clPassed =
+      clLengthOk && clNoQHangOk && clAcplOk && clMaiaOk && clTop1Ok && clTop3Ok && clRateOk;
+    if (!clPassed) allPassed = false;
+
+    console.log('\n=========================================================================================================');
+    console.log('  CLOSE LOSS MODE VERIFICATION SUMMARY');
+    console.log('=========================================================================================================');
+    console.log(`Record (W-D-L)          : ${clWins}-${clDraws}-${clLosses} | Loss/Close-Draw=${clLossOrDrawPct.toFixed(1)}% [target >= 75%] -> ${clRateOk ? 'PASS' : 'NEEDS TUNE'}`);
+    console.log(`Avg Game Length         : ${clAvgMoves.toFixed(1)} moves [target 25–48] -> ${clLengthOk ? 'PASS' : 'NEEDS TUNE'}`);
+    console.log(`Clean 1-Move Q Hangs    : ${clQueenHangs} [target = 0] -> ${clNoQHangOk ? 'PASS' : 'NEEDS TUNE'}`);
+    console.log(`Avg CPL (ACPL)          : ${clAcpl.toFixed(1)} [target 50–95] -> ${clAcplOk ? 'PASS' : 'NEEDS TUNE'}`);
+    console.log(`Avg Maia Commonality    : ${clMaiaPct.toFixed(1)}% [target >= 18%] -> ${clMaiaOk ? 'PASS' : 'NEEDS TUNE'}`);
+    console.log(`Engine Top-1 / Top-3    : ${clTop1Pct.toFixed(1)}% / ${clTop3Pct.toFixed(1)}% [target <= 36% / <= 62%] -> ${clTop1Ok && clTop3Ok ? 'PASS' : 'NEEDS TUNE'}`);
+    console.log('=========================================================================================================');
+    console.log(`OVERALL GAUNTLET        : ${allPassed ? 'PASS' : 'NEEDS TUNE'}`);
 
     if (!allPassed) {
       process.exitCode = 1;

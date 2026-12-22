@@ -96,6 +96,7 @@ describe('Release checks & 1-Click Auto-Updater', () => {
     const request = vi
       .fn()
       .mockResolvedValueOnce(new Response(null, { status: 404 }))
+      .mockResolvedValueOnce(Response.json({ message: 'Not Found' }, { status: 404 }))
       .mockResolvedValueOnce(new Response(null, { status: 401 }))
       .mockResolvedValueOnce(
         Response.json({
@@ -116,7 +117,7 @@ describe('Release checks & 1-Click Auto-Updater', () => {
     await expect(checkAppUpdate('')).rejects.toThrow(PRIVATE_REPO_HINT);
     await expect(checkAppUpdate('')).rejects.toThrow(PRIVATE_REPO_HINT);
 
-    const info = await checkAppUpdate('test-token');
+    const info = await checkAppUpdate('  test-token\r\n');
     expect(info.hasUpdate).toBe(true);
     expect(info.latestVersion).toBe('v9.0.0');
     expect(info.assetId).toBe(777);
@@ -124,9 +125,39 @@ describe('Release checks & 1-Click Auto-Updater', () => {
     expect(request).toHaveBeenLastCalledWith(
       'https://api.github.com/repos/CallMeRyanYT/RyanEngine/releases/latest',
       expect.objectContaining({
-        headers: expect.objectContaining({ Authorization: 'Bearer test-token' }),
+        headers: expect.objectContaining({
+          Authorization: 'Bearer test-token',
+          Accept: 'application/vnd.github+json',
+          'X-GitHub-Api-Version': '2022-11-28',
+          'User-Agent': 'RyanEngine-Updater',
+        }),
         redirect: 'error',
       })
     );
+  });
+
+  it('retries only latest 404 and picks the newest non-draft release by publication time', async () => {
+    const request = vi.fn()
+      .mockResolvedValueOnce(Response.json({ message: 'Not Found' }, { status: 404 }))
+      .mockResolvedValueOnce(Response.json([
+        { tag_name: 'v6.0', draft: true, published_at: '2026-05-01' },
+        { tag_name: 'v4.0', draft: false, published_at: '2026-03-01' },
+        { tag_name: 'v5.0', draft: false, published_at: '2026-04-01' },
+      ]));
+    vi.stubGlobal('fetch', request);
+    expect((await checkAppUpdate(' current ')).latestVersion).toBe('v5.0');
+    expect(request).toHaveBeenLastCalledWith(
+      'https://api.github.com/repos/CallMeRyanYT/RyanEngine/releases?per_page=5',
+      expect.objectContaining({ headers: expect.objectContaining({ Authorization: 'Bearer current' }) })
+    );
+  });
+
+  it.each([401, 403, 404])('preserves GitHub HTTP %i and the JSON message', async (status) => {
+    const request = vi.fn().mockImplementation(async () =>
+      Response.json({ message: 'Access denied' }, { status }));
+    vi.stubGlobal('fetch', request);
+    const error = await checkAppUpdate('sample').catch((err) => formatUpdateError(err, true));
+    expect(error).toBe(`GitHub HTTP ${status} · CallMeRyanYT/RyanEngine · Access denied`);
+    expect(request).toHaveBeenCalledTimes(status === 404 ? 2 : 1);
   });
 });

@@ -34,6 +34,13 @@ struct GitHubReleaseResponse {
     tag_name: String,
     body: Option<String>,
     assets: Vec<GitHubReleaseAsset>,
+    draft: bool,
+    published_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GitHubError {
+    message: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -182,48 +189,72 @@ fn build_api_client(follow_redirects: bool) -> Result<reqwest::Client, String> {
         .map_err(|e| format!("Could not initialize HTTP client: {e}"))
 }
 
+async fn github_error(resp: reqwest::Response) -> String {
+    let status = resp.status();
+    let message = resp
+        .json::<GitHubError>()
+        .await
+        .map(|err| err.message)
+        .unwrap_or_else(|_| {
+            status
+                .canonical_reason()
+                .unwrap_or("Request failed")
+                .to_owned()
+        });
+    format!(
+        "GitHub HTTP {} · {REPO_OWNER}/{REPO_NAME} · {message}",
+        status.as_u16()
+    )
+}
+
+async fn fetch_release(base: &str, token: Option<&str>) -> Result<GitHubReleaseResponse, String> {
+    let client = build_api_client(true)?;
+    let request = |suffix: &str| {
+        let mut req = client
+            .get(format!("{base}{suffix}"))
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .timeout(Duration::from_secs(20));
+        if let Some(tok) = token {
+            req = req.bearer_auth(tok);
+        }
+        req.send()
+    };
+    let network_error = |_| "Could not reach GitHub. Check your internet connection.".to_owned();
+    let parse_error = |e| format!("Failed to parse GitHub release metadata: {e}");
+    let latest = request("/latest").await.map_err(network_error)?;
+    if latest.status() == reqwest::StatusCode::NOT_FOUND {
+        let list = request("?per_page=5").await.map_err(network_error)?;
+        if !list.status().is_success() {
+            return Err(github_error(list).await);
+        }
+        let releases = list
+            .json::<Vec<GitHubReleaseResponse>>()
+            .await
+            .map_err(parse_error)?;
+        if let Some(release) = releases
+            .into_iter()
+            .filter(|r| !r.draft)
+            .max_by(|a, b| a.published_at.cmp(&b.published_at))
+        {
+            return Ok(release);
+        }
+        return Err(format!(
+            "{} · No published release found.",
+            github_error(latest).await
+        ));
+    }
+    if !latest.status().is_success() {
+        return Err(github_error(latest).await);
+    }
+    latest.json().await.map_err(parse_error)
+}
+
 #[tauri::command]
 pub async fn check_app_update(github_token: Option<String>) -> Result<UpdateCheckResult, String> {
     let token = resolve_token(github_token);
-    let client = build_api_client(true)?;
-    let url = format!("https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/releases/latest");
-
-    let mut req = client
-        .get(&url)
-        .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .timeout(Duration::from_secs(20));
-
-    if let Some(ref tok) = token {
-        req = req.header("Authorization", format!("Bearer {tok}"));
-    }
-
-    let resp = req
-        .send()
-        .await
-        .map_err(|_| "Could not reach GitHub. Check your internet connection.".to_owned())?;
-
-    let status = resp.status();
-    if status.as_u16() == 401 || status.as_u16() == 403 || status.as_u16() == 404 {
-        if token.is_none() {
-            return Err(
-                "PRIVATE_REPO_AUTH_REQUIRED: Private repo detected — paste your read-only GitHub token in Settings -> App Updates."
-                    .into(),
-            );
-        }
-        return Err(
-            "GitHub rejected the token (401/403/404). Verify it has read-only Contents access to RyanEngine."
-                .into(),
-        );
-    }
-    if !status.is_success() {
-        return Err(format!("GitHub returned HTTP {}. Try again later.", status.as_u16()));
-    }
-
-    let release: GitHubReleaseResponse = resp
-        .json()
-        .await
-        .map_err(|e| format!("Failed to parse GitHub release metadata: {e}"))?;
+    let base = format!("https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/releases");
+    let release = fetch_release(&base, token.as_deref()).await?;
 
     let current_version = env!("CARGO_PKG_VERSION").to_owned();
     let cmp = compare_semver(&release.tag_name, &current_version)?;
@@ -365,16 +396,8 @@ async fn download_verified_asset(
         resp
     } else if status.is_success() {
         first_resp
-    } else if status.as_u16() == 401 || status.as_u16() == 403 || status.as_u16() == 404 {
-        return Err(
-            "PRIVATE_REPO_AUTH_REQUIRED: Private repo detected — paste your read-only GitHub token in Settings -> App Updates."
-                .into(),
-        );
     } else {
-        return Err(format!(
-            "GitHub returned HTTP {} for asset download.",
-            status.as_u16()
-        ));
+        return Err(github_error(first_resp).await);
     };
 
     let total = stream_resp.content_length().unwrap_or(0);
@@ -598,6 +621,77 @@ pub async fn download_and_install_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires a GitHub token with read access to RyanEngine"]
+    async fn live_release_check() {
+        let token = std::env::var("RYAN_LIVE_TEST_TOKEN").expect("missing test token");
+        let result = check_app_update(Some(format!("  {token}\r\n")))
+            .await
+            .unwrap();
+        assert!(result.asset_id.is_some() && result.expected_sha256.is_some());
+        println!("{} {:?}", result.latest_version, result.asset_name);
+    }
+
+    #[tokio::test]
+    async fn release_fallback_preserves_headers_and_skips_drafts() {
+        use tokio::io::AsyncBufReadExt;
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/releases", server.local_addr().unwrap());
+        let task = tokio::spawn(async move {
+            for (path, status, body) in [
+                ("/latest", "404 Not Found", r#"{"message":"Not Found"}"#),
+                (
+                    "?per_page=5",
+                    "200 OK",
+                    r#"[
+                    {"tag_name":"v4.0","draft":true,"published_at":"2026-03-01","assets":[]},
+                    {"tag_name":"v2.0","draft":false,"published_at":"2026-01-01","assets":[]},
+                    {"tag_name":"v3.0","draft":false,"published_at":"2026-02-01","assets":[]}
+                ]"#,
+                ),
+                (
+                    "/latest",
+                    "403 Forbidden",
+                    r#"{"message":"Resource not accessible"}"#,
+                ),
+            ] {
+                let (mut stream, _) = server.accept().await.unwrap();
+                let mut lines = tokio::io::BufReader::new(&mut stream).lines();
+                let first = lines.next_line().await.unwrap().unwrap();
+                assert_eq!(first, format!("GET /releases{path} HTTP/1.1"));
+                let mut headers = Vec::new();
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    if line.is_empty() {
+                        break;
+                    }
+                    headers.push(line.to_ascii_lowercase());
+                }
+                for expected in [
+                    "authorization: bearer sample",
+                    "user-agent: ryanengine-updater",
+                    "accept: application/vnd.github+json",
+                    "x-github-api-version: 2022-11-28",
+                ] {
+                    assert!(headers.iter().any(|h| h == expected));
+                }
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let token = resolve_token(Some("  sample\n".to_owned()));
+        let result = fetch_release(&base, token.as_deref()).await.unwrap();
+        assert_eq!(result.tag_name, "v3.0");
+        let error = fetch_release(&base, token.as_deref()).await.unwrap_err();
+        assert_eq!(
+            error,
+            "GitHub HTTP 403 · CallMeRyanYT/RyanEngine · Resource not accessible"
+        );
+        task.await.unwrap();
+    }
 
     #[test]
     fn compares_semver_tags_accurately() {

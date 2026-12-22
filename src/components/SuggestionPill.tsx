@@ -30,6 +30,8 @@ const labels: Record<SelectionReason, string> = {
   'budgeted-mistake': 'Human inaccuracy',
   'safe-blunder-cushion': 'Safe blunder',
   'safe-blunder-oversight': 'Safe oversight',
+  'close-loss-drift': 'Drift slip',
+  'close-loss-resistance': 'Fighting down',
   'blunder-guard-fallback': 'Blunder guard',
   'sf-human-fallback': 'SF-Human',
   'low-time-practical': 'Blitz',

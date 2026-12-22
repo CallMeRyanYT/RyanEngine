@@ -51,6 +51,8 @@ function createInitialGameState(): GameImperfectionState {
     safeBlundersMade: 0,
     movesSinceLastBlunder: 8,
     armedBlunder: false,
+    closeLossSlipsMade: 0,
+    movesSinceCloseLossSlip: 4,
     engineMovesPlayed: 0,
     totalCpl: 0,
     avgCPL: 0,
@@ -145,17 +147,30 @@ export class RyanEngineController {
   public commitPlayedSuggestion(
     sug: Pick<
       EngineSuggestion,
-      'cpl' | 'isCriticalPosition' | 'matchedSfTop1' | 'matchedSfTop3' | 'isSafeBlunder' | 'reason'
+      | 'cpl'
+      | 'isCriticalPosition'
+      | 'matchedSfTop1'
+      | 'matchedSfTop3'
+      | 'isSafeBlunder'
+      | 'reason'
+      | 'evalMoverCp'
+      | 'postMoveWhiteCp'
+      | 'fen'
     >
   ): void {
     if (sug.reason === 'book') return;
+    const turn = getTurnFromFen(sug.fen);
+    const chosenMoverCp = (sug.postMoveWhiteCp ?? 0) * (turn === 'w' ? 1 : -1);
+    const isCloseLossSlip =
+      sug.reason === 'close-loss-drift' && sug.cpl >= 80 && chosenMoverCp <= -120;
     this.recordSelectionIntoGameState(
       sug.cpl,
       sug.isCriticalPosition,
       sug.matchedSfTop1,
       sug.matchedSfTop3,
       sug.isSafeBlunder,
-      sug.reason
+      sug.reason,
+      isCloseLossSlip
     );
   }
 
@@ -166,6 +181,7 @@ export class RyanEngineController {
   public recordExternalMove(): void {
     this.gameState.movesSinceLastBlunder += 1;
     this.gameState.movesSinceLastMistake += 1;
+    this.gameState.movesSinceCloseLossSlip = (this.gameState.movesSinceCloseLossSlip ?? 4) + 1;
     this.gameState.consecutiveTop1Streak = 0;
     this.gameState.consecutiveTop3Streak = 0;
   }
@@ -176,11 +192,19 @@ export class RyanEngineController {
     matchedSfTop1: boolean,
     matchedSfTop3: boolean,
     isSafeBlunder: boolean,
-    reason: SelectionReason
+    reason: SelectionReason,
+    isCloseLossSlip = false
   ): void {
     this.gameState.engineMovesPlayed += 1;
     this.gameState.totalCpl += cpl;
     this.gameState.avgCPL = this.gameState.totalCpl / this.gameState.engineMovesPlayed;
+
+    if (isCloseLossSlip) {
+      this.gameState.closeLossSlipsMade = (this.gameState.closeLossSlipsMade ?? 0) + 1;
+      this.gameState.movesSinceCloseLossSlip = 0;
+    } else {
+      this.gameState.movesSinceCloseLossSlip = (this.gameState.movesSinceCloseLossSlip ?? 4) + 1;
+    }
 
     if (isSafeBlunder) {
       this.gameState.safeBlundersMade += 1;
@@ -321,6 +345,8 @@ export class RyanEngineController {
             blunderGateStatus: config.safeBlundersEnabled
               ? 'Skipped: opening book'
               : 'Off (enable in Settings)',
+            closeLossPhase:
+              config.mode === 'human-weighted' && config.closeLossMode ? 'opening' : 'off',
             isCriticalPosition: false,
             matchedSfTop1: true,
             matchedSfTop3: true,
@@ -388,11 +414,19 @@ export class RyanEngineController {
         }
       }
 
-      // --- STAGE 2B: Safe Blunder Candidate Discovery (`searchmoves` on Maia top-6 >= 0.08) ---
+      // --- STAGE 2B: Safe Blunder / Close Loss Candidate Discovery (`searchmoves` on Maia top-6) ---
       // Because MultiPV 8 often contains only good moves, score missing Maia-2 top-6 human
-      // candidates via Stockfish `searchmoves` when a Safe Blunder check is eligible.
+      // candidates via Stockfish `searchmoves` when Safe Blunder OR Close Loss Mode is active.
       let extraBlunderLines: UciCandidateLine[] | undefined;
+      const canProbeCloseLoss =
+        config.mode === 'human-weighted' &&
+        Boolean(config.closeLossMode) &&
+        !policy.isFallback &&
+        finalUci &&
+        finalUci.lines.length > 0 &&
+        ply >= 13;
       const canProbeSafeBlunder =
+        !config.closeLossMode &&
         config.mode === 'human-weighted' &&
         config.safeBlundersEnabled &&
         !config.lowTimeMode &&
@@ -404,20 +438,26 @@ export class RyanEngineController {
           this.gameState.safeBlundersMade < config.safeBlunderBudget) ||
           this.gameState.armedBlunder);
 
-      if (canProbeSafeBlunder && finalUci) {
+      if ((canProbeCloseLoss || canProbeSafeBlunder) && finalUci) {
         const topLine = finalUci.lines[0];
-        const meetsPositionFloor =
-          config.bracket === 'under-1000' ? topLine.moverCp >= -20 : topLine.moverCp >= 50;
-        const isNotTrivialMate = !(
-          topLine.mate !== null &&
-          topLine.mate > 0 &&
-          topLine.mate <= 3
-        );
+        const meetsPositionFloor = canProbeCloseLoss
+          ? true
+          : config.bracket === 'under-1000'
+          ? topLine.moverCp >= -20
+          : topLine.moverCp >= 50;
+        const isNotTrivialMate = canProbeCloseLoss
+          ? true
+          : !(topLine.mate !== null && topLine.mate > 0 && topLine.mate <= 3);
+        const minMaiaProbe = canProbeCloseLoss ? 0.025 : 0.04;
+        const maxProbeCount = canProbeCloseLoss ? 10 : 6;
         if (meetsPositionFloor && isNotTrivialMate) {
           const alreadyScored = new Set(finalUci.lines.map((l) => l.uci));
           const missingMaiaTop6 = policy.moves
-            .filter((m) => m.probability >= 0.04 && !alreadyScored.has(m.uci))
-            .slice(0, 6)
+            .filter((m) => {
+              const kingStep = canProbeCloseLoss && ply >= 22 && m.san.startsWith('K');
+              return m.probability >= (kingStep ? 0.005 : minMaiaProbe) && !alreadyScored.has(m.uci);
+            })
+            .slice(0, maxProbeCount)
             .map((m) => m.uci);
 
           if (missingMaiaTop6.length > 0 && !jobAbort.signal.aborted) {
@@ -524,6 +564,11 @@ export class RyanEngineController {
         return null;
       }
 
+      const isCloseLossSlip =
+        selected.reason === 'close-loss-drift' &&
+        selected.cpl >= 80 &&
+        selected.moverCp <= -120;
+
       if (!options.deferStateCommit) {
         this.recordSelectionIntoGameState(
           selected.cpl,
@@ -531,7 +576,8 @@ export class RyanEngineController {
           selected.matchedSfTop1,
           selected.matchedSfTop3,
           selected.isSafeBlunder,
-          selected.reason
+          selected.reason,
+          isCloseLossSlip
         );
       }
 
@@ -567,6 +613,7 @@ export class RyanEngineController {
         remainingSeconds: options.remainingSeconds,
         critGapCp: isMaxStockfish ? undefined : selected.critGapCp,
         tacticalTension,
+        isCloseLossSlip: selected.reason === 'close-loss-drift' && selected.cpl >= 80,
       });
 
       // Strict separation:
@@ -597,6 +644,7 @@ export class RyanEngineController {
         cpl: Math.round(selected.cpl),
         isSafeBlunder: selected.isSafeBlunder,
         blunderGateStatus: selected.blunderGateStatus,
+        closeLossPhase: selected.closeLossPhase,
         isCriticalPosition: selected.isCriticalPosition,
         matchedSfTop1: selected.matchedSfTop1,
         matchedSfTop3: selected.matchedSfTop3,

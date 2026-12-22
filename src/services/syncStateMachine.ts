@@ -60,6 +60,20 @@ export function shouldAutoApplyMyMove(
   return autoApplySetting;
 }
 
+/**
+ * Pure safety helper ensuring Close Loss Mode auto-resets to OFF whenever a
+ * genuine New Game starts via Live Sync (unless user explicitly disabled auto-reset).
+ */
+export function resolveCloseLossAfterSyncTransition(
+  closeLossMode: boolean,
+  autoResetCloseLoss: boolean,
+  transition: Pick<SyncTransition, 'shouldResetGame'>
+): boolean {
+  if (!closeLossMode) return false;
+  if (autoResetCloseLoss && transition.shouldResetGame) return false;
+  return true;
+}
+
 // Project one legal move for display only. Every relay diff still starts at
 // the last confirmed FEN, including when two moves arrive together.
 export function previewReply(

@@ -60,6 +60,9 @@ interface SettingsDrawerProps extends SyncProps {
   armedBlunder: boolean;
   onToggleArmBlunder: () => void;
   latestBlunderGate?: string | null;
+  latestCloseLossPhase?: 'off' | 'opening' | 'drifting' | 'fighting-down';
+  autoResetCloseLoss: boolean;
+  onAutoResetCloseLossChange: (v: boolean) => void;
   syncedPlyCount?: number;
   update: ReturnType<typeof useUpdateStatus>;
   smartOneTap: boolean;
@@ -113,6 +116,9 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   armedBlunder,
   onToggleArmBlunder,
   latestBlunderGate,
+  latestCloseLossPhase = 'off',
+  autoResetCloseLoss,
+  onAutoResetCloseLossChange,
   syncedPlyCount,
   update,
   smartOneTap,
@@ -442,6 +448,20 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                     </div>
                   )}
                 </div>
+
+                <label className={`toggle-row mt-12 ${config.mode === 'max-stockfish' ? 'is-muted' : ''}`}>
+                  <div>
+                    <strong>Auto-reset Close Loss after each game</strong>
+                    <span>
+                      Turns Close Loss Mode back OFF on New Game or Live Sync startpos (overridden by Max Stockfish)
+                    </span>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={autoResetCloseLoss}
+                    onChange={(e) => onAutoResetCloseLossChange(e.target.checked)}
+                  />
+                </label>
 
                 <h3 className="mt-12">Board Theme</h3>
                 <div className="theme-options">
@@ -914,6 +934,18 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                 </div>
                 <div className="health-list mt-12">
                   <div className="health-row">
+                    <span>Close Loss Phase</span>
+                    <strong className={latestCloseLossPhase !== 'off' ? 'text-amber' : ''}>
+                      {latestCloseLossPhase === 'opening'
+                        ? 'Phase 1: Normal'
+                        : latestCloseLossPhase === 'drifting'
+                        ? 'Phase 2: Drift Slip'
+                        : latestCloseLossPhase === 'fighting-down'
+                        ? 'Phase 3: Fighting Down'
+                        : 'Off'}
+                    </strong>
+                  </div>
+                  <div className="health-row">
                     <span>Blunder Gate</span>
                     <strong
                       className={
@@ -1040,6 +1072,20 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                             {isSafeBlunder && (
                               <span className="safe-blunder-badge">
                                 SAFE BLUNDER · -{entry.cpl ?? 0} cp · Maia{' '}
+                                {entry.maiaProb !== null
+                                  ? `${Math.round(entry.maiaProb * 100)}%`
+                                  : '—'}{' '}
+                                · Post {postEvalStr}
+                              </span>
+                            )}
+                            {entry.closeLossPhase && entry.closeLossPhase !== 'off' && (
+                              <span className="badge-close-loss">
+                                {entry.closeLossPhase === 'opening'
+                                  ? 'Phase 1: Normal'
+                                  : entry.closeLossPhase === 'drifting'
+                                  ? 'Phase 2: Drift Slip'
+                                  : 'Phase 3: Fighting Down'}{' '}
+                                · Maia{' '}
                                 {entry.maiaProb !== null
                                   ? `${Math.round(entry.maiaProb * 100)}%`
                                   : '—'}{' '}

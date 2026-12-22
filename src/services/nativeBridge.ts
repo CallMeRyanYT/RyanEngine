@@ -31,6 +31,8 @@ export interface FloatingOverlayPayload {
   safeBlundersMade: number;
   safeBlunderBudget: 1 | 2;
   armedBlunder: boolean;
+  closeLossMode: boolean;
+  closeLossPhase: string;
   statusText: string;
 }
 
@@ -39,6 +41,7 @@ export type NativeOverlayEvent =
   | { type: 'toggle_low_time' }
   | { type: 'toggle_bracket' }
   | { type: 'toggle_arm_blunder' }
+  | { type: 'toggle_close_loss' }
   | { type: 'toggle_auto_move_kill' }
   | { type: 'expand_app' }
   | { type: 'close_float' }

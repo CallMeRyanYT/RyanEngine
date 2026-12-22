@@ -81,6 +81,7 @@ export function createDefaultEngineConfig(
     imperfectionLevel,
     safeBlundersEnabled: false,
     safeBlunderBudget: 1,
+    closeLossMode: false,
     selfElo: preset.selfElo,
     oppoElo: preset.oppoElo,
     minP: preset.minP,

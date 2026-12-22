@@ -80,6 +80,8 @@ class FloatingWindowService : Service() {
   private var lowTimeBtn: TextView? = null
   private var bracketBtn: TextView? = null
   private var blunderBtn: TextView? = null
+  private var closeLossBtn: TextView? = null
+  private var boardRowContainer: LinearLayout? = null
   private var autoKillBtn: TextView? = null
 
   private var lastStateJson: String = "{}"
@@ -243,6 +245,25 @@ class FloatingWindowService : Service() {
       LinearLayout.LayoutParams.WRAP_CONTENT
     ).apply { marginEnd = dp(4) })
 
+    // Compact Close Loss Mode toggle mirrored in Floating Window header
+    val clBtn = TextView(this).apply {
+      text = "CL"
+      contentDescription = "Toggle Close Loss Mode"
+      setTextColor(Color.parseColor("#94A3B8"))
+      setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+      setTypeface(null, Typeface.BOLD)
+      background = roundedBg("#0F172A", "#475569", 99)
+      setPadding(dp(7), dp(3), dp(7), dp(3))
+      setOnClickListener {
+        OverlayBridge.emitToWebView(JSONObject().put("type", "toggle_close_loss"))
+      }
+    }
+    closeLossBtn = clBtn
+    header.addView(clBtn, LinearLayout.LayoutParams(
+      LinearLayout.LayoutParams.WRAP_CONTENT,
+      LinearLayout.LayoutParams.WRAP_CONTENT
+    ).apply { marginEnd = dp(4) })
+
     fun makeHeaderBtn(label: String, desc: String, onClick: () -> Unit): TextView {
       return TextView(this).apply {
         text = label
@@ -282,7 +303,9 @@ class FloatingWindowService : Service() {
     val boardRow = LinearLayout(this).apply {
       orientation = LinearLayout.HORIZONTAL
       gravity = Gravity.CENTER_VERTICAL
+      setPadding(dp(2), dp(2), dp(2), dp(2))
     }
+    boardRowContainer = boardRow
     val evalBar = MiniEvalBarView(this)
     evalBarView = evalBar
     val board = MiniChessBoardView(this).apply {
@@ -586,6 +609,8 @@ class FloatingWindowService : Service() {
     val safeBlundersMade = json.optInt("safeBlundersMade", 0)
     val safeBlunderBudget = json.optInt("safeBlunderBudget", 1)
     val armedBlunder = json.optBoolean("armedBlunder", false)
+    val closeLossMode = json.optBoolean("closeLossMode", false)
+    val closeLossPhase = json.optString("closeLossPhase", "off")
     val statusText = json.optString("statusText", "")
 
     boardView?.updateOverlayState(
@@ -610,10 +635,20 @@ class FloatingWindowService : Service() {
       statusText.isNotBlank() -> statusText
       else -> "Waiting..."
     }
+    val phaseTag = when (closeLossPhase) {
+      "opening" -> "CL: Opening"
+      "drifting" -> "CL: Drifting"
+      "fighting-down" -> "CL: Fighting"
+      else -> "CL ON"
+    }
     moveTextView?.text = displayMove
     subTextView?.text = when {
-      thinking -> if (lowTimeMode) "Scramble <120ms" else "Analyzing..."
+      thinking -> if (lowTimeMode) "Scramble <120ms" else if (closeLossMode) "$phaseTag…" else "Analyzing..."
       bestSan.isNotBlank() -> buildString {
+        if (closeLossMode) {
+          append(phaseTag)
+          append(" · ")
+        }
         if (maiaPct != null) append("Human $maiaPct%")
         if (paceMs > 0) {
           if (isNotEmpty()) append(" · ")
@@ -621,6 +656,7 @@ class FloatingWindowService : Service() {
         }
         if (isEmpty()) append("RyanEngine")
       }
+      closeLossMode -> phaseTag
       syncActive -> "Live Sync"
       else -> "Tap board to move"
     }
@@ -631,10 +667,42 @@ class FloatingWindowService : Service() {
       else -> "♘"
     }
     bubbleAutoDot?.background = roundedBg(
-      if (autoMoveArmed) "#EF4444" else if (bestSan.isNotBlank()) "#10B981" else "#64748B",
+      if (autoMoveArmed || closeLossMode) "#EF4444" else if (bestSan.isNotBlank()) "#10B981" else "#64748B",
       null,
       99
     )
+
+    // High-visibility 2dp crimson-amber border on floating card + mini-board when Close Loss is ON
+    cardContainer?.background = GradientDrawable().apply {
+      setColor(Color.parseColor("#F0111C2C"))
+      cornerRadius = dp(14).toFloat()
+      setStroke(
+        if (closeLossMode) dp(2) else dp(1),
+        Color.parseColor(if (closeLossMode) "#EF4444" else "#64748B")
+      )
+    }
+    boardRowContainer?.background = if (closeLossMode) {
+      GradientDrawable().apply {
+        setColor(Color.TRANSPARENT)
+        cornerRadius = dp(6).toFloat()
+        setStroke(dp(2), Color.parseColor("#F59E0B"))
+      }
+    } else null
+    closeLossBtn?.apply {
+      text = if (closeLossMode) "CL ON" else "CL"
+      setTextColor(Color.parseColor(if (closeLossMode) "#FFFBEB" else "#94A3B8"))
+      background = if (closeLossMode) {
+        GradientDrawable(
+          GradientDrawable.Orientation.LEFT_RIGHT,
+          intArrayOf(Color.parseColor("#DC2626"), Color.parseColor("#F59E0B"))
+        ).apply {
+          cornerRadius = dp(99).toFloat()
+          setStroke(dp(1), Color.parseColor("#FED7AA"))
+        }
+      } else {
+        roundedBg("#0F172A", "#475569", 99)
+      }
+    }
 
     // Pace ring animation on new suggestion
     val moveKey = "$fen|$bestSan|$paceMs"

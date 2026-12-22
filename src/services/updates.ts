@@ -100,6 +100,10 @@ export function verifySha256Hex(actualHex: string, expectedDigest: string | null
 
 export function formatUpdateError(err: unknown, hasToken: boolean): string {
   const raw = err instanceof Error ? err.message : String(err ?? 'Unknown update error');
+  if (raw.startsWith('GitHub HTTP ')) {
+    return !hasToken && /^GitHub HTTP (401|403|404)\b/.test(raw) && !raw.includes(PRIVATE_REPO_HINT)
+      ? `${raw} · ${PRIVATE_REPO_HINT}` : raw;
+  }
   if (
     raw.includes('PRIVATE_REPO_AUTH_REQUIRED') ||
     (!hasToken && /\b(401|403|404)\b|Private/i.test(raw))
@@ -118,7 +122,7 @@ export function formatBytesMb(bytes: number): string {
 
 export function loadSavedUpdateToken(): string {
   try {
-    return localStorage.getItem(UPDATE_TOKEN_KEY) ?? '';
+    return localStorage.getItem(UPDATE_TOKEN_KEY)?.trim() ?? '';
   } catch {
     return '';
   }
@@ -205,30 +209,43 @@ export async function checkAppUpdate(githubToken?: string): Promise<AppUpdateInf
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15000);
   try {
-    const res = await fetch(`https://api.github.com/repos/${REPO}/releases/latest`, {
+    const request = (suffix: string) => fetch(`https://api.github.com/repos/${REPO}/releases${suffix}`, {
       redirect: 'error',
       cache: 'no-store',
       signal: controller.signal,
       headers: {
         Accept: 'application/vnd.github+json',
+        'X-GitHub-Api-Version': '2022-11-28',
+        'User-Agent': 'RyanEngine-Updater',
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
     });
-    if (res.status === 401 || res.status === 403 || res.status === 404) {
-      throw new Error(
-        token
-          ? 'GitHub rejected the token (401/403/404). Verify read-only Contents access to RyanEngine.'
-          : PRIVATE_REPO_HINT
-      );
-    }
-    if (!res.ok) {
-      throw new Error(`GitHub returned HTTP ${res.status}. Try again later.`);
-    }
-    const data = (await res.json()) as {
+    const responseError = async (res: Response) => {
+      const body = await res.json().catch(() => null);
+      const message = typeof body?.message === 'string' ? body.message : res.statusText || 'Request failed';
+      return new Error(formatUpdateError(`GitHub HTTP ${res.status} · ${REPO} · ${message}`, Boolean(token)));
+    };
+    type Release = {
       tag_name?: string;
       body?: string;
       assets?: GitHubReleaseAssetMeta[];
+      draft?: boolean;
+      published_at?: string | null;
     };
+    const latest = await request('/latest');
+    let data: Release;
+    if (latest.status === 404) {
+      const list = await request('?per_page=5');
+      if (!list.ok) throw await responseError(list);
+      const releases: Release[] = await list.json();
+      const newest = releases.filter((release) => !release.draft)
+        .sort((a, b) => (b.published_at ?? '').localeCompare(a.published_at ?? ''))[0];
+      if (!newest) throw new Error(`${(await responseError(latest)).message} · No published release found.`);
+      data = newest;
+    } else {
+      if (!latest.ok) throw await responseError(latest);
+      data = await latest.json();
+    }
     if (typeof data.tag_name !== 'string') {
       throw new Error('No release tag found.');
     }

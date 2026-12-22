@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   ChevronDown,
@@ -56,6 +56,7 @@ export interface UpdateState {
 }
 
 export function useUpdateStatus() {
+  const checkId = useRef(0);
   const [state, setState] = useState<UpdateState>(() => ({
     phase: 'idle',
     info: null,
@@ -81,9 +82,12 @@ export function useUpdateStatus() {
   }, []);
 
   const setGithubToken = useCallback((token: string) => {
+    ++checkId.current;
+    token = token.trim();
     saveUpdateToken(token);
     setState((prev) => ({
       ...prev,
+      ...(['checking', 'failed'].includes(prev.phase) ? { phase: 'idle' as const, message: '' } : {}),
       githubToken: token,
       connectionStatus: 'untested',
       connectionDetail: '',
@@ -97,6 +101,8 @@ export function useUpdateStatus() {
   const checkNow = useCallback(
     async (opts?: { silentStartup?: boolean; tokenOverride?: string }) => {
       const silentStartup = Boolean(opts?.silentStartup);
+      if (silentStartup && checkId.current !== 0) return;
+      const requestId = ++checkId.current;
       const activeToken = (opts?.tokenOverride ?? state.githubToken).trim();
 
       if (!silentStartup) {
@@ -109,6 +115,7 @@ export function useUpdateStatus() {
 
       try {
         const info = await checkAppUpdate(activeToken);
+        if (requestId !== checkId.current) return;
         const now = Date.now();
         saveLastCheckedAt(now);
 
@@ -137,6 +144,7 @@ export function useUpdateStatus() {
           }));
         }
       } catch (err) {
+        if (requestId !== checkId.current) return;
         const formatted = formatUpdateError(err, activeToken.length > 0);
         if (silentStartup) {
           // Never interrupt startup play with an error toast; record quietly for Settings
@@ -374,6 +382,7 @@ export function UpdatesPanel({
   update: ReturnType<typeof useUpdateStatus>;
 }) {
   const { state, checkNow, installNow, setAutoCheck, setSilentInstall, setGithubToken } = update;
+  const tokenInput = useRef<HTMLInputElement>(null);
   const {
     phase,
     info,
@@ -520,6 +529,7 @@ export function UpdatesPanel({
         <div className="token-row">
           <input
             id="update-gh-token"
+            ref={tokenInput}
             type="password"
             autoComplete="off"
             value={githubToken}
@@ -531,7 +541,7 @@ export function UpdatesPanel({
             type="button"
             className="btn-secondary"
             disabled={busy}
-            onClick={() => void checkNow({ tokenOverride: githubToken })}
+            onClick={() => void checkNow({ tokenOverride: (tokenInput.current?.value ?? githubToken).trim() })}
           >
             Test
           </button>

@@ -9,6 +9,7 @@ import {
   RotateCcw,
   Settings,
   ShieldAlert,
+  TrendingDown,
   Undo2,
   Zap,
   CheckCircle2,
@@ -25,6 +26,7 @@ import {
   sanitizeFenForMaia,
   STARTING_FEN,
   type Color,
+  type CloseLossPhase,
   type EloBracketId,
   type EngineConfig,
   type EngineSuggestion,
@@ -60,6 +62,7 @@ import {
   previewReply,
   positionRandom,
   processRelayBoardUpdate,
+  resolveCloseLossAfterSyncTransition,
   shouldAutoApplyMyMove,
   type RelayBoardMessage,
 } from './services/syncStateMachine';
@@ -77,6 +80,7 @@ const RELAY_URL_STORAGE_KEY = 'ryanengine_relay_url_v1';
 const BOARD_THEME_STORAGE_KEY = 'ryanengine_board_theme_v1';
 const ELO_MODE_STORAGE_KEY = 'ryanengine_elo_mode_v1';
 const SAFE_BLUNDERS_STORAGE_KEY = 'ryanengine_safe_blunders_v1';
+const AUTO_RESET_CLOSE_LOSS_STORAGE_KEY = 'ryanengine_close_loss_autoreset_v1';
 const SHOW_OPP_ARROW_STORAGE_KEY = 'ryanengine_show_opp_arrow_v1';
 const SHOW_GHOST_PIECE_STORAGE_KEY = 'ryanengine_show_ghost_piece_v1';
 const MINIMIZE_TO_TRAY_STORAGE_KEY = 'ryanengine_minimize_to_tray_v1';
@@ -112,6 +116,15 @@ export const App: React.FC = () => {
   });
   const [safeBlundersMade, setSafeBlundersMade] = useState(0);
   const [armedBlunder, setArmedBlunder] = useState(false);
+  const [autoResetCloseLoss, setAutoResetCloseLoss] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(AUTO_RESET_CLOSE_LOSS_STORAGE_KEY);
+      return saved === null ? true : saved === '1';
+    } catch {
+      return true;
+    }
+  });
+  const [latestCloseLossPhase, setLatestCloseLossPhase] = useState<CloseLossPhase>('off');
   const [suggestion, setSuggestion] = useState<EngineSuggestion | null>(null);
   const [opponentThreat, setOpponentThreat] = useState<SecondaryMoveArrow | null>(null);
   const [thinking, setThinking] = useState(false);
@@ -251,6 +264,8 @@ export const App: React.FC = () => {
   const searchSeqRef = useRef(0);
   const autoApplyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const syncedPlyCountRef = useRef(0);
+  const autoResetCloseLossRef = useRef(autoResetCloseLoss);
+  autoResetCloseLossRef.current = autoResetCloseLoss;
   const [latestBlunderGate, setLatestBlunderGate] = useState<string | null>(null);
   const update = useUpdateStatus();
 
@@ -385,6 +400,8 @@ export const App: React.FC = () => {
         postMoveWhiteMate: activeSug ? activeSug.postMoveWhiteMate : null,
         cpl: activeSug ? activeSug.cpl : null,
         isSafeBlunder: activeSug ? activeSug.isSafeBlunder : false,
+        blunderGateStatus: activeSug ? activeSug.blunderGateStatus : undefined,
+        closeLossPhase: activeSug ? activeSug.closeLossPhase : 'off',
         isCriticalPosition: activeSug ? activeSug.isCriticalPosition : false,
         matchedSfTop1: activeSug ? activeSug.matchedSfTop1 : undefined,
         matchedSfTop3: activeSug ? activeSug.matchedSfTop3 : undefined,
@@ -452,6 +469,9 @@ export const App: React.FC = () => {
         setEvalWhiteCp(result.evalWhiteCp);
         setEvalWhiteMate(result.evalWhiteMate);
         setLatestBlunderGate(result.blunderGateStatus ?? null);
+        if (result.closeLossPhase) {
+          setLatestCloseLossPhase(result.closeLossPhase);
+        }
         const gs = controller.getGameImperfectionState();
         setSafeBlundersMade(gs.safeBlundersMade);
         setArmedBlunder(gs.armedBlunder);
@@ -648,6 +668,17 @@ export const App: React.FC = () => {
         setSafeBlundersMade(0);
         setArmedBlunder(false);
         setLatestBlunderGate(null);
+        const keepCloseLoss = resolveCloseLossAfterSyncTransition(
+          Boolean(configRef.current.closeLossMode),
+          autoResetCloseLossRef.current,
+          transition
+        );
+        if (!keepCloseLoss && configRef.current.closeLossMode) {
+          setConfig((prev) => ({ ...prev, closeLossMode: false }));
+          setLatestCloseLossPhase('off');
+        } else if (keepCloseLoss) {
+          setLatestCloseLossPhase('opening');
+        }
         setFen(transition.nextFen);
         setFenHistory([transition.nextFen]);
         setLastMove(null);
@@ -714,6 +745,7 @@ export const App: React.FC = () => {
             cpl: followedSug ? followedSug.cpl : null,
             isSafeBlunder: followedSug ? followedSug.isSafeBlunder : false,
             blunderGateStatus: followedSug ? followedSug.blunderGateStatus : undefined,
+            closeLossPhase: followedSug ? followedSug.closeLossPhase : 'off',
             isCriticalPosition: followedSug ? followedSug.isCriticalPosition : false,
             matchedSfTop1: followedSug ? followedSug.matchedSfTop1 : undefined,
             matchedSfTop3: followedSug ? followedSug.matchedSfTop3 : undefined,
@@ -938,6 +970,15 @@ export const App: React.FC = () => {
       safeBlundersMade,
       safeBlunderBudget: config.safeBlunderBudget,
       armedBlunder,
+      closeLossMode: Boolean(config.closeLossMode && config.mode === 'human-weighted'),
+      closeLossPhase:
+        config.closeLossMode && config.mode === 'human-weighted'
+          ? latestCloseLossPhase === 'off'
+            ? syncedPlyCountRef.current <= 20 && getPlyFromFen(fen) <= 20
+              ? 'opening'
+              : 'drifting'
+            : latestCloseLossPhase
+          : 'off',
       statusText,
     };
   }, [
@@ -958,10 +999,12 @@ export const App: React.FC = () => {
     config.mode,
     config.safeBlundersEnabled,
     config.safeBlunderBudget,
+    config.closeLossMode,
     syncActive,
     autoMoveArmed,
     safeBlundersMade,
     armedBlunder,
+    latestCloseLossPhase,
     gameOverLabel,
     waitingForBoard,
     isMyTurn,
@@ -992,6 +1035,13 @@ export const App: React.FC = () => {
         const nextArmed = !engineRef.current?.isArmedBlunder();
         engineRef.current?.setArmedBlunder(nextArmed);
         setArmedBlunder(nextArmed);
+      } else if (ev.type === 'toggle_close_loss') {
+        setConfig((prev) => {
+          if (prev.mode === 'max-stockfish') return prev;
+          const nextOn = !prev.closeLossMode;
+          setLatestCloseLossPhase(nextOn ? (getPlyFromFen(fenRef.current) <= 20 ? 'opening' : 'drifting') : 'off');
+          return { ...prev, closeLossMode: nextOn };
+        });
       } else if (ev.type === 'toggle_auto_move_kill') {
         setMobileAutoMoveEnabled(false);
         relayRef.current?.sendCancelMove();
@@ -1174,6 +1224,10 @@ export const App: React.FC = () => {
     setSafeBlundersMade(0);
     setArmedBlunder(false);
     setLatestBlunderGate(null);
+    if (autoResetCloseLossRef.current && configRef.current.closeLossMode) {
+      setConfig((prev) => ({ ...prev, closeLossMode: false }));
+      setLatestCloseLossPhase('off');
+    }
     if (syncActive) {
       if (!ignoredPlacement.current && fenRef.current !== STARTING_FEN) {
         ignoredPlacement.current = placementOnlyFromFen(fenRef.current);
@@ -1338,7 +1392,20 @@ export const App: React.FC = () => {
         setArmedBlunder(false);
       }
     }
-    setConfig(next);
+    let normalizedNext = next;
+    if (normalizedNext.mode === 'max-stockfish' && normalizedNext.closeLossMode) {
+      normalizedNext = { ...normalizedNext, closeLossMode: false };
+      setLatestCloseLossPhase('off');
+    }
+    setConfig(normalizedNext);
+  };
+
+  const handleToggleCloseLoss = () => {
+    if (config.mode === 'max-stockfish') return;
+    const nextOn = !config.closeLossMode;
+    const effectivePly = Math.max(getPlyFromFen(fenRef.current), syncedPlyCountRef.current);
+    setLatestCloseLossPhase(nextOn ? (effectivePly <= 20 ? 'opening' : 'drifting') : 'off');
+    setConfig((prev) => ({ ...prev, closeLossMode: nextOn }));
   };
 
   const handleLoadLocalOnnxFile = (file: File) => {
@@ -1381,6 +1448,22 @@ export const App: React.FC = () => {
   };
 
   const activePreset = ELO_PRESETS[config.bracket];
+  const closeLossActive = Boolean(config.closeLossMode && config.mode === 'human-weighted');
+  const displayCloseLossPhase: CloseLossPhase = closeLossActive
+    ? latestCloseLossPhase === 'off'
+      ? Math.max(getPlyFromFen(fen), syncedPlyCountRef.current) <= 20
+        ? 'opening'
+        : 'drifting'
+      : latestCloseLossPhase
+    : 'off';
+  const closeLossPhaseLabel =
+    displayCloseLossPhase === 'opening'
+      ? 'Opening'
+      : displayCloseLossPhase === 'drifting'
+      ? 'Drifting'
+      : displayCloseLossPhase === 'fighting-down'
+      ? 'Fighting Down'
+      : 'Off';
   const currentMoves = useMemo(() =>
     fenHistory.length > 1 ? telemetry.slice(1 - fenHistory.length) : [],
     [telemetry, fenHistory.length]
@@ -1522,6 +1605,31 @@ export const App: React.FC = () => {
             <span>{desktopFloatMode ? 'Low' : 'Low Time'}</span>
           </button>
 
+          <span className="top-bar-sep" aria-hidden="true" />
+
+          <button
+            type="button"
+            className={`top-chip top-chip--close-loss ${closeLossActive ? 'is-active' : ''}`}
+            onClick={handleToggleCloseLoss}
+            disabled={config.mode === 'max-stockfish'}
+            aria-pressed={closeLossActive}
+            aria-label={closeLossActive ? 'Close Loss ON' : 'Close Loss'}
+            title={
+              config.mode === 'max-stockfish'
+                ? 'Close Loss Mode is disabled in Max Stockfish mode'
+                : closeLossActive
+                ? 'Close Loss Mode ACTIVE — tap to turn OFF'
+                : 'Enable Close Loss Mode (realistic competitive slip, auto-resets after 1 game)'
+            }
+          >
+            {closeLossActive ? (
+              <span className="close-loss-dot" aria-hidden="true" />
+            ) : (
+              <TrendingDown size={14} />
+            )}
+            <span>{closeLossActive ? (desktopFloatMode ? 'CL ON' : 'CLOSE LOSS ON') : desktopFloatMode ? 'CL' : 'Close Loss'}</span>
+          </button>
+
           <button
             type="button"
             className={`icon-btn ${settingsOpen ? 'is-active' : ''}`}
@@ -1609,8 +1717,26 @@ export const App: React.FC = () => {
       <main className="main-workspace">
         {/* LEFT / CENTER: EVAL BAR + LARGE INTERACTIVE CHESSBOARD */}
         <section className="board-stage" aria-label="Interactive Chessboard">
+          {closeLossActive && (
+            <div className="close-loss-banner" role="status" aria-live="polite">
+              <div className="close-loss-banner__left">
+                <span className="close-loss-dot" aria-hidden="true" />
+                <span className="close-loss-banner__text">
+                  <strong>CLOSE LOSS ACTIVE</strong> — Plays competitively &amp; slips naturally
+                </span>
+                <span className="close-loss-phase-pill">{closeLossPhaseLabel}</span>
+              </div>
+              <button
+                type="button"
+                className="close-loss-banner__off"
+                onClick={handleToggleCloseLoss}
+              >
+                Turn Off
+              </button>
+            </div>
+          )}
           {player(boardOrientation === 'w' ? 'b' : 'w')}
-          <div className="board-frame">
+          <div className="board-frame" data-close-loss={closeLossActive ? 'true' : 'false'}>
             <EvalBar
               result={winner ?? (gameOverLabel ? 'draw' : undefined)}
               evalWhiteCp={evalWhiteCp}
@@ -1745,6 +1871,16 @@ export const App: React.FC = () => {
         armedBlunder={armedBlunder}
         onToggleArmBlunder={handleToggleArmBlunder}
         latestBlunderGate={latestBlunderGate}
+        latestCloseLossPhase={displayCloseLossPhase}
+        autoResetCloseLoss={autoResetCloseLoss}
+        onAutoResetCloseLossChange={(enabled) => {
+          setAutoResetCloseLoss(enabled);
+          try {
+            localStorage.setItem(AUTO_RESET_CLOSE_LOSS_STORAGE_KEY, enabled ? '1' : '0');
+          } catch {
+            // ignore
+          }
+        }}
         syncedPlyCount={syncedPlyCountRef.current}
         update={update}
         smartOneTap={smartOneTap}
