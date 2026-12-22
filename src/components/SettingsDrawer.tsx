@@ -1,3 +1,4 @@
+import { usePresence } from './usePresence';
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   Activity,
@@ -12,12 +13,17 @@ import {
   X,
 } from 'lucide-react';
 import {
+  applyPresetToConfig,
+  BRACKET_ORDER,
   ELO_PRESETS,
   validateFenStrict,
   type Color,
+  type EloBracketId,
   type EngineConfig,
   type EngineMode,
+  type HumanImperfectionLevel,
   type OpeningPersona,
+  type SafeBlunderBudget,
   type TelemetryEntry,
 } from '../engine';
 import {
@@ -39,12 +45,17 @@ interface SettingsDrawerProps extends SyncProps {
   config: EngineConfig;
   onConfigChange: (next: EngineConfig) => void;
   onResetSlidersToBracket: () => void;
+  safeBlundersMade: number;
+  armedBlunder: boolean;
+  onToggleArmBlunder: () => void;
   smartOneTap: boolean;
   onSmartOneTapChange: (v: boolean) => void;
   autoQueen: boolean;
   onAutoQueenChange: (v: boolean) => void;
   autoApplyMyMove: boolean;
   onAutoApplyMyMoveChange: (v: boolean) => void;
+  fastAnimations: boolean;
+  onFastAnimationsChange: (value: boolean) => void;
   boardTheme: BoardTheme;
   onBoardThemeChange: (theme: BoardTheme) => void;
   onCheckRelayVersion: () => Promise<string | null>;
@@ -77,12 +88,17 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   config,
   onConfigChange,
   onResetSlidersToBracket,
+  safeBlundersMade,
+  armedBlunder,
+  onToggleArmBlunder,
   smartOneTap,
   onSmartOneTapChange,
   autoQueen,
   onAutoQueenChange,
   autoApplyMyMove,
   onAutoApplyMyMoveChange,
+  fastAnimations,
+  onFastAnimationsChange,
   boardTheme,
   onBoardThemeChange,
   onCheckRelayVersion,
@@ -178,13 +194,13 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
     }, 180);
   };
 
-  if (!open) return null;
+  if (!usePresence(open)) return null;
 
   const isConnected = sync.relayStatus !== 'disconnected';
   const preset = ELO_PRESETS[config.bracket];
 
   return (
-    <div className="drawer-backdrop" onClick={onClose}>
+    <div className="drawer-backdrop" data-open={open} inert={!open} onClick={onClose}>
       <aside
         className="settings-drawer"
         onClick={(e) => e.stopPropagation()}
@@ -240,9 +256,24 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
               <SyncPanel {...sync} />
               <UpdatesPanel connected={sync.relayStatus === 'connected'} viaRelay={onCheckRelayVersion} />
 
-              {/* Engine Mode & Opening Persona */}
+              {/* Engine Mode, 2-Mode Elo Toggle & Opening Persona */}
               <section className="panel-card">
-                <h3>Engine Mode</h3>
+                <h3>Target Elo Mode (1-Tap Toggle)</h3>
+                <div className="segmented-control">
+                  {BRACKET_ORDER.map((id: EloBracketId) => (
+                    <button
+                      key={id}
+                      type="button"
+                      className={`seg-btn ${config.bracket === id ? 'is-active' : ''}`}
+                      onClick={() => onConfigChange(applyPresetToConfig(config, id))}
+                    >
+                      {ELO_PRESETS[id].label}
+                    </button>
+                  ))}
+                </div>
+                <p className="field-hint">{preset.description}</p>
+
+                <h3 className="mt-12">Engine Mode</h3>
                 <div className="segmented-control">
                   {(
                     [
@@ -300,24 +331,116 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                   ))}
                 </div>
 
-                <h3 className="mt-12">Board Theme</h3>
+                <h3 className="mt-12">Human Imperfection</h3>
                 <div className="segmented-control">
                   {(
                     [
-                      { id: 'chesscom-green', label: 'Chess.com Green' },
-                      { id: 'slate-dark', label: 'Slate Dark' },
+                      { id: 'off', label: 'Off' },
+                      { id: 'subtle', label: 'Subtle' },
+                      { id: 'natural', label: 'Natural' },
+                      { id: 'relaxed', label: 'Relaxed' },
+                    ] as Array<{ id: HumanImperfectionLevel; label: string }>
+                  ).map((item) => (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className={`seg-btn ${config.imperfectionLevel === item.id ? 'is-active' : ''}`}
+                      onClick={() =>
+                        onConfigChange({ ...config, imperfectionLevel: item.id })
+                      }
+                    >
+                      {item.label}
+                    </button>
+                  ))}
+                </div>
+                <p className="field-hint">
+                  Adds safe cruise-control relaxation, imperfect critical positions, and budgeted
+                  minor inaccuracies (100–{config.maxMinorMistakeCp} cp) while blocking blunders.
+                </p>
+
+                {/* Safe Blunder Switch (Human-Weighted ONLY; Max Stockfish unaffected) */}
+                <div className="safe-blunder-panel mt-12">
+                  <label className={`toggle-row ${config.mode === 'max-stockfish' ? 'is-muted' : ''}`}>
+                    <div>
+                      <strong>Safe Blunders (Human-Weighted)</strong>
+                      <span>
+                        {config.mode === 'max-stockfish'
+                          ? 'Inactive in Max Stockfish mode'
+                          : 'Intentionally injects 1–2 non-game-losing blunders (≥200 cp) per game while never throwing a Q/R or allowing mate'}
+                      </span>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={config.safeBlundersEnabled}
+                      disabled={config.mode === 'max-stockfish'}
+                      onChange={(e) =>
+                        onConfigChange({ ...config, safeBlundersEnabled: e.target.checked })
+                      }
+                    />
+                  </label>
+
+                  {config.safeBlundersEnabled && config.mode !== 'max-stockfish' && (
+                    <div className="safe-blunder-controls mt-8">
+                      <div className="segmented-control">
+                        {([1, 2] as SafeBlunderBudget[]).map((budget) => (
+                          <button
+                            key={budget}
+                            type="button"
+                            className={`seg-btn ${
+                              config.safeBlunderBudget === budget ? 'is-active' : ''
+                            }`}
+                            onClick={() =>
+                              onConfigChange({ ...config, safeBlunderBudget: budget })
+                            }
+                          >
+                            {budget} per game
+                          </button>
+                        ))}
+                      </div>
+                      <div className="button-row mt-8">
+                        <button
+                          type="button"
+                          className={`flex-1 ${armedBlunder ? 'btn-amber-armed' : 'btn-secondary'}`}
+                          onClick={onToggleArmBlunder}
+                        >
+                          {armedBlunder
+                            ? `Armed · Fires Next Safe Spot (${safeBlundersMade}/${config.safeBlunderBudget})`
+                            : `Arm Next Safe Blunder (${safeBlundersMade}/${config.safeBlunderBudget})`}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                <h3 className="mt-12">Board Theme</h3>
+                <div className="theme-options">
+                  {(
+                    [
+                      { id: 'chesscom-green', label: 'Chess.com Classic Green' },
+                      { id: 'slate-dark', label: 'Midnight Slate' },
+                      { id: 'tournament-wood', label: 'Tournament Wood' },
                     ] as Array<{ id: BoardTheme; label: string }>
                   ).map((item) => (
                     <button
                       key={item.id}
                       type="button"
                       className={`seg-btn ${boardTheme === item.id ? 'is-active' : ''}`}
+                      aria-pressed={boardTheme === item.id}
+                      data-theme={item.id}
                       onClick={() => onBoardThemeChange(item.id)}
                     >
                       {item.label}
                     </button>
                   ))}
                 </div>
+                <label className="toggle-row mt-12">
+                  <div>
+                    <strong>Fast Blitz Animations</strong>
+                    <span>Shorter slides and transitions. Always on in Low Time.</span>
+                  </div>
+                  <input type="checkbox" checked={fastAnimations}
+                    onChange={e => onFastAnimationsChange(e.target.checked)} />
+                </label>
               </section>
 
               {/* Fine-Tune Sliders */}
@@ -387,7 +510,14 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                 <div className="meta-pills">
                   <span>SelfElo {config.selfElo}</span>
                   <span>OppoElo {config.oppoElo}</span>
-                  <span>{config.lowTimeMode ? 'SF 60ms · PV5' : 'SF 220ms · PV6'}</span>
+                  <span>
+                    {config.mode === 'max-stockfish'
+                      ? 'SF 600ms · PV1'
+                      : config.lowTimeMode
+                      ? 'SF 60ms · PV4'
+                      : 'SF 220ms · PV8'}
+                  </span>
+                  <span>StreakCap {config.streakCap}</span>
                 </div>
               </section>
 
@@ -672,21 +802,44 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                     <strong>{stats.avgCpl !== null ? `${stats.avgCpl.toFixed(1)}` : '—'}</strong>
                   </div>
                   <div className="stat-tile">
+                    <span>Mistake Rate (&gt;100 cp)</span>
+                    <strong>
+                      {stats.mistakeRatePct !== null
+                        ? `${stats.mistakeRatePct.toFixed(1)}% (${stats.mistakeCount})`
+                        : '—'}
+                    </strong>
+                  </div>
+                  <div className="stat-tile">
+                    <span>Critical Pos Top-Move %</span>
+                    <strong>
+                      {stats.criticalTopMovePct !== null
+                        ? `${stats.criticalTopMovePct.toFixed(0)}% (${stats.criticalPositions})`
+                        : '—'}
+                    </strong>
+                  </div>
+                  <div className="stat-tile">
+                    <span>Engine #1 / Top-3 %</span>
+                    <strong>
+                      {stats.engineTop1MatchPct !== null
+                        ? `${stats.engineTop1MatchPct.toFixed(1)}% / ${
+                            stats.engineTop3MatchPct !== null
+                              ? `${stats.engineTop3MatchPct.toFixed(1)}%`
+                              : '—'
+                          }`
+                        : '—'}
+                    </strong>
+                  </div>
+                  <div className="stat-tile">
                     <span>Avg Human %</span>
                     <strong>
                       {stats.avgMaiaProb !== null ? `${Math.round(stats.avgMaiaProb * 100)}%` : '—'}
                     </strong>
                   </div>
                   <div className="stat-tile">
-                    <span>Avg Pace</span>
+                    <span>Avg Pace · Book</span>
                     <strong>
-                      {stats.avgThinkMs !== null ? `${(stats.avgThinkMs / 1000).toFixed(1)}s` : '—'}
-                    </strong>
-                  </div>
-                  <div className="stat-tile">
-                    <span>Book / Punish</span>
-                    <strong>
-                      {stats.bookMoves} / {stats.punisherSaves}
+                      {stats.avgThinkMs !== null ? `${(stats.avgThinkMs / 1000).toFixed(1)}s` : '—'} ·{' '}
+                      {stats.bookMoves}
                     </strong>
                   </div>
                 </div>
@@ -745,14 +898,39 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                           : entry.evalWhiteCp !== null
                           ? `${entry.evalWhiteCp >= 0 ? '+' : ''}${(entry.evalWhiteCp / 100).toFixed(2)}`
                           : '—';
+                      const isSafeBlunder = Boolean(
+                        entry.isSafeBlunder ||
+                          entry.reason === 'safe-blunder-cushion' ||
+                          entry.reason === 'safe-blunder-oversight'
+                      );
+                      const postEvalStr =
+                        entry.postMoveWhiteMate !== undefined && entry.postMoveWhiteMate !== null
+                          ? `M${entry.postMoveWhiteMate}`
+                          : typeof entry.postMoveWhiteCp === 'number'
+                          ? `${entry.postMoveWhiteCp >= 0 ? '+' : ''}${(
+                              entry.postMoveWhiteCp / 100
+                            ).toFixed(2)}`
+                          : evalStr;
                       return (
-                        <div key={entry.id} className="telemetry-row">
+                        <div
+                          key={entry.id}
+                          className={`telemetry-row ${isSafeBlunder ? 'is-safe-blunder' : ''}`}
+                        >
                           <div className="telemetry-row__top">
                             <span className="telemetry-move">
                               {entry.moveNumber}
                               {entry.side === 'w' ? '.' : '...'} {entry.san}
                             </span>
                             <span className="telemetry-source">{entry.source}</span>
+                            {isSafeBlunder && (
+                              <span className="safe-blunder-badge">
+                                SAFE BLUNDER · -{entry.cpl ?? 0} cp · Maia{' '}
+                                {entry.maiaProb !== null
+                                  ? `${Math.round(entry.maiaProb * 100)}%`
+                                  : '—'}{' '}
+                                · Post {postEvalStr}
+                              </span>
+                            )}
                             <span className="telemetry-metrics">
                               {entry.maiaProb !== null && entry.reason !== 'sf-human-fallback' && (
                                 <span>Human {Math.round(entry.maiaProb * 100)}%</span>

@@ -7,10 +7,14 @@ import { CognitiveTimer, computePolicyEntropy } from './timing';
 import type {
   EngineConfig,
   EngineSuggestion,
+  GameImperfectionState,
+  TelemetryEntry,
   HumanPolicyResult,
   IHumanPolicyModel,
   IUciEngine,
+  SelectionReason,
   UciAnalysisResult,
+  UciCandidateLine,
 } from './types';
 
 export interface SuggestOptions {
@@ -31,11 +35,30 @@ export interface SuggestOptions {
  * Drop `src/engine/` straight into a Node.js Lichess/Chess.com official bot by
  * passing `Maia2OnnxPolicyModel` (`onnxruntime-node`) + `StockfishUciController` (Node transport).
  */
+function createInitialGameState(): GameImperfectionState {
+  return {
+    minorMistakesMade: 0,
+    movesSinceLastMistake: 5,
+    consecutiveTop1Streak: 0,
+    safeBlundersMade: 0,
+    movesSinceLastBlunder: 8,
+    armedBlunder: false,
+    engineMovesPlayed: 0,
+    totalCpl: 0,
+    avgCPL: 0,
+    criticalPositionsSeen: 0,
+    criticalTopHits: 0,
+    sfTop1Matches: 0,
+    sfTop3Matches: 0,
+  };
+}
+
 export class RyanEngineController {
   private policyModel: IHumanPolicyModel;
   private uciEngine: IUciEngine;
   public readonly timer: CognitiveTimer;
   private activeAbort: AbortController | null = null;
+  private gameState: GameImperfectionState = createInitialGameState();
 
   constructor(options: {
     policyModel: IHumanPolicyModel;
@@ -82,9 +105,83 @@ export class RyanEngineController {
     this.uciEngine.stop();
   }
 
-  public resetGame(): void {
+  public resetGame(history: readonly TelemetryEntry[] = []): void {
     this.cancelActiveSearch();
     this.timer.reset();
+    this.gameState = createInitialGameState();
+    for (const entry of history) {
+      if (entry.source !== "engine" || !entry.reason || entry.reason === "book") continue;
+      this.recordSelectionIntoGameState(
+        entry.cpl ?? 0, Boolean(entry.isCriticalPosition), Boolean(entry.matchedSfTop1),
+        Boolean(entry.matchedSfTop3), Boolean(entry.isSafeBlunder), entry.reason
+      );
+    }
+  }
+
+  public getGameImperfectionState(): GameImperfectionState {
+    return { ...this.gameState };
+  }
+
+  public setArmedBlunder(armed: boolean): void {
+    this.gameState.armedBlunder = armed;
+  }
+
+  public isArmedBlunder(): boolean {
+    return this.gameState.armedBlunder;
+  }
+
+  private recordSelectionIntoGameState(
+    cpl: number,
+    isCriticalPosition: boolean,
+    matchedSfTop1: boolean,
+    matchedSfTop3: boolean,
+    isSafeBlunder: boolean,
+    reason: SelectionReason
+  ): void {
+    this.gameState.engineMovesPlayed += 1;
+    this.gameState.totalCpl += cpl;
+    this.gameState.avgCPL = this.gameState.totalCpl / this.gameState.engineMovesPlayed;
+
+    if (isSafeBlunder) {
+      this.gameState.safeBlundersMade += 1;
+      this.gameState.movesSinceLastBlunder = 0;
+      this.gameState.armedBlunder = false;
+      this.gameState.minorMistakesMade += 1;
+      this.gameState.movesSinceLastMistake = 0;
+    } else {
+      this.gameState.movesSinceLastBlunder += 1;
+      if (cpl >= 100) {
+        this.gameState.minorMistakesMade += 1;
+        this.gameState.movesSinceLastMistake = 0;
+      } else {
+        this.gameState.movesSinceLastMistake += 1;
+      }
+    }
+
+    if (isCriticalPosition) {
+      this.gameState.criticalPositionsSeen += 1;
+      if (matchedSfTop1) {
+        this.gameState.criticalTopHits += 1;
+      }
+    }
+
+    if (matchedSfTop1) {
+      this.gameState.sfTop1Matches += 1;
+      const isForcedChoice =
+        reason === 'forced' ||
+        reason === 'punisher-mate' ||
+        reason === 'punisher-blunder' ||
+        reason === 'blunder-guard-fallback';
+      if (!isForcedChoice) {
+        this.gameState.consecutiveTop1Streak += 1;
+      }
+    } else {
+      this.gameState.consecutiveTop1Streak = 0;
+    }
+
+    if (matchedSfTop3) {
+      this.gameState.sfTop3Matches += 1;
+    }
   }
 
   /**
@@ -101,6 +198,8 @@ export class RyanEngineController {
     config: EngineConfig,
     options: SuggestOptions = {}
   ): Promise<EngineSuggestion | null> {
+    if (options.signal?.aborted) return null;
+    this.cancelActiveSearch();
     const startedAt = Date.now();
     const cleanedFen = sanitizeFenForMaia(rawFen);
     const chess = new Chess(cleanedFen);
@@ -114,8 +213,6 @@ export class RyanEngineController {
       return null;
     }
 
-    // Cancel any previous running request so stale results never overwrite live state
-    this.cancelActiveSearch();
     const jobAbort = new AbortController();
     this.activeAbort = jobAbort;
 
@@ -167,7 +264,13 @@ export class RyanEngineController {
             evalMoverMate: null,
             evalWhiteCp,
             evalWhiteMate: null,
+            postMoveWhiteCp: evalWhiteCp,
+            postMoveWhiteMate: null,
             cpl: 0,
+            isSafeBlunder: false,
+            isCriticalPosition: false,
+            matchedSfTop1: true,
+            matchedSfTop3: true,
             maiaProb: bookHit.probability,
             maiaIsFallback: this.policyModel.isFallback,
             reason: 'book',
@@ -180,14 +283,14 @@ export class RyanEngineController {
       }
 
       // --- STAGE 2: Parallel Stockfish MultiPV (Mover-Perspective) + Maia-2 Policy ---
-      // Normal 5+0 Blitz: Stockfish movetime 220ms (MultiPV 6) + Maia-2 (~40–80ms) -> ~300ms
-      // Low-Time Scramble (<45s): Stockfish movetime 60ms (MultiPV 5) + Maia-2 -> <120ms
-      // Max Stockfish (Debug): Skip Maia-2 COMPLETELY for fastest search speed (MultiPV 3)!
+      // Normal 5+0 Blitz: Stockfish movetime 220ms (MultiPV 8) + Maia-2 (~40–80ms) -> ~300ms
+      // Low-Time Scramble (<45s): Stockfish movetime 60ms (MultiPV 4) + Maia-2 -> <120ms
+      // Max Stockfish (Debug): Untouched MultiPV 1, movetime 600ms, skips Maia-2 completely!
       const isMaxStockfish = config.mode === 'max-stockfish';
-      const movetimeMs = config.lowTimeMode ? 60 : 220;
+      const movetimeMs = isMaxStockfish ? 600 : config.lowTimeMode ? 60 : 220;
       const multiPv = Math.min(
         legalMoves.length,
-        isMaxStockfish ? 3 : config.lowTimeMode ? 5 : 6
+        isMaxStockfish ? 1 : config.lowTimeMode ? 4 : 8
       );
 
       // Even if user chose pure-maia, if Maia ONNX is missing we MUST run Stockfish
@@ -230,12 +333,67 @@ export class RyanEngineController {
         }
       }
 
-      // --- STAGE 3: Stockfish-First Safe Pool + Hard Blunder Veto + Maia Human Ranking ---
+      // --- STAGE 2B: Safe Blunder Candidate Discovery (`searchmoves` on Maia top-6 >= 0.08) ---
+      // Because MultiPV 8 often contains only good moves, score missing Maia-2 top-6 human
+      // candidates via Stockfish `searchmoves` when a Safe Blunder check is eligible.
+      let extraBlunderLines: UciCandidateLine[] | undefined;
+      const canProbeSafeBlunder =
+        config.mode === 'human-weighted' &&
+        config.safeBlundersEnabled &&
+        !config.lowTimeMode &&
+        !policy.isFallback &&
+        finalUci &&
+        finalUci.lines.length > 0 &&
+        ((ply >= 20 &&
+          this.gameState.movesSinceLastBlunder >= 8 &&
+          this.gameState.safeBlundersMade < config.safeBlunderBudget) ||
+          this.gameState.armedBlunder);
+
+      if (canProbeSafeBlunder && finalUci) {
+        const topLine = finalUci.lines[0];
+        const meetsPositionFloor =
+          config.bracket === 'under-1000' ? topLine.moverCp >= -20 : topLine.moverCp >= 50;
+        const isNotTrivialMate = !(
+          topLine.mate !== null &&
+          topLine.mate > 0 &&
+          topLine.mate <= 3
+        );
+        if (meetsPositionFloor && isNotTrivialMate) {
+          const alreadyScored = new Set(finalUci.lines.map((l) => l.uci));
+          const missingMaiaTop6 = policy.moves
+            .filter((m) => m.probability >= 0.04 && !alreadyScored.has(m.uci))
+            .slice(0, 6)
+            .map((m) => m.uci);
+
+          if (missingMaiaTop6.length > 0 && !jobAbort.signal.aborted) {
+            try {
+              const probeRes = await this.uciEngine.analyze(cleanedFen, {
+                movetimeMs: 85,
+                multiPv: missingMaiaTop6.length,
+                searchMoves: missingMaiaTop6,
+                signal: jobAbort.signal,
+              });
+              if (!jobAbort.signal.aborted && probeRes.lines.length > 0) {
+                extraBlunderLines = probeRes.lines;
+              }
+            } catch (err) {
+              if (isAbortError(err) || jobAbort.signal.aborted) {
+                return null;
+              }
+            }
+          }
+        }
+      }
+
+      // --- STAGE 3: Stockfish-First Safe Pool + Controlled Human Imperfection + Safe Blunder Switch ---
       const selected = selectMove({
         fen: cleanedFen,
         config,
         policy,
         uci: finalUci,
+        extraBlunderLines,
+        lastMoveToSquare: options.lastMoveToSquare ?? null,
+        gameState: this.gameState,
         rng: options.rng,
       });
 
@@ -302,6 +460,15 @@ export class RyanEngineController {
         return null;
       }
 
+      this.recordSelectionIntoGameState(
+        selected.cpl,
+        selected.isCriticalPosition,
+        selected.matchedSfTop1,
+        selected.matchedSfTop3,
+        selected.isSafeBlunder,
+        selected.reason
+      );
+
       // --- STAGE 4: Cognitive Pacing Model ---
       const entropyBits = policy.isFallback
         ? computePolicyEntropy(
@@ -342,6 +509,9 @@ export class RyanEngineController {
       const evalWhiteCp = Math.round(selected.bestMoverCp * signToWhite);
       const evalWhiteMate =
         selected.bestMate !== null ? selected.bestMate * signToWhite : null;
+      const postMoveWhiteCp = Math.round(selected.moverCp * signToWhite);
+      const postMoveWhiteMate =
+        selected.mate !== null ? selected.mate * signToWhite : null;
 
       return {
         fen: cleanedFen,
@@ -354,7 +524,13 @@ export class RyanEngineController {
         evalMoverMate,
         evalWhiteCp,
         evalWhiteMate,
+        postMoveWhiteCp,
+        postMoveWhiteMate,
         cpl: Math.round(selected.cpl),
+        isSafeBlunder: selected.isSafeBlunder,
+        isCriticalPosition: selected.isCriticalPosition,
+        matchedSfTop1: selected.matchedSfTop1,
+        matchedSfTop3: selected.matchedSfTop3,
         maiaProb: selected.maiaProb,
         maiaIsFallback: policy.isFallback,
         reason: selected.reason,

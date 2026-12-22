@@ -1,23 +1,30 @@
 # RyanEngine
 
-**RyanEngine** is a clean, beginner-friendly, **100% offline cross-platform chess companion app** built with **Tauri v2 + React + TypeScript + Vite**. It compiles to both a **Windows `.exe`** and an **Android `.apk`**, excels at **5-minute Blitz (5+0)** including **⚡ Low-Time Scrambles (`<45s`)**, supports **zero-touch PC-to-Phone LAN auto-sync** with instant deviation recovery, and keeps its entire chess engine isolated inside `src/engine/` with **zero React, DOM, or Tauri imports** so it can later be dropped unmodified into a standalone Node.js official chess bot.
+RyanEngine is a Windows and Android blitz companion. Both Maia-2 models and Stockfish run locally. Update checks and optional board sync need a connection.
 
----
+## Install and play
 
-## Android installation
+Download the Windows x64 installer or the signed Android APK from [GitHub Releases](https://github.com/CallMeRyanYT/RyanEngine/releases/latest). Sign in to GitHub with access to the private repository. On most Android phones choose **arm64**. Use **universal** for other supported architectures.
 
-Download the signed APK from [GitHub Releases](https://github.com/CallMeRyanYT/RyanEngine/releases/latest) on your phone. Open the APK to install it. Both Maia-2 models and Stockfish are included for offline play.
+- In **Settings → Engine & Sync → Maia-2 Model**, choose **Normal** or **Rapid**. The choice persists. Human-Weighted and Pure Maia use the selected model. Max Stockfish bypasses it.
+- Drag a piece or tap a piece and its destination. With Smart One-Tap enabled, a single tap works when only one piece can reach the target. Turn off Auto-Queen for a promotion picker. Low Time uses a queen immediately.
+- Choose **Chess.com Classic Green**, **Midnight Slate** or **Tournament Wood** and optionally turn on **Fast Blitz Animations**. Low Time automatically shortens transitions. The main board respects reduced motion.
+- **Float** pins a compact window on Windows. The Android overlay requires display-over-other-apps permission and uses a tap board with automatic queen promotion.
+- **PC Sync** mirrors a position and hides arrows. Use **New game** to clear the local game while staying paired. A repeated final board is ignored until the next position arrives.
+- The separate **Phone Sync** mode includes optional device input. Leave that switch off for app-only previews. Use engine assistance only for permitted practice or analysis.
 
-In **Settings → Engine → Maia-2 Model**, choose **Normal** (default) or **Rapid**. RyanEngine remembers your choice and warms up the selected model. Choose **Human-Weighted** or **Pure Maia** to use it. **Max Stockfish** bypasses Maia.
+## UI and engine checks
+
+Run `npx tsc --noEmit`, `npx vitest run`, `npm run gauntlet`, and `cargo test --manifest-path src-tauri/Cargo.toml --lib`. Run `npm run test:board` with Chrome installed to test mouse and touch input, promotion, castling, en passant, repetition, undo, themes and reduced motion. Screenshots go to a temporary directory. `npm run icons` rasterizes `assets/ryanengine-icon.svg`, runs Tauri's icon generator and prepares the Windows layers and Android adaptive resources.
 
 ## Architecture Overview
 
 - **`src/engine/` (Bot-Ready Core — Zero UI / DOM / Tauri Imports)**
-  - **Stage 1 — Human Opening Book (`openingBook.ts` / `openingBook.json`):** 293 `chess.js`-verified opening positions (plies 1–10) with `Solid e4/d4` and `Aggressive Tactical` personas weighted by Elo tier (`<1000`, `1000–1400`, `1400–1700`, `1700–2000+`) for instant `0ms` opening replies. Exits immediately into Stages 2–3 on off-book beginner moves.
+  - **Stage 1 — Human Opening Book (`openingBook.ts` / `openingBook.json`):** 293 `chess.js`-verified opening positions (plies 1–10) with `Solid e4/d4` and `Aggressive Tactical` personas weighted by Elo tier (`<1000` and `1000+`) for instant `0ms` opening replies. Exits immediately into Stages 2–3 on off-book beginner moves.
   - **Stage 2 — Maia-2 Elo-Conditioned Policy (`maiaPolicy.ts`):** Uses `@indiefoundry/maia2-onnx` abstracted behind `IHumanPolicyModel` (ready for drop-in Maia-3 upgrades), with `chess.js` castling/en-passant FEN sanitation and proper Black-to-move vertical mirroring.
   - **Stage 3 — Stockfish Tactical Guardrail, Sub-1000 Punisher & Human-Weighted Selection (`selector.ts`):**
-    - Normal 5+0 Blitz: Maia-2 + Stockfish `movetime 220` ms (`MultiPV 5`) -> ~300ms total.
-    - ⚡ Low-Time Scramble (`<45s`): Stockfish `movetime 60` ms (`MultiPV 3`) -> `<120ms`, boosting practical blitz moves (safe checks, clean recaptures, simple trades) while blocking hanging pieces and mate-in-2.
+    - Normal 5+0 Blitz: Maia-2 + Stockfish `movetime 220` ms (`MultiPV 8`) -> ~300ms total.
+    - ⚡ Low-Time Scramble (`<45s`): Stockfish `movetime 60` ms (`MultiPV 4`) -> `<120ms`, boosting practical blitz moves (safe checks, clean recaptures, simple trades) while blocking hanging pieces and mate-in-2.
     - Sub-1000 / Free-Material Punisher: selects forced mate (`<= 3`) or hanging piece blunders (`> 250 cp` better than alternatives with `Maia prob >= 0.03`) immediately.
     - Modes: `Human-Weighted Best` (default), `Pure Maia Human`, and `Max Stockfish (Debug)`.
   - **Stage 4 — Cognitive Pacing Model (`timing.ts`):** Log-normal 5+0 think-time model with inverted U-curve game-phase scaling, AR(1) serial correlation (`rho = 0.4`), sharp speedups on forced moves/recaptures/book replies, and Maia Shannon entropy scaling—visualized non-blockingly via the circular **Human Pace Ring**.
@@ -124,37 +131,27 @@ Output installers and executable are generated under:
 
 ## 5. Build Android `.apk`
 
-1. Initialize the Tauri v2 Android project (first time only):
-   ```bash
-   npm run tauri android init
-   ```
-2. **Allow local LAN `ws://` cleartext traffic for PC-to-Phone Wi-Fi Sync:**
-   Open `src-tauri/gen/android/app/src/main/AndroidManifest.xml` and ensure `android:usesCleartextTraffic="true"` is set on the `<application>` tag (plus `<uses-permission android:name="android.permission.CAMERA" />` if using the built-in QR scanner):
-   ```xml
-   <uses-permission android:name="android.permission.INTERNET" />
-   <uses-permission android:name="android.permission.CAMERA" />
-   <application
-       android:usesCleartextTraffic="true"
-       ...>
-   ```
-3. Build split-ABI release APKs:
-   ```bash
-   npm run tauri android build -- --apk --split-per-abi
-   ```
+The Android Gradle project is tracked in `src-tauri/gen/android` with its native overlay, manifest, adaptive icons and resource files. Keep these customizations when updating Tauri. After installing the prerequisites and supplying both models, run
+
+```bash
+npm run tauri android build -- --apk
+```
+
+The local Gradle build uses a development signature. For distribution, sign the aligned APK with the existing release key and verify with `apksigner verify --verbose --print-certs`. Keep keys and passwords outside the repository.
 
 The `.apk` files (e.g., `app-arm64-v8a-release.apk`) will be located under:
 - `src-tauri/gen/android/app/build/outputs/apk/universal/release/` or `src-tauri/gen/android/app/build/outputs/apk/<abi>/release/`
 
 ---
 
-## 6. Connect the read-only browser extension
+## 6. Connect the extension for read-only PC Sync
 
 Use **? → Connect extension** in the Windows app for the same walkthrough. Only use engine assistance where permitted, such as practice and analysis.
 
 1. In the guide on Windows, click **Open extension folder**. Copy the folder path from File Explorer. Alternatively, extract **RyanEngine-Extension.zip** from [Releases](https://github.com/CallMeRyanYT/RyanEngine/releases/latest) or use `relay/extension` from this repository.
 2. In Chrome or Edge, navigate to `chrome://extensions` or `edge://extensions`. Enable **Developer mode**, then **Load unpacked** and select the folder containing `manifest.json`. After updating the extension files, click Reload on its card.
-3. In **Settings → PC board sync**, leave **This PC only** selected for local use or pick the adapter shared with Android. Start PC sync. Refresh a single Chess.com analysis or practice board. The status changes from **Waiting for board** to **Synced** after a position arrives.
-4. On Android, tap the QR button under **PC board sync** and scan the PC code. Alternatively paste the full link and press **Connect to PC**. Scan again after restarting the host. Only use a trusted private network. The QR contains a temporary access path and board data travels over unencrypted WebSockets.
+3. In **Settings → PC Sync**, leave **This PC only** selected for local use or pick the adapter shared with Android. Start PC sync. Refresh a single Chess.com analysis or practice board. The status changes from **Waiting for board** to **Synced** after a position arrives.
+4. On Android, tap the QR button under **PC Sync** and scan the PC code. Alternatively paste the full link and press **Connect to PC**. Scan again after restarting the host. Only use a trusted private network. The QR contains a temporary access path and board data travels over unencrypted WebSockets.
 5. Enable **Auto-preview my reply** on each device that should show the piece moving. The preview shows a legal suggestion after the opponent moves. A different move on the browser replaces it. Only confirmed browser moves enter the history. Each device runs its own models, so settings and search speed can affect suggestions.
 
 ### Connection options

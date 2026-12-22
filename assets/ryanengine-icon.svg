@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>RyanEngine knight</title>
+  <defs>
+    <radialGradient id="obsidian" cx=".45" cy=".33" r=".72">
+      <stop stop-color="#19353b"/><stop offset="1" stop-color="#0b0f17"/>
+    </radialGradient>
+    <linearGradient id="jade" x2=".65" y2="1">
+      <stop stop-color="#d5fff1"/><stop offset=".46" stop-color="#60f6c2"/><stop offset="1" stop-color="#0dba8e"/>
+    </linearGradient>
+    <linearGradient id="gold" x2=".25" y2="1">
+      <stop stop-color="#fff3ae"/><stop offset="1" stop-color="#ffb637"/>
+    </linearGradient>
+    <filter id="glow" x="-.6" y="-.8" width="2.2" height="2.6">
+      <feGaussianBlur stdDeviation="24"/>
+    </filter>
+    <path id="crown" d="M409 210l100 34 64-96 49 107 114-35-76 112-191-28z"/>
+  </defs>
+  <rect id="backdrop" width="1024" height="1024" rx="218" fill="url(#obsidian)"/>
+  <g fill="url(#gold)">
+    <use href="#crown" opacity=".52" filter="url(#glow)"/>
+    <use href="#crown"/>
+    <circle cx="409" cy="210" r="23"/><circle cx="573" cy="148" r="26"/><circle cx="736" cy="220" r="23"/>
+  </g>
+  <path fill="url(#jade)" d="M305 764c18-95 95-137 168-189 53-38 80-77 84-122l-70 72-124 35-66 60-90-46-16-68 140-157 3-108 111 98 201 33c115 88 164 215 152 392H671c19-78 13-153-18-211 1 86-48 143-126 211z"/>
+  <path fill="#0b1721" d="M348 408l110-26-65 67-50-4zm-116 119 54-24-25 51z"/>
+  <path fill="#048872" d="M305 764c76-73 223-97 280-199-8 70-61 146-130 199z"/>
+  <path fill="#b2ffe1" d="M445 339l201 33c78 60 125 138 144 244-37-110-104-177-177-213z"/>
+  <path fill="url(#jade)" d="M285 806h516l34 57q10 19-12 19H263q-22 0-12-19z"/>
+</svg>

@@ -109,17 +109,9 @@ interface ActiveSearchJob {
   cleanup: () => void;
 }
 
-/**
- * Race-condition-proof stateful UCI controller over any line-oriented transport.
- *
- * Guarantees zero stale-line contamination across rapid moves/deviations:
- * 1. Every `analyze()` call gets a strictly increasing `searchId`.
- * 2. Before starting any new `go`, sends `stop` (if needed) and strictly awaits
- *    `isready` -> `readyok` while `acceptingInfo = false`, discarding ALL trailing
- *    `info` and `bestmove` lines from earlier positions.
- * 3. Stores exact `moverCp` (never flips sign for Black) and prefers exact bounds
- *    over partial aspiration-window upperbound/lowerbound lines.
- */
+type Waiter = (error?: Error) => void;
+
+// UCI may acknowledge isready during a search. Only bestmove ends a go.
 export class StockfishUciController implements IUciEngine {
   private readonly transport: IUciTransport;
   private ready = false;
@@ -132,8 +124,11 @@ export class StockfishUciController implements IUciEngine {
   private engineSearching = false;
   private activeJob: ActiveSearchJob | null = null;
 
-  private readyWaiters: Array<() => void> = [];
-  private uciOkWaiters: Array<() => void> = [];
+  private readyWaiters: Waiter[] = [];
+  private uciOkWaiters: Waiter[] = [];
+  private stoppedWaiters: Waiter[] = [];
+  private disposed = false;
+  private stopping = false;
 
   constructor(transport: IUciTransport) {
     this.transport = transport;
@@ -144,30 +139,33 @@ export class StockfishUciController implements IUciEngine {
     return this.ready;
   }
 
-  private waitForUciOk(timeoutMs = 15000): Promise<void> {
+  private wait(queue: Waiter[], event: string, timeoutMs = 10000, command?: string): Promise<void> {
+    if (this.disposed) return Promise.reject(createAbortError('Engine disposed'));
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        reject(new Error('Stockfish UCI handshake timed out'));
-      }, timeoutMs);
-      this.uciOkWaiters.push(() => {
+      const done: Waiter = error => {
         clearTimeout(timer);
-        resolve();
-      });
-      this.transport.send('uci');
+        const index = queue.indexOf(done);
+        if (index !== -1) queue.splice(index, 1);
+        if (error) reject(error);
+        else resolve();
+      };
+      const timer = setTimeout(() => done(new Error('Stockfish timed out waiting for ' + event)), timeoutMs);
+      queue.push(done);
+      if (command) {
+        try { this.transport.send(command); }
+        catch (error) { done(error instanceof Error ? error : new Error(String(error))); }
+      }
     });
   }
 
-  private waitForReadyOk(timeoutMs = 10000): Promise<void> {
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
-        reject(new Error('Stockfish isready barrier timed out'));
-      }, timeoutMs);
-      this.readyWaiters.push(() => {
-        clearTimeout(timer);
-        resolve();
-      });
-      this.transport.send('isready');
-    });
+  private requestStop() {
+    if (!this.engineSearching || this.stopping) return;
+    this.stopping = true;
+    this.transport.send('stop');
+  }
+
+  private waitForReadyOk() {
+    return this.wait(this.readyWaiters, 'readyok', 10000, 'isready');
   }
 
   public async warmup(): Promise<void> {
@@ -175,13 +173,15 @@ export class StockfishUciController implements IUciEngine {
     if (this.warmingPromise) return this.warmingPromise;
 
     this.warmingPromise = (async () => {
-      await this.waitForUciOk();
+      await this.wait(this.uciOkWaiters, 'uciok', 15000, 'uci');
+      if (this.disposed) throw createAbortError('Engine disposed');
       this.transport.send('setoption name Threads value 1');
       this.transport.send('setoption name Hash value 16');
       this.transport.send('setoption name MultiPV value 6');
       this.currentMultiPv = 6;
       this.transport.send('ucinewgame');
       await this.waitForReadyOk();
+      if (this.disposed) throw createAbortError('Engine disposed');
       this.ready = true;
     })();
 
@@ -202,20 +202,17 @@ export class StockfishUciController implements IUciEngine {
       prev.cleanup();
       prev.reject(createAbortError('Search stopped'));
     }
-    if (this.engineSearching) {
-      this.transport.send('stop');
-    }
+    this.requestStop();
   }
 
   public async analyze(fen: string, options: UciAnalyzeOptions): Promise<UciAnalysisResult> {
-    if (!this.ready) {
-      await this.warmup();
-    }
-
+    if (options.signal?.aborted || this.disposed) throw createAbortError('Search aborted');
     const searchId = ++this.latestSearchId;
+    if (!this.ready) await this.warmup();
+    if (searchId !== this.latestSearchId || options.signal?.aborted) {
+      throw createAbortError('Search cancelled during warmup');
+    }
     this.acceptingInfo = false;
-
-    // Immediately abort any currently pending job
     if (this.activeJob) {
       const prev = this.activeJob;
       this.activeJob = null;
@@ -223,16 +220,11 @@ export class StockfishUciController implements IUciEngine {
       prev.reject(createAbortError('Search superseded'));
     }
 
-    if (options.signal?.aborted) {
-      throw createAbortError('Search aborted');
-    }
-
-    // Strict synchronization barrier: stop any running search and drain ALL stale
-    // `info` / `bestmove` output via `isready` -> `readyok` before sending the new FEN!
-    if (this.engineSearching) {
-      this.transport.send('stop');
-    }
-    await this.waitForReadyOk();
+    this.requestStop();
+    await Promise.all([
+      this.engineSearching ? this.wait(this.stoppedWaiters, 'bestmove', 3500) : undefined,
+      this.waitForReadyOk(),
+    ]);
 
     // Check if superseded or aborted while waiting for readyok
     if (searchId !== this.latestSearchId || options.signal?.aborted) {
@@ -255,7 +247,11 @@ export class StockfishUciController implements IUciEngine {
 
       const safetyTimeout = setTimeout(() => {
         if (this.activeJob?.searchId === searchId) {
-          this.transport.send('stop');
+          this.activeJob = null;
+          this.acceptingInfo = false;
+          cleanup();
+          reject(new Error('Stockfish search timed out'));
+          this.requestStop();
         }
       }, Math.max(options.movetimeMs + 1200, 2500));
 
@@ -264,7 +260,7 @@ export class StockfishUciController implements IUciEngine {
         this.activeJob = null;
         this.acceptingInfo = false;
         cleanup();
-        this.transport.send('stop');
+        this.requestStop();
         reject(createAbortError('Search aborted'));
       };
 
@@ -309,15 +305,14 @@ export class StockfishUciController implements IUciEngine {
       // UCI guarantees 1:1 FIFO matching between `isready` and `readyok`.
       // Resolve ONLY the oldest waiter so concurrent barriers never release early!
       const nextWaiter = this.readyWaiters.shift();
-      if (this.readyWaiters.length === 0 && !this.acceptingInfo) {
-        this.engineSearching = false;
-      }
       nextWaiter?.();
       return;
     }
 
     if (line.startsWith('bestmove ')) {
       this.engineSearching = false;
+      this.stopping = false;
+      for (const done of this.stoppedWaiters.splice(0)) done();
       if (!this.acceptingInfo || !this.activeJob) {
         // Stale bestmove from an earlier cancelled search — discard cleanly!
         return;
@@ -378,6 +373,12 @@ export class StockfishUciController implements IUciEngine {
   }
 
   public dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    const error = createAbortError('Engine disposed');
+    for (const queue of [this.readyWaiters, this.uciOkWaiters, this.stoppedWaiters]) {
+      for (const done of queue.splice(0)) done(error);
+    }
     this.latestSearchId += 1;
     this.acceptingInfo = false;
     this.engineSearching = false;

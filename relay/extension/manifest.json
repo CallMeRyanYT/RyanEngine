@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
-  "name": "RyanEngine Read-Only Board Relay",
-  "version": "1.2.0",
-  "description": "Mirrors board positions to RyanEngine on this PC. Read-only, with no clicks, overlays or browser moves.",
+  "name": "RyanEngine Board Relay",
+  "version": "1.4.0",
+  "description": "Mirrors board positions to RyanEngine (PC LAN read-only; optional Mobile Browser Bridge in Phone Sync mode on Android browsers).",
   "permissions": [],
   "host_permissions": [
     "http://127.0.0.1/*"
@@ -27,6 +27,9 @@
   "browser_specific_settings": {
     "gecko": {
       "id": "ryanengine-readonly-relay@local",
+      "strict_min_version": "121.0"
+    },
+    "gecko_android": {
       "strict_min_version": "121.0"
     }
   }

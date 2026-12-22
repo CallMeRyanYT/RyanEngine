@@ -76,9 +76,53 @@ export class RelayClient {
     });
   }
 
+  /**
+   * Phone Sync Mobile Browser Bridge ONLY: queues a human-paced UCI move over
+   * `ws://127.0.0.1:8765`. (PC LAN relay strictly ignores/rejects move commands.)
+   */
+  public sendAutoMove(uci: string, delayMs: number, fen?: string): boolean {
+    if (this.status !== 'connected') return false;
+    const payload = JSON.stringify({
+      type: 'play_move',
+      uci,
+      delayMs: Math.max(120, Math.min(15000, Math.round(delayMs))),
+      fen,
+    });
+    try {
+      if (this.tauriWs) {
+        void this.tauriWs.send(payload).catch(() => undefined);
+        return true;
+      }
+      if (this.browserWs && this.browserWs.readyState === WebSocket.OPEN) {
+        this.browserWs.send(payload);
+        return true;
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  }
+
+  /** Cancel any queued Phone Sync Mobile Browser Bridge move immediately. */
+  public sendCancelMove(): void {
+    if (this.status !== 'connected') return;
+    const payload = JSON.stringify({ type: 'cancel_move' });
+    try {
+      if (this.tauriWs) {
+        void this.tauriWs.send(payload).catch(() => undefined);
+      } else if (this.browserWs && this.browserWs.readyState === WebSocket.OPEN) {
+        this.browserWs.send(payload);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
   public connect(rawUrl: string): void {
     const normalized = this.normalizeUrl(rawUrl);
     if (!normalized) {
+      this.desiredConnected = false;
+      this.disconnectInternal();
       this.setStatus('disconnected', 'Invalid WebSocket URL');
       return;
     }
@@ -106,14 +150,16 @@ export class RelayClient {
 
   private normalizeUrl(raw: string): string {
     const trimmed = raw.trim();
-    if (!trimmed) return '';
-    if (trimmed.startsWith('ws://') || trimmed.startsWith('wss://')) {
-      return trimmed;
+    if (!trimmed || /[\s#]/.test(trimmed)) return '';
+    try {
+      const explicit = trimmed.includes('://');
+      const url = new URL(explicit ? trimmed : 'ws://' + trimmed);
+      if (!['ws:', 'wss:'].includes(url.protocol) || url.username || url.password || url.port === '0') return '';
+      if (!explicit && !url.port && !/:\d+(?:[/?]|$)/.test(trimmed)) url.port = '8765';
+      return url.href;
+    } catch {
+      return '';
     }
-    if (/^\d{1,3}(\.\d{1,3}){3}(:\d+)?$/.test(trimmed) || trimmed.startsWith('localhost')) {
-      return trimmed.includes(':') ? `ws://${trimmed}` : `ws://${trimmed}:8765`;
-    }
-    return `ws://${trimmed}`;
   }
 
   private setStatus(next: RelayConnectionState, detail?: string): void {
@@ -122,7 +168,7 @@ export class RelayClient {
   }
 
   private handleNetworkWake = (): void => {
-    if (this.desiredConnected && this.status !== 'connected') {
+    if (this.desiredConnected && this.reconnectTimer !== null) {
       this.backoffMs = this.minBackoffMs;
       this.clearReconnectTimer();
       void this.openSocket();
@@ -134,7 +180,7 @@ export class RelayClient {
       typeof document !== 'undefined' &&
       document.visibilityState === 'visible' &&
       this.desiredConnected &&
-      this.status !== 'connected'
+      this.reconnectTimer !== null
     ) {
       this.backoffMs = this.minBackoffMs;
       this.clearReconnectTimer();
@@ -284,12 +330,12 @@ export class RelayClient {
         try {
           ws.send(JSON.stringify({ type: 'hello', role: 'companion', client: 'ryanengine' }));
         } catch {
-          // ignore
+          ws.close();
         }
       };
 
       ws.onmessage = (event) => {
-        if (typeof event.data === 'string') {
+        if (this.browserWs === ws && typeof event.data === 'string') {
           this.handleIncomingText(event.data);
         }
       };
@@ -300,7 +346,7 @@ export class RelayClient {
 
       ws.onclose = () => {
         if (this.browserWs !== ws) return;
-        this.browserWs = null;
+        this.disconnectInternal();
         this.scheduleReconnect('Connection lost');
       };
     } catch (err) {

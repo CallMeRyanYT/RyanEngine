@@ -11,6 +11,7 @@ import {
   lookupOpeningBook,
   mateToMoverCentipawns,
   mirrorUciMove,
+  normalizeBracketId,
   parseUciInfoLine,
   RyanEngineController,
   sanitizeFenForMaia,
@@ -83,8 +84,8 @@ describe('FEN Sanitation, Mirroring & Move Diffing', () => {
 
 describe('Stage 1 — Human Opening Book (Plies 1–10)', () => {
   it('returns instant book moves for both Solid and Aggressive personas', () => {
-    const solid = lookupOpeningBook(STARTING_FEN, 'solid', '1000-1400', () => 0.1);
-    const aggr = lookupOpeningBook(STARTING_FEN, 'aggressive', '1000-1400', () => 0.1);
+    const solid = lookupOpeningBook(STARTING_FEN, 'solid', '1000-plus', () => 0.1);
+    const aggr = lookupOpeningBook(STARTING_FEN, 'aggressive', '1000-plus', () => 0.1);
     expect(solid).not.toBeNull();
     expect(aggr).not.toBeNull();
     expect(['e2e4', 'd2d4', 'c2c4', 'g1f3']).toContain(solid!.uci);
@@ -158,7 +159,7 @@ describe('Stage 3 — Stockfish-First Safe Pool, Punisher & Low-Time Scramble', 
 
   it('immediately selects forced checkmate <= 3 moves', () => {
     const fen = 'rnbqkbnr/pppp1ppp/8/4p3/6P1/5P2/PPPPP2P/RNBQKBNR b KQkq - 0 2';
-    const config = createDefaultEngineConfig('1000-1400');
+    const config = createDefaultEngineConfig('1000-plus');
 
     const selected = selectMove({
       fen,
@@ -197,7 +198,7 @@ describe('Stage 3 — Stockfish-First Safe Pool, Punisher & Low-Time Scramble', 
 
   it('blocks mate-in-2 blunders in Low-Time Scramble Mode while keeping human pool', () => {
     const fen = 'rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 1 2';
-    const config = { ...createDefaultEngineConfig('1400-1700'), lowTimeMode: true };
+    const config = { ...createDefaultEngineConfig('1000-plus'), lowTimeMode: true };
 
     const selected = selectMove({
       fen,
@@ -238,35 +239,39 @@ describe('Stage 3 — Stockfish-First Safe Pool, Punisher & Low-Time Scramble', 
     expect(selected.reason).toBe('low-time-practical');
   });
 
-  it('has exact preset Elo parameters specified for all 4 brackets', () => {
+  it('has exact preset Elo parameters specified for the 2-mode toggle and normalizes legacy values', () => {
     expect(ELO_PRESETS['under-1000']).toMatchObject({
-      selfElo: 1500,
-      oppoElo: 900,
-      minP: 0.08,
-      maxCpDrop: 90,
-      temperature: 0.85,
+      selfElo: 1450,
+      oppoElo: 850,
+      minP: 0.06,
+      maxCpDrop: 115,
+      temperature: 0.95,
+      streakCap: 2,
+      criticalMissChance: 0.44,
+      minorMistakeChance: 0.16,
+      maxMinorMistakeCp: 175,
+      cruiseDropMax: 240,
+      cruiseMinBestCp: 220,
+      cruiseFloorCp: 120,
     });
-    expect(ELO_PRESETS['1000-1400']).toMatchObject({
-      selfElo: 1700,
-      oppoElo: 1250,
-      minP: 0.1,
-      maxCpDrop: 75,
-      temperature: 0.8,
+    expect(ELO_PRESETS['1000-plus']).toMatchObject({
+      selfElo: 1950,
+      oppoElo: 1700,
+      minP: 0.07,
+      maxCpDrop: 65,
+      temperature: 0.78,
+      streakCap: 3,
+      criticalMissChance: 0.34,
+      minorMistakeChance: 0.1,
+      maxMinorMistakeCp: 145,
+      cruiseDropMax: 190,
+      cruiseMinBestCp: 250,
+      cruiseFloorCp: 150,
     });
-    expect(ELO_PRESETS['1400-1700']).toMatchObject({
-      selfElo: 1900,
-      oppoElo: 1550,
-      minP: 0.1,
-      maxCpDrop: 55,
-      temperature: 0.7,
-    });
-    expect(ELO_PRESETS['1700-2000+']).toMatchObject({
-      selfElo: 2000,
-      oppoElo: 2000,
-      minP: 0.08,
-      maxCpDrop: 35,
-      temperature: 0.55,
-    });
+    expect(normalizeBracketId('under-1000')).toBe('under-1000');
+    expect(normalizeBracketId('1000-1400')).toBe('1000-plus');
+    expect(normalizeBracketId('1700-2000+')).toBe('1000-plus');
+    expect(normalizeBracketId(null)).toBe('1000-plus');
   });
 });
 
@@ -338,7 +343,7 @@ describe('Stage 4 — Cognitive Pacing Model & UCI Parser', () => {
 });
 
 describe('RyanEngineController 4-Stage Orchestration & Cancellation', () => {
-  it('uses movetime 220 / MultiPV 6 normally and 60 / MultiPV 5 in Low-Time mode', async () => {
+  it('uses movetime 220 / MultiPV 8 normally and 60 / MultiPV 4 in Low-Time mode', async () => {
     const policyModel: IHumanPolicyModel = new UnavailablePolicyModel();
     const analyzeSpy = vi.fn(async () => ({
       bestMove: 'd2d4',
@@ -361,13 +366,13 @@ describe('RyanEngineController 4-Stage Orchestration & Cancellation', () => {
     const controller = new RyanEngineController({ policyModel, uciEngine: mockUci });
     const offBookFen = 'rnbqkbnr/ppppppp1/8/7p/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2';
 
-    const normalConfig = createDefaultEngineConfig('1000-1400');
+    const normalConfig = createDefaultEngineConfig('1000-plus');
     const sug1 = await controller.suggestMove(offBookFen, normalConfig, { rng: () => 0.2 });
     expect(sug1).not.toBeNull();
     expect(sug1?.reason).toBe('sf-human-fallback');
     expect(analyzeSpy).toHaveBeenLastCalledWith(
       expect.any(String),
-      expect.objectContaining({ movetimeMs: 220, multiPv: 6 })
+      expect.objectContaining({ movetimeMs: 220, multiPv: 8 })
     );
 
     const lowConfig = { ...normalConfig, lowTimeMode: true };
@@ -375,14 +380,14 @@ describe('RyanEngineController 4-Stage Orchestration & Cancellation', () => {
     expect(sug2).not.toBeNull();
     expect(analyzeSpy).toHaveBeenLastCalledWith(
       expect.any(String),
-      expect.objectContaining({ movetimeMs: 60, multiPv: 5 })
+      expect.objectContaining({ movetimeMs: 60, multiPv: 4 })
     );
 
     controller.cancelActiveSearch();
     expect(stopSpy).toHaveBeenCalled();
   });
 
-  it('skips Maia-2 policy calls completely during Max Stockfish mode for maximum speed', async () => {
+  it('keeps Max Stockfish untouched (MultiPV 1, movetime 600ms, skips Maia-2 completely)', async () => {
     const predictSpy = vi.fn(async () => ({
       moves: [{ uci: 'd2d4', san: 'd4', probability: 1 }],
       winProbability: 0.5,
@@ -397,22 +402,23 @@ describe('RyanEngineController 4-Stage Orchestration & Cancellation', () => {
       warmup: async () => undefined,
       predict: predictSpy,
     };
+    const analyzeSpy = vi.fn(async () => ({
+      bestMove: 'd2d4',
+      depth: 14,
+      elapsedMs: 80,
+      lines: [
+        { multipv: 1, uci: 'd2d4', moverCp: 120, mate: null, depth: 14, pv: ['d2d4', 'd7d5'] },
+      ],
+    }));
     const mockUci: IUciEngine = {
       isReady: () => true,
       warmup: async () => undefined,
       stop: () => undefined,
-      analyze: async () => ({
-        bestMove: 'd2d4',
-        depth: 14,
-        elapsedMs: 80,
-        lines: [
-          { multipv: 1, uci: 'd2d4', moverCp: 120, mate: null, depth: 14, pv: ['d2d4', 'd7d5'] },
-        ],
-      }),
+      analyze: analyzeSpy,
     };
 
     const controller = new RyanEngineController({ policyModel, uciEngine: mockUci });
-    const maxSfConfig = { ...createDefaultEngineConfig('1400-1700'), mode: 'max-stockfish' as const };
+    const maxSfConfig = { ...createDefaultEngineConfig('1000-plus'), mode: 'max-stockfish' as const };
     const sug = await controller.suggestMove(STARTING_FEN, maxSfConfig);
 
     expect(sug).not.toBeNull();
@@ -420,5 +426,9 @@ describe('RyanEngineController 4-Stage Orchestration & Cancellation', () => {
     expect(sug!.reason).toBe('max-stockfish');
     expect(sug!.expectedReply?.uci).toBe('d7d5');
     expect(predictSpy).toHaveBeenCalledTimes(0);
+    expect(analyzeSpy).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ movetimeMs: 600, multiPv: 1 })
+    );
   });
 });

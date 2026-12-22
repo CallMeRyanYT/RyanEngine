@@ -1,3 +1,4 @@
+import { usePresence } from './usePresence';
 import React, { useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { windowsApp } from '../services/updates';
@@ -10,45 +11,44 @@ interface TutorialModalProps {
 
 const CARDS = [
   {
-    title: '1. Pick Your Side & Bracket',
-    body: 'Toggle White or Black in the top bar, then tap the Bracket pill below the board (<1000 up to 1700–2000+) to match your opponent tier. RyanEngine tunes Maia-2 human style and Stockfish tactical guardrails automatically.',
+    title: '1. Pick Your Side & Elo Mode',
+    body: 'Toggle White or Black in the top bar, then use the 1-tap Elo pill below the board to switch between <1000 Elo and 1000+ Elo. RyanEngine tunes Maia-2 human style, MultiPV 8 spread, streak breaking, and blunder guardrails automatically.',
     diagram: (
       <svg viewBox="0 0 280 110" className="tutorial-svg" aria-hidden="true">
         <rect x="8" y="12" width="264" height="36" rx="10" fill="#1e293b" stroke="#334155" />
         <text x="22" y="34" fill="#f8fafc" fontSize="12" fontWeight="700">RyanEngine</text>
-        <rect x="122" y="20" width="64" height="20" rx="6" fill="#10b981" />
-        <text x="154" y="34" fill="#062118" fontSize="10" fontWeight="700" textAnchor="middle">White / Black</text>
-        <rect x="196" y="20" width="66" height="20" rx="6" fill="#334155" />
-        <text x="229" y="34" fill="#f59e0b" fontSize="10" fontWeight="700" textAnchor="middle">⚡ Low Time</text>
+        <rect x="112" y="20" width="54" height="20" rx="6" fill="#0ea5e9" />
+        <text x="139" y="34" fill="#082f49" fontSize="10" fontWeight="700" textAnchor="middle">Float</text>
+        <rect x="172" y="20" width="46" height="20" rx="6" fill="#10b981" />
+        <text x="195" y="34" fill="#062118" fontSize="10" fontWeight="700" textAnchor="middle">White</text>
+        <rect x="224" y="20" width="42" height="20" rx="6" fill="#334155" />
+        <text x="245" y="34" fill="#f59e0b" fontSize="10" fontWeight="700" textAnchor="middle">⚡</text>
 
-        <rect x="20" y="64" width="54" height="28" rx="8" fill="#1e293b" stroke="#334155" />
-        <text x="47" y="82" fill="#cbd5e1" fontSize="10" textAnchor="middle">&lt;1000</text>
-        <rect x="82" y="64" width="64" height="28" rx="8" fill="#10b981" fillOpacity="0.2" stroke="#10b981" />
-        <text x="114" y="82" fill="#34d399" fontSize="10" fontWeight="700" textAnchor="middle">1000–1400</text>
-        <rect x="154" y="64" width="56" height="28" rx="8" fill="#1e293b" stroke="#334155" />
-        <text x="182" y="82" fill="#cbd5e1" fontSize="10" textAnchor="middle">1400–1700</text>
-        <rect x="218" y="64" width="46" height="28" rx="8" fill="#1e293b" stroke="#334155" />
-        <text x="241" y="82" fill="#cbd5e1" fontSize="10" textAnchor="middle">2000+</text>
+        <rect x="26" y="64" width="108" height="28" rx="9" fill="#1e293b" stroke="#334155" />
+        <text x="80" y="82" fill="#cbd5e1" fontSize="11" fontWeight="600" textAnchor="middle">&lt;1000 Elo</text>
+        <rect x="146" y="64" width="108" height="28" rx="9" fill="#10b981" fillOpacity="0.22" stroke="#10b981" />
+        <text x="200" y="82" fill="#34d399" fontSize="11" fontWeight="700" textAnchor="middle">1000+ Elo</text>
       </svg>
     ),
   },
   {
-    title: '2. Live PC Sync vs. Standalone Phone',
-    body: 'Open Connect extension for setup. PC sync follows your browser board. Enable Auto-preview my reply to see the suggested move played on this board only. In standalone mode, Auto-Apply My Move lets you tap just the opponent’s moves.',
+    title: '2. PC Sync, Phone Sync & Float Mode',
+    body: 'Tap Float in the top bar for a draggable Android mini-board & chess bubble (or Always-on-Top corner widget on Windows). In ⚙ Settings, choose Standalone, read-only PC LAN Sync, or on-device Phone Sync (127.0.0.1:8765) with optional Mobile Auto-Move.',
     diagram: (
       <svg viewBox="0 0 280 110" className="tutorial-svg" aria-hidden="true">
-        <rect x="14" y="20" width="90" height="62" rx="8" fill="#1e293b" stroke="#475569" />
-        <text x="59" y="47" fill="#f8fafc" fontSize="11" fontWeight="700" textAnchor="middle">PC Browser</text>
-        <text x="59" y="63" fill="#94a3b8" fontSize="9" textAnchor="middle">Read-Only Relay</text>
+        <rect x="12" y="18" width="84" height="66" rx="8" fill="#1e293b" stroke="#475569" />
+        <text x="54" y="45" fill="#f8fafc" fontSize="10.5" fontWeight="700" textAnchor="middle">PC or Phone</text>
+        <text x="54" y="60" fill="#94a3b8" fontSize="9" textAnchor="middle">Browser Board</text>
+        <text x="54" y="73" fill="#34d399" fontSize="8.5" textAnchor="middle">LAN / Localhost</text>
 
-        <line x1="108" y1="51" x2="172" y2="51" stroke="#10b981" strokeWidth="2.5" strokeDasharray="5 4" />
-        <polygon points="174,51 166,46 166,56" fill="#10b981" />
-        <text x="140" y="41" fill="#34d399" fontSize="9" fontWeight="700" textAnchor="middle">LAN Wi-Fi</text>
+        <line x1="100" y1="51" x2="164" y2="51" stroke="#10b981" strokeWidth="2.5" strokeDasharray="5 4" />
+        <polygon points="168,51 160,46 160,56" fill="#10b981" />
+        <text x="134" y="41" fill="#34d399" fontSize="9" fontWeight="700" textAnchor="middle">Auto Sync</text>
 
-        <rect x="180" y="14" width="84" height="76" rx="12" fill="#1e293b" stroke="#10b981" />
-        <text x="222" y="45" fill="#f8fafc" fontSize="11" fontWeight="700" textAnchor="middle">RyanEngine</text>
-        <text x="222" y="60" fill="#34d399" fontSize="9" textAnchor="middle">Reply preview</text>
-        <text x="222" y="73" fill="#94a3b8" fontSize="8.5" textAnchor="middle">Auto Deviation Sync</text>
+        <rect x="174" y="14" width="94" height="76" rx="12" fill="#1e293b" stroke="#10b981" />
+        <text x="221" y="42" fill="#f8fafc" fontSize="11" fontWeight="700" textAnchor="middle">Float Overlay</text>
+        <text x="221" y="58" fill="#34d399" fontSize="9" textAnchor="middle">Mini-Board / Bubble</text>
+        <text x="221" y="72" fill="#94a3b8" fontSize="8.5" textAnchor="middle">1-Tap Kill Switch</text>
       </svg>
     ),
   },
@@ -94,13 +94,13 @@ export const TutorialModal: React.FC<TutorialModalProps> = ({ open, onClose }) =
 
   const [setup, setSetup] = useState(false);
   const [folder, setFolder] = useState('');
-  if (!open) return null;
+  if (!usePresence(open)) return null;
 
   const card = CARDS[step];
   const isLast = step === CARDS.length - 1;
 
   return (
-    <div className="modal-backdrop" onClick={onClose}>
+    <div className="modal-backdrop" data-open={open} inert={!open} onClick={onClose}>
       <div
         className="modal-card tutorial-modal"
         onClick={(e) => e.stopPropagation()}
@@ -148,7 +148,7 @@ export const TutorialModal: React.FC<TutorialModalProps> = ({ open, onClose }) =
             </li>
             <li><strong>Load it once.</strong> Open <code>chrome://extensions</code> or <code>edge://extensions</code>.
               Turn on Developer mode, select <strong>Load unpacked</strong> and choose the folder containing <code>manifest.json</code>.</li>
-            <li><strong>Start on PC.</strong> In Settings → PC board sync, choose This PC only or a network for your phone.
+            <li><strong>Start on PC.</strong> In Settings → PC Sync, choose This PC only or a network for your phone.
               Press <strong>Start PC sync</strong>. Refresh one Chess.com practice or analysis board. Look for Synced.</li>
             <li><strong>Pair Android.</strong> Use the same Wi-Fi or enable USB tethering or Bluetooth tethering and join
               its network on Windows. Refresh adapters before starting sync. Tap the QR icon in phone settings and scan the PC code.</li>
@@ -159,7 +159,7 @@ export const TutorialModal: React.FC<TutorialModalProps> = ({ open, onClose }) =
             and check that both devices are on the selected private network. Scan a fresh code after restarting sync.</p>
           <button type="button" className="btn-primary" onClick={onClose}>Done</button>
         </> : <>
-        <div className="tutorial-diagram-wrap mt-12">{card.diagram}</div>
+        <div key={step} className="tutorial-diagram-wrap mt-12">{card.diagram}</div>
 
         <h3 className="tutorial-title">{card.title}</h3>
         <p className="tutorial-body">{card.body}</p>

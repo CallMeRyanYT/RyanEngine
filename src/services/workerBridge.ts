@@ -1,5 +1,6 @@
 import {
   StockfishUciController,
+  UnavailablePolicyModel,
   type HumanPolicyResult,
   type IHumanPolicyModel,
   type IUciTransport,
@@ -37,6 +38,9 @@ export class WorkerMaiaPolicyModel implements IHumanPolicyModel {
 
   private worker: Worker;
   private ready = false;
+  private closed = false;
+  private crashed = false;
+  private loading?: { resolve: () => void; reject: (error: Error) => void };
   private initPromise: Promise<void> | null = null;
   private nextId = 1;
   private pending = new Map<
@@ -58,6 +62,8 @@ export class WorkerMaiaPolicyModel implements IHumanPolicyModel {
     this.worker.onmessage = (ev: MessageEvent) => this.handleMessage(ev.data);
     this.worker.onerror = (err) => {
       const msg = `Maia worker crashed: ${err.message || 'Unknown error'}`;
+      this.crashed = true;
+      this.rejectAll(new Error(msg));
       this.isFallback = true;
       this.name = 'Maia Missing · SF-Human';
       this.warning = `Maia-2 ONNX missing — running Stockfish-only fallback (${msg})`;
@@ -76,53 +82,39 @@ export class WorkerMaiaPolicyModel implements IHumanPolicyModel {
     return this.ready;
   }
 
+  private rejectAll(error: Error) {
+    this.loading?.reject(error);
+    this.loading = undefined;
+    for (const entry of this.pending.values()) entry.reject(error);
+    this.pending.clear();
+  }
+
+  private load(message: object, transfer: Transferable[] = []) {
+    if (this.closed || this.crashed) return Promise.reject(new Error('Maia worker unavailable'));
+    if (this.loading) return Promise.reject(new Error('Another model is still loading'));
+    return new Promise<void>((resolve, reject) => {
+      this.loading = { resolve, reject };
+      try {
+        this.worker.postMessage(message, transfer);
+      } catch (error) {
+        this.loading = undefined;
+        reject(error);
+      }
+    });
+  }
+
   public async warmup(): Promise<void> {
     if (this.ready) return;
     if (this.initPromise) return this.initPromise;
-
-    this.initPromise = new Promise<void>((resolve, reject) => {
-      const handleReady = (ev: MessageEvent) => {
-        const data = ev.data;
-        if (data?.type === 'ready') {
-          this.worker.removeEventListener('message', handleReady);
-          this.applyReadyState(data);
-          resolve();
-        } else if (data?.type === 'error' && data.id === undefined) {
-          this.worker.removeEventListener('message', handleReady);
-          reject(new Error(data.message || 'Maia worker failed to initialize'));
-        }
-      };
-      this.worker.addEventListener('message', handleReady);
-      this.worker.postMessage({
-        type: 'init',
-        modelUrls: [this.modelUrl],
-      });
-    });
-
-    try {
-      await this.initPromise;
-    } catch (err) {
-      this.initPromise = null;
-      throw err;
-    }
+    this.initPromise = this.load({ type: 'init', modelUrls: [this.modelUrl] });
+    try { await this.initPromise; }
+    finally { this.initPromise = null; }
   }
 
-  /**
-   * Load a user-selected local `.onnx` file directly into the live Maia-2 worker.
-   */
   public async loadLocalModelFile(file: File): Promise<void> {
+    await this.warmup();
     const bytes = await file.arrayBuffer();
-    return new Promise<void>((resolve) => {
-      const handleReady = (ev: MessageEvent) => {
-        if (ev.data?.type === 'ready') {
-          this.worker.removeEventListener('message', handleReady);
-          this.applyReadyState(ev.data);
-          resolve();
-        }
-      };
-      this.worker.addEventListener('message', handleReady);
-      this.worker.postMessage({ type: 'load_bytes', bytes, fileName: file.name }, [bytes]);
-    });
+    await this.load({ type: 'load_bytes', bytes, fileName: file.name }, [bytes]);
   }
 
   public async predict(
@@ -133,6 +125,8 @@ export class WorkerMaiaPolicyModel implements IHumanPolicyModel {
     if (!this.ready) {
       await this.warmup();
     }
+    if (this.closed) throw new Error('Maia worker disposed');
+    if (this.crashed) return new UnavailablePolicyModel(this.warning).predict(fen, selfElo, oppoElo);
     const id = this.nextId++;
     return new Promise<HumanPolicyResult>((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
@@ -166,8 +160,16 @@ export class WorkerMaiaPolicyModel implements IHumanPolicyModel {
     warning?: string;
     diagnostics?: ModelLoadDiagnostics;
   }): void {
+    if (this.closed) return;
     if (data.type === 'ready') {
+      this.loading?.resolve();
+      this.loading = undefined;
       this.applyReadyState(data);
+      return;
+    }
+    if (data.type === 'error' && data.id === undefined) {
+      this.loading?.reject(new Error(data.message || 'Maia initialization failed'));
+      this.loading = undefined;
       return;
     }
     if (data.type === 'result' && typeof data.id === 'number' && data.result) {
@@ -186,11 +188,9 @@ export class WorkerMaiaPolicyModel implements IHumanPolicyModel {
   }
 
   public dispose(): void {
-    for (const [, entry] of this.pending) {
-      entry.reject(new Error('Maia worker disposed'));
-    }
-    this.pending.clear();
-    this.worker.postMessage({ type: 'dispose' });
+    this.closed = true;
+    this.worker.onmessage = this.worker.onerror = null;
+    this.rejectAll(new Error('Maia worker disposed'));
     this.worker.terminate();
     this.ready = false;
   }
@@ -205,11 +205,14 @@ export class WorkerStockfishTransport implements IUciTransport {
   private worker: Worker | null = null;
   private listeners = new Set<(line: string) => void>();
   private queuedCommands: string[] = [];
-  private bootPromise: Promise<void> | null = null;
+  private bootError?: Error;
   private disposed = false;
 
   constructor() {
-    this.bootPromise = this.bootWorker();
+    void this.bootWorker().catch(error => {
+      this.bootError = error instanceof Error ? error : new Error(String(error));
+      this.queuedCommands.length = 0;
+    });
   }
 
   private async bootWorker(): Promise<void> {
@@ -249,11 +252,11 @@ export class WorkerStockfishTransport implements IUciTransport {
 
   public send(command: string): void {
     if (this.disposed) return;
+    if (this.bootError) throw this.bootError;
     if (this.worker) {
       this.worker.postMessage(command);
     } else {
       this.queuedCommands.push(command);
-      void this.bootPromise;
     }
   }
 

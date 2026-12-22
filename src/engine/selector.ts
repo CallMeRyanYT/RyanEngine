@@ -1,8 +1,10 @@
-import { Chess, type Move } from 'chess.js';
-import { sanitizeFenForMaia } from './fen';
+import { Chess, type Move, type Square } from 'chess.js';
+import { getPlyFromFen, sanitizeFenForMaia } from './fen';
+import { IMPERFECTION_LEVEL_SCALES } from './presets';
 import type {
   CandidateSummary,
   EngineConfig,
+  GameImperfectionState,
   HumanPolicyResult,
   SelectionReason,
   UciAnalysisResult,
@@ -14,6 +16,12 @@ export interface SelectionInput {
   config: EngineConfig;
   policy: HumanPolicyResult;
   uci: UciAnalysisResult | null;
+  /** Optional extra Stockfish `searchmoves`-evaluated Maia candidates for Safe Blunder discovery */
+  extraBlunderLines?: UciCandidateLine[];
+  /** Optional square opponent just moved to (for detecting obvious 1-move recaptures) */
+  lastMoveToSquare?: string | null;
+  /** Running per-game imperfection state (cooldown, mistake count, avgCPL, safe blunder budget) */
+  gameState?: GameImperfectionState;
   rng?: () => number;
 }
 
@@ -29,6 +37,14 @@ export interface SelectionOutput {
   bestMate: number | null;
   /** Non-negative centipawn drop: bestMoverCp - moverCp */
   cpl: number;
+  /** True when move was injected by the Safe Blunder Switch */
+  isSafeBlunder: boolean;
+  /** True when Stockfish Move #1 was 50-165cp better than Move #2 in a non-obvious critical position */
+  isCriticalPosition: boolean;
+  /** True when chosen move matched Stockfish #1 (cpl === 0) */
+  matchedSfTop1: boolean;
+  /** True when chosen move was inside Stockfish's Top 3 MultiPV moves */
+  matchedSfTop3: boolean;
   reason: SelectionReason;
   topCandidates: CandidateSummary[];
 }
@@ -42,8 +58,14 @@ const PIECE_VALUES: Record<string, number> = {
   k: 0,
 };
 
-/** Absolute upper cap on blunder tolerance even if custom Settings slider is dragged high */
+/** Absolute upper cap on base blunder tolerance even if custom Settings slider is dragged high */
 const HARD_MAX_CP_DROP_CAP = 180;
+/** Hard ceiling for Budgeted Minor Mistakes (never a catastrophic blunder) */
+const HARD_MINOR_MISTAKE_CEILING = 175;
+/** Hard ceiling for Advantage Relaxation ("Human Cruise Control") */
+const HARD_CRUISE_CEILING = 250;
+/** Multiplier applied to Stockfish #1 weight when consecutiveTop1Streak >= streakCap */
+const STREAK_BREAKER_TOP1_PENALTY = 0.25;
 
 /**
  * Sample an item from weighted probabilities using `rng()`.
@@ -60,8 +82,132 @@ function weightedSample<T extends { weight: number }>(items: T[], rng: () => num
 }
 
 /**
+ * Detect if playing `move` cleanly hangs a Queen or Rook on the destination square
+ * (e.g. moving Q/R to an attacked square where opponent can capture it for a clear material loss).
+ */
+function hangsMajorPieceCleanly(baseFen: string, move: Move, cpDrop: number): boolean {
+  if (move.piece !== 'q' && move.piece !== 'r') {
+    return false;
+  }
+  // If Stockfish itself says this Q/R move loses <= 90 cp, it's a sound tactic/trade, not a hang
+  if (cpDrop <= 90) {
+    return false;
+  }
+  const probe = new Chess(baseFen);
+  const applied = probe.move({
+    from: move.from,
+    to: move.to,
+    promotion: move.promotion,
+  });
+  if (!applied) return false;
+
+  const oppColor = probe.turn();
+  const dest = move.to as Square;
+  if (!probe.isAttacked(dest, oppColor)) {
+    return false;
+  }
+
+  // If moving Q/R onto a square attacked by opponent AND Stockfish scores a >= 130 cp drop,
+  // treat it as cleanly hanging a major piece and hard-veto it.
+  const capturedVal = move.captured ? PIECE_VALUES[move.captured] ?? 0 : 0;
+  const ownVal = PIECE_VALUES[move.piece];
+  if (ownVal > capturedVal && cpDrop >= 130) {
+    return true;
+  }
+  return cpDrop >= 170;
+}
+
+/**
+ * Strict 1-ply opponent capture check for Safe Blunder Safety Veto:
+ * NEVER allow a Safe Blunder that leaves ANY of our Queens or Rooks cleanly hanging
+ * in 1 move (undefended capture or lower-value piece winning Q/R immediately), or walks
+ * into immediate 1-ply checkmate.
+ */
+function allowsCleanQueenOrRookHangIn1Ply(baseFen: string, move: Move): boolean {
+  const probe = new Chess(baseFen);
+  const applied = probe.move({
+    from: move.from,
+    to: move.to,
+    promotion: move.promotion,
+  });
+  if (!applied) return true;
+
+  const oppMoves = probe.moves({ verbose: true });
+  for (const opp of oppMoves) {
+    if (opp.san.includes('#')) {
+      return true;
+    }
+    if (opp.captured !== 'q' && opp.captured !== 'r') {
+      continue;
+    }
+    const lostVal = PIECE_VALUES[opp.captured] ?? 0;
+    const attackerVal = PIECE_VALUES[opp.piece] ?? 0;
+
+    // Lower-value attacker capturing Q or R (e.g. pawn/knight/bishop takes Q or R, or R takes Q)
+    if (attackerVal + 150 < lostVal) {
+      return true;
+    }
+
+    // Check if our Q/R on opp.to is completely undefended (opponent takes it for free)
+    const afterOpp = new Chess(probe.fen());
+    const didCap = afterOpp.move({
+      from: opp.from,
+      to: opp.to,
+      promotion: opp.promotion,
+    });
+    if (didCap) {
+      const canRecapture = afterOpp
+        .moves({ verbose: true })
+        .some((recap) => recap.to === opp.to);
+      if (!canRecapture) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Check if bestLine has a trivial forced mate <= 3 moves.
+ */
+function hasForcedMateIn3(line: UciCandidateLine): boolean {
+  return line.mate !== null && line.mate > 0 && line.mate <= 3;
+}
+
+/**
+ * Detect if `bestMove` is simply rescuing an already cleanly hanging Queen or Rook.
+ */
+function isRescuingHangingMajorPiece(chess: Chess, bestMove: Move): boolean {
+  if (bestMove.piece !== 'q' && bestMove.piece !== 'r') {
+    return false;
+  }
+  const ownColor = chess.turn();
+  const oppColor = ownColor === 'w' ? 'b' : 'w';
+  const fromSq = bestMove.from as Square;
+  if (!chess.isAttacked(fromSq, oppColor)) {
+    return false;
+  }
+  // Attacked and undefended, or it's a Queen under attack
+  return bestMove.piece === 'q' || !chess.isAttacked(fromSq, ownColor);
+}
+
+/**
+ * Check if a candidate allows opponent a forced mate-in-4 (hard safety veto).
+ */
+function allowsMateIn4(line: UciCandidateLine): boolean {
+  return line.mate !== null && line.mate < 0 && Math.abs(line.mate) <= 4;
+}
+
+/**
+ * Check if bestLine has a forced mate-in-4 (always play mate cleanly).
+ */
+function hasForcedMateIn4(line: UciCandidateLine): boolean {
+  return line.mate !== null && line.mate > 0 && line.mate <= 4;
+}
+
+/**
  * Evaluate practical human blitz appeal ONLY for moves that have ALREADY passed
- * Stockfish's Hard Blunder Veto (`safePool`).
+ * Stockfish's safety guardrails.
  */
 function practicalBlitzBonus(move: Move, bestMoverCp: number): number {
   let bonus = 0;
@@ -72,9 +218,9 @@ function practicalBlitzBonus(move: Move, bestMoverCp: number): number {
     const capVal = PIECE_VALUES[move.captured] ?? 100;
     const ownVal = PIECE_VALUES[move.piece] ?? 100;
     if (capVal >= ownVal) {
-      bonus += 0.45; // Clean equal or winning capture/trade
+      bonus += 0.45;
     } else if (bestMoverCp >= 150) {
-      bonus += 0.2; // Safe simplification when ahead
+      bonus += 0.2;
     }
   }
 
@@ -85,34 +231,68 @@ function practicalBlitzBonus(move: Move, bestMoverCp: number): number {
 }
 
 /**
- * Subtle positional style bonus for Stockfish MultiPV Human-Gap Sampling
- * (used ONLY when Maia-2 ONNX is unavailable, and ONLY inside the already-verified `safePool`).
- * Never boosts reckless checks or hanging pieces—only rewards solid developing/castling/safe moves.
+ * Practical human preference during Advantage Relaxation ("Human Cruise Control"):
+ * rewards clean simplification trades, king safety (castling/king tuck), and pushing passed/advanced pawns.
  */
-function solidHumanStyleBonus(move: Move): number {
+function cruiseControlPracticalBonus(move: Move): number {
   let bonus = 0;
-  if (move.flags.includes('k') || move.flags.includes('q')) bonus += 0.22; // Castling
-  if ((move.piece === 'n' || move.piece === 'b') && (move.from[1] === '1' || move.from[1] === '8')) {
-    bonus += 0.16; // Natural minor piece development
-  }
+  if (move.flags.includes('k') || move.flags.includes('q')) bonus += 0.55; // King safety
   if (move.captured) {
     const capVal = PIECE_VALUES[move.captured] ?? 100;
     const ownVal = PIECE_VALUES[move.piece] ?? 100;
-    if (capVal >= ownVal) bonus += 0.15; // Safe clean recapture/trade
+    if (capVal >= ownVal) {
+      bonus += 0.65; // Clean simplifying trade when already up material
+    }
+  }
+  if (move.piece === 'p') {
+    const destRank = Number(move.to[1]);
+    // Advancing pawns toward promotion (ranks 5-7 for White, ranks 2-4 for Black)
+    if ((move.color === 'w' && destRank >= 5) || (move.color === 'b' && destRank <= 4)) {
+      bonus += 0.45;
+    }
+  }
+  if (move.piece === 'n' || move.piece === 'b') {
+    if (move.from[1] === '1' || move.from[1] === '8') {
+      bonus += 0.3; // Completing development smoothly
+    }
   }
   return bonus;
 }
 
 /**
- * Hard Blunder Veto predicate (NON-NEGOTIABLE across every preset `<1000` to `2000+`):
+ * Subtle positional style bonus for Stockfish MultiPV Human-Gap Sampling
+ * (used ONLY when Maia-2 ONNX is unavailable, and ONLY inside the verified safe pool).
+ */
+function solidHumanStyleBonus(move: Move): number {
+  let bonus = 0;
+  if (move.flags.includes('k') || move.flags.includes('q')) bonus += 0.22;
+  if (
+    (move.piece === 'n' || move.piece === 'b') &&
+    (move.from[1] === '1' || move.from[1] === '8')
+  ) {
+    bonus += 0.16;
+  }
+  if (move.captured) {
+    const capVal = PIECE_VALUES[move.captured] ?? 100;
+    const ownVal = PIECE_VALUES[move.piece] ?? 100;
+    if (capVal >= ownVal) bonus += 0.15;
+  }
+  return bonus;
+}
+
+/**
+ * Hard Blunder Veto predicate (NON-NEGOTIABLE base guardrail across all presets):
  * Rejects any move that:
- * 1. Exceeds `effectiveMaxCpDrop` (`bestMoverCp - line.moverCp > effectiveMaxCpDrop`)
- * 2. Walks into forced mate-in-3 (`mate < 0 && |mate| <= 3`)
- * 3. Throws away a forced mate-in-3 when `bestLine` has one
- * 4. Collapses a clearly winning position (`>= +250`) into `< +100`
- * 5. Blunders an equal/better position (`>= -50`) into clearly losing (`<= -200`)
+ * 1. Exceeds `effectiveMaxCpDrop`
+ * 2. Walks into forced mate-in-4
+ * 3. Throws away a forced mate-in-4
+ * 4. Cleanly hangs a Queen or Rook
+ * 5. Collapses a clearly winning position (`>= +250`) into `< +100`
+ * 6. Blunders an equal/better position (`>= -50`) into clearly losing (`<= -200`)
  */
 function passesHardBlunderVeto(
+  baseFen: string,
+  move: Move,
   line: UciCandidateLine,
   bestLine: UciCandidateLine,
   effectiveMaxCpDrop: number
@@ -120,28 +300,21 @@ function passesHardBlunderVeto(
   if (line.uci === bestLine.uci) return true;
 
   const cpDrop = bestLine.moverCp - line.moverCp;
-  if (cpDrop > effectiveMaxCpDrop) {
+  if (cpDrop > effectiveMaxCpDrop) return false;
+  if (allowsMateIn4(line)) return false;
+
+  if (hasForcedMateIn4(bestLine) && !hasForcedMateIn4(line)) {
     return false;
   }
 
-  // Block walking into mate-in-1 / mate-in-2 / mate-in-3
-  if (line.mate !== null && line.mate < 0 && Math.abs(line.mate) <= 3) {
+  if (hangsMajorPieceCleanly(baseFen, move, cpDrop)) {
     return false;
   }
 
-  // Do not throw away a forced mate <= 3
-  if (bestLine.mate !== null && bestLine.mate > 0 && bestLine.mate <= 3) {
-    if (line.mate === null || line.mate <= 0 || line.mate > 3) {
-      return false;
-    }
-  }
-
-  // Never throw away a winning advantage into a dubious/equal position
-  if (bestLine.moverCp >= 250 && line.moverCp < 100) {
+  if (bestLine.moverCp >= 220 && line.moverCp < 100) {
     return false;
   }
 
-  // Never blunder an equal/better position into a clearly losing position
   if (bestLine.moverCp >= -50 && line.moverCp <= -200) {
     return false;
   }
@@ -150,15 +323,17 @@ function passesHardBlunderVeto(
 }
 
 /**
- * Stage 3 — Inverted Pipeline: Stockfish-First Safe Pool -> Maia Human Ranking.
+ * Stage 3 — Stockfish-First Safe Pool -> Maia Human Ranking + Controlled Human Imperfection.
  *
- * Strict guarantees:
- * - NEVER evaluates or selects unscored Maia moves missing from Stockfish's MultiPV results.
- * - NEVER assigns default/fallback scores (`0`, `-0.1`, `worst - 65`) to unranked moves.
- * - `cpDrop` is STRICTLY `bestMoverCp - candidateMoverCp` (mover's perspective for BOTH White & Black).
- * - If only 1 safe move survives `maxCpDrop`, immediately plays Stockfish's #1 move.
- * - When 2+ safe moves survive, ranks ONLY inside that safe pool via Maia-2 probabilities
- *   (or Stockfish MultiPV Human-Gap Sampling when Maia-2 ONNX is missing).
+ * Layers three safe, realistic human behaviors on top of strict Stockfish blunder guards:
+ * 1. Advantage Relaxation ("Human Cruise Control"): when ahead >= +250 cp, relaxes maxCpDrop
+ *    up to `cruiseDropMax` while staying >= +150 cp and preferring practical Maia human moves.
+ * 2. Imperfect Critical-Position Handling: when SF #1 is 50–165 cp better than #2 (excluding
+ *    forced check evasions, obvious recaptures, or saving a hanging Q/R), with probability
+ *    `criticalMissChance` picks a natural safe #2/#3 move instead of snapping 100% to #1.
+ * 3. Budgeted Minor Mistake Injector: past move 8 and after cooldown >= 5 moves, occasionally
+ *    picks a safe 100–maxMinorMistakeCp human inaccuracy (hard capped <= 175 cp, never flipping
+ *    a win or dropping an equal game below -140 cp).
  */
 export function selectMove(input: SelectionInput): SelectionOutput {
   const rng = input.rng ?? Math.random;
@@ -176,7 +351,8 @@ export function selectMove(input: SelectionInput): SelectionOutput {
   }
 
   const maiaProbByUci = new Map<string, number>();
-  if (!input.policy.isFallback) {
+  const hasRealMaia = !input.policy.isFallback && input.policy.moves.length > 0;
+  if (hasRealMaia) {
     for (const pm of input.policy.moves) {
       if (moveByUci.has(pm.uci)) {
         maiaProbByUci.set(pm.uci, pm.probability);
@@ -189,7 +365,11 @@ export function selectMove(input: SelectionInput): SelectionOutput {
   for (const rawLine of input.uci?.lines ?? []) {
     if (!moveByUci.has(rawLine.uci)) continue;
     const prev = sfByUci.get(rawLine.uci);
-    if (!prev || rawLine.depth > prev.depth || (rawLine.depth === prev.depth && rawLine.moverCp > prev.moverCp)) {
+    if (
+      !prev ||
+      rawLine.depth > prev.depth ||
+      (rawLine.depth === prev.depth && rawLine.moverCp > prev.moverCp)
+    ) {
       sfByUci.set(rawLine.uci, rawLine);
     }
   }
@@ -215,6 +395,10 @@ export function selectMove(input: SelectionInput): SelectionOutput {
       bestMoverCp: moverCp,
       bestMate: mate,
       cpl: 0,
+      isSafeBlunder: false,
+      isCriticalPosition: false,
+      matchedSfTop1: true,
+      matchedSfTop3: true,
       reason: 'forced',
       topCandidates: [
         {
@@ -230,8 +414,8 @@ export function selectMove(input: SelectionInput): SelectionOutput {
     };
   }
 
-  // --- Mode: Explicit Pure Maia Human (user explicitly chose Pure Maia in Settings) ---
-  if (input.config.mode === 'pure-maia' && !input.policy.isFallback && input.policy.moves.length > 0) {
+  // --- Mode: Explicit Pure Maia Human ---
+  if (input.config.mode === 'pure-maia' && hasRealMaia) {
     const temp = Math.max(0.15, input.config.temperature);
     const minP = Math.max(0.01, input.config.minP);
     let pool = input.policy.moves.filter((m) => moveByUci.has(m.uci) && m.probability >= minP);
@@ -261,6 +445,13 @@ export function selectMove(input: SelectionInput): SelectionOutput {
       bestMoverCp,
       bestMate: bestLine?.mate ?? null,
       cpl,
+      isSafeBlunder: false,
+      isCriticalPosition: false,
+      matchedSfTop1: bestLine ? picked.uci === bestLine.uci : true,
+      matchedSfTop3:
+        evaluatedLines.length === 0
+          ? true
+          : evaluatedLines.slice(0, 3).some((l) => l.uci === picked.uci),
       reason: 'pure-maia',
       topCandidates: [...weighted]
         .sort((a, b) => b.weight - a.weight)
@@ -290,6 +481,7 @@ export function selectMove(input: SelectionInput): SelectionOutput {
   const secondLine = evaluatedLines[1] ?? null;
   const bestMoverCp = bestLine.moverCp;
   const bestMate = bestLine.mate;
+  const bestMoveObj = moveByUci.get(bestLine.uci)!;
 
   const buildTopCandidates = (
     items: Array<{ line: UciCandidateLine; weight: number }>
@@ -311,7 +503,6 @@ export function selectMove(input: SelectionInput): SelectionOutput {
 
   // --- Mode: Max Stockfish (Debug) ---
   if (input.config.mode === 'max-stockfish') {
-    const bestMoveObj = moveByUci.get(bestLine.uci)!;
     return {
       uci: bestLine.uci,
       san: bestMoveObj.san,
@@ -321,6 +512,10 @@ export function selectMove(input: SelectionInput): SelectionOutput {
       bestMoverCp,
       bestMate,
       cpl: 0,
+      isSafeBlunder: false,
+      isCriticalPosition: false,
+      matchedSfTop1: true,
+      matchedSfTop3: true,
       reason: 'max-stockfish',
       topCandidates: buildTopCandidates(
         evaluatedLines.slice(0, 3).map((line, idx) => ({ line, weight: idx === 0 ? 1 : 0.01 }))
@@ -328,88 +523,480 @@ export function selectMove(input: SelectionInput): SelectionOutput {
     };
   }
 
-  // --- Mode: Human-Weighted Best (Stockfish-First Safe Pool -> Maia Human Ranking) ---
+  // --- Determine Critical Position Status (50-165 cp gap between SF #1 and SF #2) ---
+  const topGap = secondLine ? bestMoverCp - secondLine.moverCp : 0;
+  const isObviousRecapture = Boolean(
+    bestMoveObj.captured &&
+      input.lastMoveToSquare &&
+      bestMoveObj.to === input.lastMoveToSquare &&
+      (!hasRealMaia || (maiaProbByUci.get(bestLine.uci) ?? 0) >= 0.3)
+  );
+  const isForcedCheckEvasion = chess.inCheck();
+  const isMajorPieceRescue = isRescuingHangingMajorPiece(chess, bestMoveObj);
 
-  // Step B: Hard Blunder Veto — filter Stockfish MultiPV lines strictly by cpDrop <= maxCpDrop
+  const isCriticalPosition = Boolean(
+    secondLine &&
+      topGap >= 50 &&
+      topGap <= 165 &&
+      !hasForcedMateIn4(bestLine) &&
+      !isForcedCheckEvasion &&
+      !isObviousRecapture &&
+      !isMajorPieceRescue
+  );
+
+  // Imperfection scaling based on Settings -> Human Imperfection (`off | subtle | natural | relaxed`)
+  const imperfectionLevel = input.config.imperfectionLevel ?? 'natural';
+  const impScale = IMPERFECTION_LEVEL_SCALES[imperfectionLevel] ?? IMPERFECTION_LEVEL_SCALES.natural;
+  const imperfectionActive = impScale.probScale > 0;
+  const ply = getPlyFromFen(cleanedFen);
+
+  const top3UciSet = new Set(evaluatedLines.slice(0, 3).map((l) => l.uci));
+  const consecutiveTop1Streak = input.gameState?.consecutiveTop1Streak ?? 0;
+  const streakCap = Math.max(1, input.config.streakCap ?? 3);
+  const streakBreakerArmed = imperfectionActive && consecutiveTop1Streak >= streakCap;
+
+  const makeFinalOutput = (
+    chosenLine: UciCandidateLine,
+    reason: SelectionReason,
+    weightedCandidates: Array<{ line: UciCandidateLine; weight: number }>,
+    isSafeBlunder = false
+  ): SelectionOutput => {
+    // For missing forced mate-in-4+ into a winning non-mate line, cap displayed CPL at 450
+    const rawDrop =
+      bestMate !== null && bestMate >= 4 && chosenLine.mate === null
+        ? Math.min(450, Math.max(250, 500 - Math.min(250, Math.max(0, chosenLine.moverCp - 140))))
+        : Math.max(0, bestMoverCp - chosenLine.moverCp);
+    const cpl = Math.max(0, rawDrop);
+    return {
+      uci: chosenLine.uci,
+      san: moveByUci.get(chosenLine.uci)!.san,
+      maiaProb: hasRealMaia ? maiaProbByUci.get(chosenLine.uci) ?? 0 : 0,
+      moverCp: chosenLine.moverCp,
+      mate: chosenLine.mate,
+      bestMoverCp,
+      bestMate,
+      cpl,
+      isSafeBlunder,
+      isCriticalPosition,
+      matchedSfTop1: !isSafeBlunder && (chosenLine.uci === bestLine.uci || cpl === 0),
+      matchedSfTop3: top3UciSet.has(chosenLine.uci),
+      reason,
+      topCandidates: buildTopCandidates(weightedCandidates),
+    };
+  };
+
+  // --- Always Take Trivial Forced Mate <= 3 Immediately ---
+  if (hasForcedMateIn3(bestLine)) {
+    return makeFinalOutput(
+      bestLine,
+      'punisher-mate',
+      evaluatedLines.slice(0, 3).map((line, idx) => ({ line, weight: idx === 0 ? 1 : 0.05 }))
+    );
+  }
+
+  // ============================================================================
+  // SAFE BLUNDER SWITCH (Human-Weighted Mode ONLY, Low-Time OFF)
+  // Injects 1–2 realistic, non-game-losing blunders (>= 200 cp) per game while
+  // enforcing strict safety vetoes (no 1-ply Q/R hang, no mate allowed, no hole digging).
+  // ============================================================================
+  const safeBlundersMade = input.gameState?.safeBlundersMade ?? 0;
+  const movesSinceLastBlunder = input.gameState?.movesSinceLastBlunder ?? 8;
+  const armedBlunder = Boolean(input.gameState?.armedBlunder);
+  const blunderBudget = input.config.safeBlunderBudget ?? 1;
+
+  const safeBlunderEligible =
+    input.config.mode === 'human-weighted' &&
+    input.config.safeBlundersEnabled &&
+    !input.config.lowTimeMode &&
+    ((ply >= 20 && movesSinceLastBlunder >= 8 && safeBlundersMade < blunderBudget) || armedBlunder);
+
+  const passesPositionFloor =
+    input.config.bracket === 'under-1000' ? bestMoverCp >= -20 : bestMoverCp >= 50;
+
+  if (safeBlunderEligible && passesPositionFloor) {
+    // Combine Stockfish MultiPV lines + extra `searchmoves`-scored Maia candidates
+    const blunderPoolMap = new Map<string, UciCandidateLine>();
+    for (const l of evaluatedLines) blunderPoolMap.set(l.uci, l);
+    for (const extra of input.extraBlunderLines ?? []) {
+      if (!moveByUci.has(extra.uci)) continue;
+      if (!blunderPoolMap.has(extra.uci)) {
+        blunderPoolMap.set(extra.uci, extra);
+      }
+    }
+    const allBlunderCandidates = Array.from(blunderPoolMap.values()).filter(
+      (line) => line.uci !== bestLine.uci
+    );
+
+    const passesNonNegotiableSafeBlunderVetoes = (line: UciCandidateLine): boolean => {
+      // Never allow forced mate against us
+      if (line.mate !== null && line.mate < 0) return false;
+      if (line.moverCp <= -50000) return false;
+      const moveObj = moveByUci.get(line.uci);
+      if (!moveObj) return false;
+      // Never hang a Queen or Rook cleanly in 1 move or allow 1-ply mate
+      if (allowsCleanQueenOrRookHangIn1Ply(cleanedFen, moveObj)) return false;
+      if (hangsMajorPieceCleanly(cleanedFen, moveObj, Math.max(200, bestMoverCp - line.moverCp))) {
+        return false;
+      }
+      return true;
+    };
+
+    // --- TIER 1: Cushion Blunder (Preferred, Zero Risk of Losing) ---
+    // Eligible whenever bestMoverCp >= +340 (or forced mate >= M4)
+    const isTier1Eligible =
+      (bestMate === null && bestMoverCp >= 340) || (bestMate !== null && bestMate >= 4);
+
+    if (isTier1Eligible) {
+      const filterTier1 = (minMaia: number) =>
+        allBlunderCandidates.filter((line) => {
+          if (!passesNonNegotiableSafeBlunderVetoes(line)) return false;
+          // MUST keep clearly winning (>= +140 cp) and non-losing
+          if (line.moverCp < 140) return false;
+
+          if (bestMate !== null && bestMate >= 4) {
+            // Missing a non-trivial mate-in-4+ into a winning non-mate line
+            if (line.mate !== null && line.mate > 0 && line.mate <= 3) return false;
+          } else {
+            const cpDrop = bestMoverCp - line.moverCp;
+            if (cpDrop < 205 || cpDrop > 450) return false;
+          }
+
+          if (hasRealMaia) {
+            return (maiaProbByUci.get(line.uci) ?? 0) >= minMaia;
+          }
+          const moveObj = moveByUci.get(line.uci)!;
+          return (
+            !moveObj.san.includes('x') ||
+            (moveObj.captured ? PIECE_VALUES[moveObj.captured] >= 100 : true)
+          );
+        });
+
+      const primaryT1 = filterTier1(0.08);
+      const tier1Cands = primaryT1.length > 0 ? primaryT1 : filterTier1(0.04);
+      const tier1Chance = safeBlundersMade === 0 ? 0.68 : 0.48;
+
+      if (tier1Cands.length > 0 && (armedBlunder || rng() < tier1Chance)) {
+        const weightedT1 = tier1Cands.map((line) => ({
+          line,
+          weight: hasRealMaia
+            ? Math.max(0.05, maiaProbByUci.get(line.uci) ?? 0.05)
+            : Math.max(0.1, 1 - Math.abs(bestMoverCp - line.moverCp - 290) / 300),
+        }));
+        const chosen = weightedSample(weightedT1, rng);
+        return makeFinalOutput(
+          chosen.line,
+          'safe-blunder-cushion',
+          [...weightedT1, { line: bestLine, weight: 0.15 }],
+          true
+        );
+      }
+    }
+
+    // --- TIER 2: Recoverable Human Oversight (Equal / Slight-Edge Backup) ---
+    // Only past move 14 (ply >= 28) if safeBlundersMade === 0 (or explicitly armed)
+    const isTier2Eligible =
+      bestMate === null && ((ply >= 28 && safeBlundersMade === 0) || armedBlunder);
+    const tier2PostFloor = input.config.bracket === 'under-1000' ? -140 : -75;
+
+    if (isTier2Eligible) {
+      const filterTier2 = (minMaia: number) =>
+        allBlunderCandidates.filter((line) => {
+          if (!passesNonNegotiableSafeBlunderVetoes(line)) return false;
+          const cpDrop = bestMoverCp - line.moverCp;
+          if (cpDrop < 200 || cpDrop > 285) return false;
+          if (line.moverCp < tier2PostFloor) return false;
+
+          if (hasRealMaia) {
+            return (maiaProbByUci.get(line.uci) ?? 0) >= minMaia;
+          }
+          return line.multipv <= 8;
+        });
+
+      const primaryT2 = filterTier2(0.14);
+      const tier2Cands =
+        primaryT2.length > 0 ? primaryT2 : ply >= 36 ? filterTier2(0.08) : [];
+      const tier2Chance = ply >= 40 ? 0.38 : 0.28;
+
+      if (tier2Cands.length > 0 && (armedBlunder || rng() < tier2Chance)) {
+        const weightedT2 = tier2Cands.map((line) => ({
+          line,
+          weight: hasRealMaia
+            ? Math.max(0.08, maiaProbByUci.get(line.uci) ?? 0.08)
+            : Math.max(0.1, 1 - (bestMoverCp - line.moverCp - 200) / 150),
+        }));
+        const chosen = weightedSample(weightedT2, rng);
+        return makeFinalOutput(
+          chosen.line,
+          'safe-blunder-oversight',
+          [...weightedT2, { line: bestLine, weight: 0.15 }],
+          true
+        );
+      }
+    }
+  }
+
+  // --- Always Take Forced Mate <= 4 Immediately (if not diverted by Safe Blunder Tier 1) ---
+  if (hasForcedMateIn4(bestLine)) {
+    return makeFinalOutput(
+      bestLine,
+      'punisher-mate',
+      evaluatedLines.slice(0, 3).map((line, idx) => ({ line, weight: idx === 0 ? 1 : 0.05 }))
+    );
+  }
+
+  // Post-Safe-Blunder Tightening: once a Safe Blunder has been played this game,
+  // tighten imperfection rates so RyanEngine smoothly converts the win!
+  const postBlunderTighten = safeBlundersMade > 0 ? 0.5 : 1.0;
+
+  // --- Always Punish Cleanly Hanging Enemy Queen/Rook (> 300 cp gap & Maia >= 0.04) Immediately ---
+  const bestMaiaProb = maiaProbByUci.get(bestLine.uci) ?? 0;
+  if (secondLine && topGap > 300 && (!hasRealMaia || bestMaiaProb >= 0.04)) {
+    return makeFinalOutput(
+      bestLine,
+      'punisher-blunder',
+      evaluatedLines.slice(0, 3).map((line, idx) => ({ line, weight: idx === 0 ? 1 : 0.05 }))
+    );
+  }
+
+  // ============================================================================
+  // MECHANIC 1: Advantage Relaxation ("Human Cruise Control" — Zero-Risk Mistakes)
+  // Runs first whenever comfortably ahead (>= cruiseMinBestCp) so winning games
+  // cruise via natural practical human moves while staying >= cruiseFloorCp!
+  // ============================================================================
+  const cruiseMinBestCp = input.config.cruiseMinBestCp ?? 250;
+  const cruiseFloorCp = input.config.cruiseFloorCp ?? 150;
+
+  if (imperfectionActive && bestMoverCp >= cruiseMinBestCp && bestMate === null) {
+    const effectiveCruiseMax = Math.min(
+      HARD_CRUISE_CEILING,
+      Math.max(input.config.maxCpDrop, Math.round(input.config.cruiseDropMax * impScale.cruiseScale))
+    );
+
+    const cruisePool = evaluatedLines.filter((line) => {
+      if (line.uci === bestLine.uci) return true;
+      const moveObj = moveByUci.get(line.uci)!;
+      const cpDrop = bestMoverCp - line.moverCp;
+      if (cpDrop > effectiveCruiseMax) return false;
+      // MUST keep the position clearly winning (>= cruiseFloorCp) and allow no forced mate!
+      if (line.moverCp < cruiseFloorCp) return false;
+      if (allowsMateIn4(line)) return false;
+      if (hangsMajorPieceCleanly(cleanedFen, moveObj, cpDrop)) return false;
+
+      if (hasRealMaia) {
+        return (maiaProbByUci.get(line.uci) ?? 0) >= 0.015;
+      }
+      return true;
+    });
+
+    if (cruisePool.length >= 2) {
+      const temperature = Math.max(0.25, input.config.temperature);
+      // In Human Cruise Control, prefer natural practical Maia moves (safe trades,
+      // king safety, passed pawns) over Stockfish's sharpest computer line!
+      const scored = cruisePool.map((line) => {
+        const moveObj = moveByUci.get(line.uci)!;
+        const cpDrop = Math.max(0, bestMoverCp - line.moverCp);
+        const maiaProb = maiaProbByUci.get(line.uci) ?? 0.025;
+        const practical = cruiseControlPracticalBonus(moveObj);
+        const maiaTerm = hasRealMaia
+          ? 0.58 * Math.log(Math.max(1e-3, maiaProb))
+          : -cpDrop / 180;
+        // Very light Stockfish penalty so safe simpler human lines (#2-#8) get played naturally
+        const sfTerm = hasRealMaia ? -0.06 * (cpDrop / 100) : 0;
+        const blitzTerm = input.config.lowTimeMode ? practicalBlitzBonus(moveObj, bestMoverCp) : 0;
+        // Encourage natural variety among safe #2-#8 winning moves instead of hugging SF #1
+        const top1Dampen = line.uci === bestLine.uci ? -1.15 : 0;
+        const deepSafeLift = !top3UciSet.has(line.uci) && (!hasRealMaia || maiaProb >= 0.015) ? 0.85 : 0;
+
+        return {
+          line,
+          logit: (maiaTerm + sfTerm + practical + blitzTerm + top1Dampen + deepSafeLift) / temperature,
+        };
+      });
+
+      const maxLogit = Math.max(...scored.map((s) => s.logit));
+      const weighted = scored.map((s) => {
+        let weight = Math.exp(s.logit - maxLogit);
+        if (streakBreakerArmed && s.line.uci === bestLine.uci) {
+          weight *= STREAK_BREAKER_TOP1_PENALTY;
+        }
+        return { line: s.line, weight };
+      });
+
+      const chosen = weightedSample(weighted, rng);
+      const chosenCpDrop = bestMoverCp - chosen.line.moverCp;
+      return makeFinalOutput(
+        chosen.line,
+        chosenCpDrop > input.config.maxCpDrop
+          ? 'cruise-control'
+          : input.config.lowTimeMode
+          ? 'low-time-practical'
+          : 'human-weighted',
+        weighted
+      );
+    }
+  }
+
+  // ============================================================================
+  // MECHANIC 2: Imperfect Critical-Position Handling (Break High Critical Streak)
+  // ============================================================================
+  if (imperfectionActive && isCriticalPosition && secondLine) {
+    const criticalMissProb = Math.min(
+      0.6,
+      input.config.criticalMissChance * impScale.probScale * postBlunderTighten
+    );
+
+    // Check Moves #2–#4 for natural human candidates passing the Safety Floor
+    const criticalAlts = evaluatedLines.slice(1, 4).filter((line) => {
+      const moveObj = moveByUci.get(line.uci)!;
+      const cpDrop = bestMoverCp - line.moverCp;
+      if (cpDrop > HARD_MINOR_MISTAKE_CEILING) return false;
+      if (allowsMateIn4(line)) return false;
+      if (hangsMajorPieceCleanly(cleanedFen, moveObj, cpDrop)) return false;
+
+      // Safety Floor: never throw a winning game (>= +220 -> >= +100),
+      // >= +80 when ahead (>= +100), >= -120 when equal, tight <= 75cp drop when already defending (<-30)
+      if (bestMoverCp >= 220 && line.moverCp < 100) return false;
+      if (bestMoverCp >= 100 && line.moverCp < 80) return false;
+      if (bestMoverCp >= -30 && bestMoverCp < 100 && line.moverCp < -120) return false;
+      if (bestMoverCp < -30 && cpDrop > 75) return false;
+
+      // Must be a natural human move (Maia >= 0.06, or solid positional move in SF-Human fallback)
+      if (hasRealMaia) {
+        return (maiaProbByUci.get(line.uci) ?? 0) >= 0.06;
+      }
+      return (
+        !moveObj.san.includes('x') ||
+        (moveObj.captured
+          ? (PIECE_VALUES[moveObj.captured] ?? 100) >= (PIECE_VALUES[moveObj.piece] ?? 100)
+          : true)
+      );
+    });
+
+    if (criticalAlts.length > 0 && rng() < criticalMissProb) {
+      const weightedAlts = criticalAlts.map((line) => ({
+        line,
+        weight: hasRealMaia
+          ? Math.max(0.05, Math.pow(maiaProbByUci.get(line.uci) ?? 0.08, 0.75))
+          : Math.max(0.1, 1 - (bestMoverCp - line.moverCp) / 210),
+      }));
+      const pickedAlt = weightedSample(weightedAlts, rng);
+      return makeFinalOutput(pickedAlt.line, 'critical-imperfection', [
+        ...weightedAlts,
+        { line: bestLine, weight: 0.25 },
+      ]);
+    }
+  }
+
+  // ============================================================================
+  // MECHANIC 3: Budgeted Minor Mistake Injector (Safe 100–maxMinorMistakeCp)
+  // ============================================================================
+  const movesSinceLastMistake = input.gameState?.movesSinceLastMistake ?? 5;
+  const hasImmediateMateThreat =
+    bestMate !== null || evaluatedLines.slice(0, 3).some((l) => allowsMateIn4(l));
+
+  if (
+    imperfectionActive &&
+    ply >= 16 && // Past move 8 (16 half-moves)
+    bestMoverCp >= -20 && // Never inject voluntary 100+cp inaccuracies when already defending a worse position
+    movesSinceLastMistake >= 5 && // Cooldown >= 5 moves so mistakes never chain back-to-back
+    !(input.config.lowTimeMode && hasImmediateMateThreat)
+  ) {
+    const maxAllowedMistakeCp = Math.min(
+      HARD_MINOR_MISTAKE_CEILING,
+      Math.max(105, Math.round(input.config.maxMinorMistakeCp * Math.min(1.1, impScale.cruiseScale)))
+    );
+
+    const mistakeCandidates = evaluatedLines.slice(1, 8).filter((line) => {
+      const moveObj = moveByUci.get(line.uci)!;
+      const cpDrop = bestMoverCp - line.moverCp;
+      if (cpDrop < 100 || cpDrop > maxAllowedMistakeCp) return false;
+      if (allowsMateIn4(line)) return false;
+      if (hangsMajorPieceCleanly(cleanedFen, moveObj, cpDrop)) return false;
+
+      // Never throw a winning game (>= +220) below +100, or >= +200 below +50
+      if (bestMoverCp >= 220 && line.moverCp < 100) return false;
+      if (bestMoverCp >= 200 && line.moverCp < 50) return false;
+      // Never drop an equal/fighting position below -140 cp
+      if (bestMoverCp >= -50 && line.moverCp < -140) return false;
+
+      // Must be a natural human-looking move (Maia >= 0.05 or within Stockfish MultiPV 8)
+      if (hasRealMaia) {
+        return (maiaProbByUci.get(line.uci) ?? 0) >= 0.05;
+      }
+      return line.multipv <= 8;
+    });
+
+    if (mistakeCandidates.length > 0) {
+      let mistakeProb = Math.min(
+        0.32,
+        input.config.minorMistakeChance * impScale.probScale * postBlunderTighten
+      );
+      // Gentle statistical nudge if game is past move 15 with 0 minor mistakes so far
+      if (
+        input.gameState &&
+        input.gameState.engineMovesPlayed >= 10 &&
+        input.gameState.minorMistakesMade === 0
+      ) {
+        mistakeProb = Math.min(0.38, mistakeProb * 1.45);
+      }
+
+      if (rng() < mistakeProb) {
+        const weightedMistakes = mistakeCandidates.map((line) => ({
+          line,
+          weight: hasRealMaia
+            ? Math.max(0.05, Math.pow(maiaProbByUci.get(line.uci) ?? 0.06, 0.75))
+            : Math.max(0.1, 1 - (bestMoverCp - line.moverCp) / 220),
+        }));
+        const picked = weightedSample(weightedMistakes, rng);
+        return makeFinalOutput(picked.line, 'budgeted-mistake', [
+          ...weightedMistakes,
+          { line: bestLine, weight: 0.2 },
+        ]);
+      }
+    }
+  }
+
+  // ============================================================================
+  // BASE STAGE 3: Hard Blunder Veto Safe Pool -> Low-Suspicion Maia Ranking
+  // ============================================================================
   const effectiveMaxCpDrop = Math.min(
     Math.max(5, input.config.maxCpDrop),
     HARD_MAX_CP_DROP_CAP
   );
 
   const safePool = evaluatedLines.filter((line) =>
-    passesHardBlunderVeto(line, bestLine, effectiveMaxCpDrop)
+    passesHardBlunderVeto(
+      cleanedFen,
+      moveByUci.get(line.uci)!,
+      line,
+      bestLine,
+      effectiveMaxCpDrop
+    )
   );
   if (safePool.length === 0) {
     safePool.push(bestLine);
   }
 
-  // Step C: Forced Mate <= 3, Clear Free-Material Punisher (>250 cp), or Single Safe Survivor
-  if (bestMate !== null && bestMate > 0 && bestMate <= 3) {
-    return {
-      uci: bestLine.uci,
-      san: moveByUci.get(bestLine.uci)!.san,
-      maiaProb: maiaProbByUci.get(bestLine.uci) ?? 0,
-      moverCp: bestLine.moverCp,
-      mate: bestLine.mate,
-      bestMoverCp,
-      bestMate,
-      cpl: 0,
-      reason: 'punisher-mate',
-      topCandidates: buildTopCandidates(
-        evaluatedLines.slice(0, 3).map((line, idx) => ({ line, weight: idx === 0 ? 1 : 0.05 }))
-      ),
-    };
-  }
-
-  if (secondLine && bestMoverCp - secondLine.moverCp > 250) {
-    return {
-      uci: bestLine.uci,
-      san: moveByUci.get(bestLine.uci)!.san,
-      maiaProb: maiaProbByUci.get(bestLine.uci) ?? 0,
-      moverCp: bestLine.moverCp,
-      mate: bestLine.mate,
-      bestMoverCp,
-      bestMate,
-      cpl: 0,
-      reason: 'punisher-blunder',
-      topCandidates: buildTopCandidates(
-        evaluatedLines.slice(0, 3).map((line, idx) => ({ line, weight: idx === 0 ? 1 : 0.05 }))
-      ),
-    };
-  }
-
   if (safePool.length === 1) {
-    const onlySafe = safePool[0];
-    return {
-      uci: onlySafe.uci,
-      san: moveByUci.get(onlySafe.uci)!.san,
-      maiaProb: maiaProbByUci.get(onlySafe.uci) ?? 0,
-      moverCp: onlySafe.moverCp,
-      mate: onlySafe.mate,
-      bestMoverCp,
-      bestMate,
-      cpl: Math.max(0, bestMoverCp - onlySafe.moverCp),
-      reason: 'blunder-guard-fallback',
-      topCandidates: buildTopCandidates(
-        evaluatedLines.slice(0, 3).map((line, idx) => ({ line, weight: idx === 0 ? 1 : 0.05 }))
-      ),
-    };
+    return makeFinalOutput(
+      safePool[0],
+      'blunder-guard-fallback',
+      evaluatedLines.slice(0, 3).map((line, idx) => ({ line, weight: idx === 0 ? 1 : 0.05 }))
+    );
   }
 
-  // Step D: 2+ Safe Moves Survived `maxCpDrop` -> Rank/Sample ONLY Inside `safePool`
   const temperature = Math.max(0.15, input.config.temperature);
 
-  // D1: Maia-2 ONNX Unavailable -> Stockfish MultiPV Human-Gap Sampling (STRICTLY inside safePool!)
-  if (input.policy.isFallback || maiaProbByUci.size === 0) {
+  // Maia-2 ONNX Unavailable -> Stockfish MultiPV Human-Gap Sampling (STRICTLY inside safePool!)
+  if (!hasRealMaia) {
+    const hasAltInSafePool = safePool.some((l) => l.uci !== bestLine.uci);
     const scored = safePool.map((line, idx) => {
       const cpDrop = Math.max(0, bestMoverCp - line.moverCp);
       const moveObj = moveByUci.get(line.uci)!;
-      // Gentle human-gap curve: favors safe #1/#2/#3 moves within 15–60 cp of #1
-      // scaled by bracket temperature so lower tiers play naturally varied non-blundering moves
-      const gapPenalty = -(cpDrop / 100) * 1.15;
-      const humanSweetSpot = cpDrop >= 10 && cpDrop <= 60 ? 0.12 * temperature : 0;
+      const gapPenalty = -(cpDrop / 100) * (imperfectionActive ? 0.45 : 1.15);
+      const humanSweetSpot = cpDrop >= 15 && cpDrop <= 75 ? 0.24 * temperature : 0;
       const styleBonus = solidHumanStyleBonus(moveObj);
-      const rankPrior = idx === 0 ? 0.25 : 0;
+      const rankPrior = idx === 0 ? (imperfectionActive ? 0 : 0.25) : 0;
       return {
         line,
         logit: (gapPenalty + humanSweetSpot + styleBonus + rankPrior) / temperature,
@@ -417,70 +1004,106 @@ export function selectMove(input: SelectionInput): SelectionOutput {
     });
 
     const maxLogit = Math.max(...scored.map((s) => s.logit));
-    const weighted = scored.map((s) => ({
-      line: s.line,
-      weight: Math.exp(s.logit - maxLogit),
-    }));
+    const weighted = scored.map((s) => {
+      let weight = Math.exp(s.logit - maxLogit);
+      if (streakBreakerArmed && hasAltInSafePool && s.line.uci === bestLine.uci) {
+        weight *= STREAK_BREAKER_TOP1_PENALTY;
+      }
+      return { line: s.line, weight };
+    });
 
     const chosen = weightedSample(weighted, rng);
-    const cpDrop = Math.max(0, bestMoverCp - chosen.line.moverCp);
-
-    return {
-      uci: chosen.line.uci,
-      san: moveByUci.get(chosen.line.uci)!.san,
-      maiaProb: 0,
-      moverCp: chosen.line.moverCp,
-      mate: chosen.line.mate,
-      bestMoverCp,
-      bestMate,
-      cpl: cpDrop,
-      reason: 'sf-human-fallback',
-      topCandidates: buildTopCandidates(weighted),
-    };
+    return makeFinalOutput(chosen.line, 'sf-human-fallback', weighted);
   }
 
-  // D2: Real Maia-2 ONNX Active -> Human Ranking strictly inside `safePool`
+  // Real Maia-2 ONNX Active -> Low-Suspicion Human Ranking strictly inside `safePool` (MultiPV 8)
   const minP = input.config.minP;
-  const humanSafeMoves = safePool.filter((line) => (maiaProbByUci.get(line.uci) ?? 0) >= minP);
-  // If none of the safe Stockfish moves met `minP`, STILL stay inside `safePool`!
+  // A near-equal second or third choice shouldn't need four times the
+  // policy probability of a weaker fourth choice. Keep the strict slider
+  // when imperfections are off or defending a worse position.
+  const defendingUnderPressure = bestMoverCp <= -50 || (safeBlundersMade > 0 && bestMoverCp < 120);
+  const humanSafeMoves = safePool.filter((line) => {
+    const p = maiaProbByUci.get(line.uci) ?? 0;
+    if (p >= minP) return true;
+    if (!imperfectionActive || p < 0.015) return false;
+    return !top3UciSet.has(line.uci) ||
+      (!defendingUnderPressure && line.uci !== bestLine.uci && bestMoverCp - line.moverCp <= 34);
+  });
   const rankingPool = humanSafeMoves.length > 0 ? humanSafeMoves : safePool;
+  const hasSafeMaiaAlt = rankingPool.some((l) => l.uci !== bestLine.uci);
+  const hasCloseSafeAlt = rankingPool.some(
+    (l) => l.uci !== bestLine.uci && bestMoverCp - l.moverCp <= 34
+  );
 
-  const sfPenaltyScale = input.config.lowTimeMode ? 0.65 : 0.95;
+  // Context-aware Stockfish sensitivity inside the ALREADY-VERIFIED safePool:
+  // - Ahead (>= +100): explore natural #2-#8 freely (sfPenaltyScale 0.08)
+  // - Equal / slight edge (-50..+100): pick freely among near-equal #2-#8 moves (<= 34cp)
+  //   so Top-1 <= 39% and Top-3 <= 68% at minimal Elo cost!
+  // - Defending under pressure (<= -50): tighten focus so strong 2000+ opponents don't grind down
+  const sfPenaltyScale = imperfectionActive
+    ? input.config.lowTimeMode
+      ? 0.25
+      : bestMoverCp >= 100
+      ? 0.08
+      : defendingUnderPressure
+      ? 0.72
+      : 0.36
+    : input.config.lowTimeMode
+    ? 0.65
+    : 0.95;
+
+  const maiaPower = imperfectionActive ? (defendingUnderPressure ? 0.78 : 0.58) : 1.0;
+
   const scored = rankingPool.map((line) => {
     const maiaProb = maiaProbByUci.get(line.uci) ?? 0.005;
-    const maiaTerm = Math.log(Math.max(1e-4, maiaProb));
-    const cpDiffPawns = (line.moverCp - bestMoverCp) / 100; // <= 0
+    const maiaTerm = maiaPower * Math.log(Math.max(1e-4, maiaProb));
+    const cpDrop = Math.max(0, bestMoverCp - line.moverCp);
+    const cpDiffPawns = -cpDrop / 100; // <= 0
     const sfTerm = sfPenaltyScale * cpDiffPawns;
     const blitzTerm = input.config.lowTimeMode
       ? practicalBlitzBonus(moveByUci.get(line.uci)!, bestMoverCp)
       : 0;
+    // De-bias SF #1 whenever a near-equal safe alternative (<= 34cp) exists and we are not losing
+    const top1Dampen =
+      imperfectionActive &&
+      !defendingUnderPressure &&
+      line.uci === bestLine.uci &&
+      (hasCloseSafeAlt || (hasSafeMaiaAlt && bestMoverCp >= 100))
+        ? -1.20
+        : 0;
+    // Strong diversity uplift for near-equal safe #4-#8 moves (zero-cost Top-3 reduction!)
+    const deepSafeLift =
+      imperfectionActive &&
+      !defendingUnderPressure &&
+      !top3UciSet.has(line.uci) &&
+      maiaProb >= 0.015
+        ? cpDrop <= 34
+          ? 0.92
+          : bestMoverCp >= 100
+          ? 0.50
+          : 0
+        : 0;
 
     return {
       line,
-      logit: (maiaTerm + sfTerm + blitzTerm) / temperature,
+      logit: (maiaTerm + sfTerm + blitzTerm + top1Dampen + deepSafeLift) / temperature,
     };
   });
 
   const maxLogit = Math.max(...scored.map((s) => s.logit));
-  const weighted = scored.map((s) => ({
-    line: s.line,
-    weight: Math.exp(s.logit - maxLogit),
-  }));
+  const weighted = scored.map((s) => {
+    let weight = Math.exp(s.logit - maxLogit);
+    // Consecutive #1-Move Streak Breaker: 0.25x penalty on SF #1 when safe #2-#8 Maia candidate exists
+    if (streakBreakerArmed && hasSafeMaiaAlt && s.line.uci === bestLine.uci) {
+      weight *= STREAK_BREAKER_TOP1_PENALTY;
+    }
+    return { line: s.line, weight };
+  });
 
   const chosen = weightedSample(weighted, rng);
-  const chosenLine = chosen.line;
-  const cpl = Math.max(0, bestMoverCp - chosenLine.moverCp);
-
-  return {
-    uci: chosenLine.uci,
-    san: moveByUci.get(chosenLine.uci)!.san,
-    maiaProb: maiaProbByUci.get(chosenLine.uci) ?? 0,
-    moverCp: chosenLine.moverCp,
-    mate: chosenLine.mate,
-    bestMoverCp,
-    bestMate,
-    cpl,
-    reason: input.config.lowTimeMode ? 'low-time-practical' : 'human-weighted',
-    topCandidates: buildTopCandidates(weighted),
-  };
+  return makeFinalOutput(
+    chosen.line,
+    input.config.lowTimeMode ? 'low-time-practical' : 'human-weighted',
+    weighted
+  );
 }

@@ -1,13 +1,19 @@
-// The browser extension can only publish from loopback. A paired phone can
-// subscribe to positions and request the latest published version tag.
+// Cross-platform local WebSocket relay:
+// - Windows PC Host (`start_host`): Strictly read-only Zero-Automation LAN relay.
+//   The PC browser extension publishes board positions from loopback; paired devices
+//   can subscribe to positions and request the latest release tag. NEVER forwards clicks/moves.
+// - On-Device Phone Sync (`start_phone_relay`): Binds strictly 127.0.0.1:8765 on the phone
+//   so Android extension-capable browsers (Firefox/Kiwi/Mises) sync directly with zero PC,
+//   and optionally relays validated `play_move` / `cancel_move` commands ONLY when Phone Auto-Move
+//   is explicitly armed by the user.
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use std::{net::Ipv4Addr, path::PathBuf, time::Duration};
+use std::{net::Ipv4Addr, time::Duration};
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{watch, Mutex},
+    sync::{broadcast, watch, Mutex},
     task::JoinSet,
-    time::{timeout, Instant},
+    time::timeout,
 };
 use tokio_tungstenite::{
     accept_hdr_async_with_config,
@@ -24,6 +30,7 @@ const PORT: u16 = 8765;
 #[derive(Default)]
 pub struct Host(Mutex<Option<tokio::task::JoinHandle<()>>>);
 
+#[cfg(windows)]
 #[tauri::command]
 pub fn interfaces() -> Vec<(String, Ipv4Addr)> {
     if_addrs::get_if_addrs()
@@ -40,8 +47,10 @@ pub fn interfaces() -> Vec<(String, Ipv4Addr)> {
 
 // Use the PC's signed-in GitHub CLI. No credential or arbitrary command
 // arguments cross the socket. Coalesce concurrent checks and cap retries.
+#[cfg(windows)]
 #[tauri::command]
 pub async fn latest_version() -> Result<String, String> {
+    use tokio::time::Instant;
     static LAST: Mutex<Option<(Instant, Result<String, String>)>> = Mutex::const_new(None);
     let mut cached = LAST.lock().await;
     if let Some((at, result)) = &*cached {
@@ -54,7 +63,9 @@ pub async fn latest_version() -> Result<String, String> {
     result
 }
 
+#[cfg(windows)]
 async fn query_github() -> Result<String, String> {
+    use std::path::PathBuf;
     let gh = std::env::var_os("ProgramFiles")
         .map(PathBuf::from)
         .unwrap_or_default()
@@ -89,6 +100,7 @@ async fn query_github() -> Result<String, String> {
     Ok(tag)
 }
 
+#[cfg(windows)]
 #[tauri::command]
 pub async fn start_host(
     host: tauri::State<'_, Host>,
@@ -114,8 +126,31 @@ pub async fn start_host(
         url = Some(format!("ws://{addr}:{PORT}{path}"));
         listeners.push((listener, Some(path)));
     }
-    *task = Some(tokio::spawn(serve(listeners)));
+    // PC Host is ALWAYS strictly read-only (`allow_phone_auto_move = false`)
+    *task = Some(tokio::spawn(serve(listeners, false)));
     Ok(url)
+}
+
+/// Start on-device localhost relay (`127.0.0.1:8765`) for Phone Extension Sync.
+/// Never binds external LAN interfaces; allows Phone Mobile Browser Bridge commands
+/// (`play_move` / `cancel_move`) strictly over loopback when armed.
+#[tauri::command]
+pub async fn start_phone_relay(host: tauri::State<'_, Host>) -> Result<String, String> {
+    let mut task = host.0.lock().await;
+    if let Some(existing) = task.take() {
+        existing.abort();
+        let _ = existing.await;
+    }
+    let local = TcpListener::bind((Ipv4Addr::LOCALHOST, PORT))
+        .await
+        .map_err(|_| "Port 8765 is busy on this device. Stop any existing relay first.")?;
+    *task = Some(tokio::spawn(serve(vec![(local, None)], true)));
+    Ok(format!("ws://127.0.0.1:{PORT}"))
+}
+
+#[tauri::command]
+pub async fn stop_phone_relay(host: tauri::State<'_, Host>) -> Result<(), String> {
+    stop_host(host).await
 }
 
 #[tauri::command]
@@ -128,12 +163,15 @@ pub async fn stop_host(host: tauri::State<'_, Host>) -> Result<(), String> {
 }
 
 type Board = watch::Sender<Option<String>>;
+type MoveCmdTx = broadcast::Sender<String>;
 
-async fn serve(listeners: Vec<(TcpListener, Option<String>)>) {
+async fn serve(listeners: Vec<(TcpListener, Option<String>)>, allow_phone_auto_move: bool) {
     let (board, _) = watch::channel(None);
+    let (move_tx, _) = broadcast::channel::<String>(16);
     let mut tasks = JoinSet::new();
     for (listener, path) in listeners {
         let board = board.clone();
+        let move_tx = move_tx.clone();
         tasks.spawn(async move {
             let mut clients = JoinSet::new();
             loop {
@@ -142,7 +180,13 @@ async fn serve(listeners: Vec<(TcpListener, Option<String>)>) {
                     socket = listener.accept() => {
                         let Ok((socket, _)) = socket else { break };
                         if clients.len() < 16 {
-                            clients.spawn(client(socket, path.clone(), board.clone()));
+                            clients.spawn(client(
+                                socket,
+                                path.clone(),
+                                board.clone(),
+                                move_tx.clone(),
+                                allow_phone_auto_move,
+                            ));
                         }
                     }
                 }
@@ -152,7 +196,7 @@ async fn serve(listeners: Vec<(TcpListener, Option<String>)>) {
     while tasks.join_next().await.is_some() {}
 }
 
-fn clean_board(msg: &Value) -> Option<String> {
+fn clean_board(msg: &Value, source_tag: &str) -> Option<String> {
     if msg["type"] != "board_state" {
         return None;
     }
@@ -164,10 +208,65 @@ fn clean_board(msg: &Value) -> Option<String> {
     let side = msg["orientation"]
         .as_str()
         .filter(|s| matches!(*s, "white" | "black"));
-    Some(json!({"type":"board_state","fen":fen,"orientation":side,"source":"pc"}).to_string())
+    Some(
+        json!({
+            "type": "board_state",
+            "fen": fen,
+            "orientation": side,
+            "source": source_tag
+        })
+        .to_string(),
+    )
 }
 
-async fn client(stream: TcpStream, path: Option<String>, board: Board) {
+fn is_valid_uci(uci: &str) -> bool {
+    let b = uci.as_bytes();
+    if b.len() != 4 && b.len() != 5 {
+        return false;
+    }
+    let file_ok = |c: u8| (b'a'..=b'h').contains(&c);
+    let rank_ok = |c: u8| (b'1'..=b'8').contains(&c);
+    if !file_ok(b[0]) || !rank_ok(b[1]) || !file_ok(b[2]) || !rank_ok(b[3]) {
+        return false;
+    }
+    if b.len() == 5 {
+        return matches!(b[4], b'q' | b'r' | b'b' | b'n');
+    }
+    true
+}
+
+fn clean_phone_move_command(msg: &Value) -> Option<String> {
+    match msg["type"].as_str()? {
+        "play_move" => {
+            let uci = msg["uci"].as_str()?.trim().to_lowercase();
+            if !is_valid_uci(&uci) {
+                return None;
+            }
+            let delay_ms = msg["delayMs"].as_u64().unwrap_or(900).min(15_000);
+            let fen = msg["fen"].as_str().map(|s| s.trim()).filter(|s| s.len() <= 128);
+            Some(
+                json!({
+                    "type": "play_move",
+                    "uci": uci,
+                    "delayMs": delay_ms,
+                    "fen": fen,
+                    "mode": "phone-auto-move"
+                })
+                .to_string(),
+            )
+        }
+        "cancel_move" => Some(json!({ "type": "cancel_move" }).to_string()),
+        _ => None,
+    }
+}
+
+async fn client(
+    stream: TcpStream,
+    path: Option<String>,
+    board: Board,
+    move_tx: MoveCmdTx,
+    allow_phone_auto_move: bool,
+) {
     let local = path.is_none();
     let config = WebSocketConfig::default()
         .max_message_size(Some(4096))
@@ -181,7 +280,8 @@ async fn client(stream: TcpStream, path: Option<String>, board: Board) {
                 Some(o) => {
                     local
                         && (o.starts_with("chrome-extension://")
-                            || o.starts_with("moz-extension://"))
+                            || o.starts_with("moz-extension://")
+                            || o.starts_with("extension://"))
                 }
             };
             if !allowed || req.uri().path() != path.as_deref().unwrap_or("/") {
@@ -203,21 +303,44 @@ async fn client(stream: TcpStream, path: Option<String>, board: Board) {
     if hello["type"] != "hello" {
         return;
     }
+
+    let source_tag = if allow_phone_auto_move { "phone" } else { "pc" };
+
     if local && hello["role"] == "observer" {
-        while let Some(Ok(frame)) = ws.next().await {
-            if frame.is_close() {
-                break;
-            }
-            if let Message::Text(raw) = frame {
-                if let Ok(msg) = serde_json::from_str::<Value>(&raw) {
-                    if let Some(payload) = clean_board(&msg) {
-                        board.send_if_modified(|current| {
-                            if current.as_ref() == Some(&payload) {
-                                return false;
+        let mut move_rx = move_tx.subscribe();
+        loop {
+            tokio::select! {
+                cmd = move_rx.recv(), if allow_phone_auto_move => {
+                    match cmd {
+                        Ok(payload) => {
+                            if !matches!(
+                                timeout(Duration::from_secs(5), ws.send(Message::text(payload))).await,
+                                Ok(Ok(()))
+                            ) {
+                                break;
                             }
-                            *current = Some(payload);
-                            true
-                        });
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+                frame = ws.next() => {
+                    match frame {
+                        Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                        Some(Ok(Message::Text(raw))) => {
+                            if let Ok(msg) = serde_json::from_str::<Value>(&raw) {
+                                if let Some(payload) = clean_board(&msg, source_tag) {
+                                    board.send_if_modified(|current| {
+                                        if current.as_ref() == Some(&payload) {
+                                            return false;
+                                        }
+                                        *current = Some(payload);
+                                        true
+                                    });
+                                }
+                            }
+                        }
+                        _ => (),
                     }
                 }
             }
@@ -225,8 +348,10 @@ async fn client(stream: TcpStream, path: Option<String>, board: Board) {
     } else if hello["role"] == "companion" {
         let mut rx = board.subscribe();
         rx.mark_changed();
+        #[cfg(windows)]
         let mut update = JoinSet::new();
         loop {
+            #[cfg(windows)]
             let outgoing = tokio::select! {
                 changed = rx.changed() => {
                     if changed.is_err() { break; }
@@ -237,6 +362,12 @@ async fn client(stream: TcpStream, path: Option<String>, board: Board) {
                         Some(Ok(Message::Text(raw))) => {
                             if update.is_empty() && raw == r#"{"type":"check_update"}"# {
                                 update.spawn(latest_version());
+                            } else if allow_phone_auto_move && local {
+                                if let Ok(msg) = serde_json::from_str::<Value>(&raw) {
+                                    if let Some(cmd) = clean_phone_move_command(&msg) {
+                                        let _ = move_tx.send(cmd);
+                                    }
+                                }
                             }
                         },
                         Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
@@ -249,6 +380,31 @@ async fn client(stream: TcpStream, path: Option<String>, board: Board) {
                     Some(json!({"type":"release","tag":tag}).to_string())
                 }
             };
+
+            #[cfg(not(windows))]
+            let outgoing = tokio::select! {
+                changed = rx.changed() => {
+                    if changed.is_err() { break; }
+                    rx.borrow_and_update().clone()
+                },
+                frame = ws.next() => {
+                    match frame {
+                        Some(Ok(Message::Text(raw))) => {
+                            if allow_phone_auto_move && local {
+                                if let Ok(msg) = serde_json::from_str::<Value>(&raw) {
+                                    if let Some(cmd) = clean_phone_move_command(&msg) {
+                                        let _ = move_tx.send(cmd);
+                                    }
+                                }
+                            }
+                        },
+                        Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                        _ => (),
+                    }
+                    None
+                }
+            };
+
             if let Some(payload) = outgoing {
                 if !matches!(
                     timeout(Duration::from_secs(5), ws.send(Message::text(payload))).await,
@@ -267,12 +423,12 @@ mod tests {
     use tokio_tungstenite::connect_async;
 
     #[tokio::test]
-    async fn local_observer_and_paired_phone() {
+    async fn local_observer_and_paired_phone_readonly_pc() {
         let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let remote = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let pc = format!("ws://{}", local.local_addr().unwrap());
         let phone = format!("ws://{}", remote.local_addr().unwrap());
-        let task = tokio::spawn(serve(vec![(local, None), (remote, Some("/pair".into()))]));
+        let task = tokio::spawn(serve(vec![(local, None), (remote, Some("/pair".into()))], false));
         assert!(connect_async(&phone).await.is_err());
         let (mut publisher, _) = connect_async(&pc).await.unwrap();
         publisher
@@ -282,7 +438,12 @@ mod tests {
         let (mut desktop, _) = connect_async(&pc).await.unwrap();
         let hello = Message::text(r#"{"type":"hello","role":"companion"}"#);
         desktop.send(hello.clone()).await.unwrap();
-        publisher.send(Message::text(r#"{"type":"board_state","fen":"4k3/8/8/8/8/8/8/4K3 w - - 0 1","orientation":"white"}"#)).await.unwrap();
+        publisher
+            .send(Message::text(
+                r#"{"type":"board_state","fen":"4k3/8/8/8/8/8/8/4K3 w - - 0 1","orientation":"white"}"#,
+            ))
+            .await
+            .unwrap();
         let first = timeout(Duration::from_secs(2), desktop.next())
             .await
             .unwrap()
@@ -299,23 +460,50 @@ mod tests {
                 .unwrap(),
             first
         );
-        paired
-            .send(Message::text(
-                r#"{"type":"board_state","fen":"3k4/8/8/8/8/8/8/4K3 w - - 0 1"}"#,
-            ))
+        // Zero-Automation check: play_move on PC relay must NEVER be forwarded to observer!
+        desktop
+            .send(Message::text(r#"{"type":"play_move","uci":"e2e4","delayMs":500}"#))
             .await
             .unwrap();
-        assert!(timeout(Duration::from_millis(150), desktop.next())
+        assert!(timeout(Duration::from_millis(150), publisher.next())
             .await
             .is_err());
         task.abort();
     }
 
     #[tokio::test]
-    #[ignore = "Requires GitHub CLI with private repo access"]
-    async fn signed_in_update_check() {
-        let tag = latest_version().await.unwrap();
-        println!("GitHub latest release: {tag}");
-        assert!(tag.starts_with('v'));
+    async fn phone_localhost_relay_forwards_valid_play_move() {
+        let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", local.local_addr().unwrap());
+        let task = tokio::spawn(serve(vec![(local, None)], true));
+
+        let (mut observer, _) = connect_async(&url).await.unwrap();
+        observer
+            .send(Message::text(r#"{"type":"hello","role":"observer"}"#))
+            .await
+            .unwrap();
+        let (mut companion, _) = connect_async(&url).await.unwrap();
+        companion
+            .send(Message::text(r#"{"type":"hello","role":"companion"}"#))
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        companion
+            .send(Message::text(
+                r#"{"type":"play_move","uci":"e2e4","delayMs":1200}"#,
+            ))
+            .await
+            .unwrap();
+        let relayed = timeout(Duration::from_secs(2), observer.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let text = relayed.to_text().unwrap();
+        assert!(text.contains(r#""type":"play_move""#));
+        assert!(text.contains(r#""uci":"e2e4""#));
+        assert!(text.contains(r#""mode":"phone-auto-move""#));
+        task.abort();
     }
 }

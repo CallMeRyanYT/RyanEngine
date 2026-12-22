@@ -7,6 +7,7 @@ interface EvalBarProps {
   /** White-perspective forced mate in N (positive = White mates, negative = Black mates) */
   evalWhiteMate: number | null;
   orientation: Color;
+  result?: Color | 'draw';
 }
 
 function computeWhiteFillPercent(cp: number, mate: number | null): number {
@@ -23,19 +24,20 @@ function formatEvalLabel(cp: number, mate: number | null): string {
     return `M${Math.abs(mate)}`;
   }
   const pawns = Math.abs(cp) / 100;
-  if (pawns >= 10) return pawns.toFixed(0);
-  return pawns.toFixed(1);
+  const value = pawns >= 10 ? pawns.toFixed(0) : pawns.toFixed(1);
+  return Number(value) === 0 ? '0.0' : (cp > 0 ? '+' : '−') + value;
 }
 
 export const EvalBar: React.FC<EvalBarProps> = ({
   evalWhiteCp,
   evalWhiteMate,
   orientation,
+  result,
 }) => {
-  const whitePct = computeWhiteFillPercent(evalWhiteCp, evalWhiteMate);
-  const label = formatEvalLabel(evalWhiteCp, evalWhiteMate);
-  const whiteAdvantage =
-    evalWhiteMate !== null ? evalWhiteMate > 0 : evalWhiteCp >= 0;
+  const whitePct = result === 'w' ? 100 : result === 'b' ? 0 : result === 'draw' ? 50
+    : computeWhiteFillPercent(evalWhiteCp, evalWhiteMate);
+  const label = result === 'draw' ? '½' : result ? '#' : formatEvalLabel(evalWhiteCp, evalWhiteMate);
+  const whiteAdvantage = whitePct >= 50;
 
   // When White is at bottom, White bar grows from bottom; when Black is at bottom, from top
   const isWhiteBottom = orientation === 'w';
@@ -50,7 +52,8 @@ export const EvalBar: React.FC<EvalBarProps> = ({
       aria-valuemin={0}
       aria-valuemax={100}
       title={
-        evalWhiteMate !== null
+        result === 'draw' ? 'Draw' : result ? (result === 'w' ? 'White wins' : 'Black wins')
+        : evalWhiteMate !== null
           ? `Mate in ${Math.abs(evalWhiteMate)} for ${evalWhiteMate > 0 ? 'White' : 'Black'}`
           : `Eval: ${evalWhiteCp >= 0 ? '+' : ''}${(evalWhiteCp / 100).toFixed(2)}`
       }
@@ -58,12 +61,11 @@ export const EvalBar: React.FC<EvalBarProps> = ({
       <div
         className="eval-bar__white-fill"
         style={{
-          height: `${whitePct}%`,
-          top: isWhiteBottom ? 'auto' : 0,
-          bottom: isWhiteBottom ? 0 : 'auto',
+          transform: 'scaleY(' + whitePct / 100 + ')',
+          transformOrigin: isWhiteBottom ? 'bottom' : 'top',
         }}
       />
-      <span
+      <span key={label}
         className={`eval-bar__label ${labelAtBottom ? 'is-bottom' : 'is-top'} ${
           whiteAdvantage ? 'is-on-light' : 'is-on-dark'
         }`}

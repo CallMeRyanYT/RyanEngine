@@ -1,10 +1,12 @@
 export type Color = 'w' | 'b';
 
-export type EloBracketId = 'under-1000' | '1000-1400' | '1400-1700' | '1700-2000+';
+export type EloBracketId = 'under-1000' | '1000-plus';
 
 export type EngineMode = 'human-weighted' | 'pure-maia' | 'max-stockfish';
 
 export type OpeningPersona = 'solid' | 'aggressive';
+
+export type HumanImperfectionLevel = 'off' | 'subtle' | 'natural' | 'relaxed';
 
 export interface EloPreset {
   id: EloBracketId;
@@ -16,18 +18,62 @@ export interface EloPreset {
   minP: number;
   maxCpDrop: number;
   temperature: number;
+  /** Max consecutive non-forced SF #1 moves before applying 0.25x streak-breaker penalty */
+  streakCap: number;
+  /** Probability of choosing natural #2/#3 human move in a critical position (50-165cp gap) */
+  criticalMissChance: number;
+  /** Probability of injecting a safe budgeted minor mistake (100-maxMinorMistakeCp) after cooldown */
+  minorMistakeChance: number;
+  /** Hard ceiling for budgeted minor mistakes (<= 175 cp) */
+  maxMinorMistakeCp: number;
+  /** Max cpDrop allowed during Advantage Relaxation ("Human Cruise Control") */
+  cruiseDropMax: number;
+  /** Minimum bestMoverCp required to enter Human Cruise Control (+220 or +250) */
+  cruiseMinBestCp: number;
+  /** Minimum candidateMoverCp floor preserved during Human Cruise Control (+120 or +150) */
+  cruiseFloorCp: number;
 }
+
+export type SafeBlunderBudget = 1 | 2;
 
 export interface EngineConfig {
   bracket: EloBracketId;
   mode: EngineMode;
   persona: OpeningPersona;
   lowTimeMode: boolean;
+  imperfectionLevel: HumanImperfectionLevel;
+  /** Toggleable Safe Blunder Switch (Human-Weighted mode ONLY; OFF by default) */
+  safeBlundersEnabled: boolean;
+  /** Max intentional non-game-losing blunders per game (1 or 2) */
+  safeBlunderBudget: SafeBlunderBudget;
   selfElo: number;
   oppoElo: number;
   minP: number;
   maxCpDrop: number;
   temperature: number;
+  streakCap: number;
+  criticalMissChance: number;
+  minorMistakeChance: number;
+  maxMinorMistakeCp: number;
+  cruiseDropMax: number;
+  cruiseMinBestCp: number;
+  cruiseFloorCp: number;
+}
+
+export interface GameImperfectionState {
+  minorMistakesMade: number;
+  movesSinceLastMistake: number;
+  consecutiveTop1Streak: number;
+  safeBlundersMade: number;
+  movesSinceLastBlunder: number;
+  armedBlunder: boolean;
+  engineMovesPlayed: number;
+  totalCpl: number;
+  avgCPL: number;
+  criticalPositionsSeen: number;
+  criticalTopHits: number;
+  sfTop1Matches: number;
+  sfTop3Matches: number;
 }
 
 export interface PolicyMove {
@@ -130,6 +176,11 @@ export type SelectionReason =
   | 'punisher-mate'
   | 'punisher-blunder'
   | 'human-weighted'
+  | 'cruise-control'
+  | 'critical-imperfection'
+  | 'budgeted-mistake'
+  | 'safe-blunder-cushion'
+  | 'safe-blunder-oversight'
   | 'low-time-practical'
   | 'sf-human-fallback'
   | 'blunder-guard-fallback'
@@ -164,8 +215,20 @@ export interface EngineSuggestion {
   evalWhiteCp: number;
   /** White-perspective mate ONLY for UI Eval Bar (positive = White mates, negative = Black mates) */
   evalWhiteMate: number | null;
+  /** Post-move chosen-candidate evaluation from White's perspective (for Telemetry / Safe Blunder badge) */
+  postMoveWhiteCp: number;
+  /** Post-move chosen-candidate mate from White's perspective */
+  postMoveWhiteMate: number | null;
   /** Strictly non-negative side-to-move centipawn loss (bestMoverCp - chosenMoverCp) */
   cpl: number;
+  /** True when this move was an intentional Safe Blunder injection */
+  isSafeBlunder: boolean;
+  /** True when Stockfish Move #1 was 50-165cp better than Move #2 (non-forced critical position) */
+  isCriticalPosition: boolean;
+  /** True when the chosen move matched Stockfish's #1 move (cpl === 0) */
+  matchedSfTop1: boolean;
+  /** True when the chosen move was inside Stockfish's Top 3 MultiPV moves */
+  matchedSfTop3: boolean;
   maiaProb: number;
   maiaIsFallback: boolean;
   reason: SelectionReason;
@@ -195,7 +258,13 @@ export interface TelemetryEntry {
   maiaProb: number | null;
   evalWhiteCp: number | null;
   evalWhiteMate: number | null;
+  postMoveWhiteCp?: number | null;
+  postMoveWhiteMate?: number | null;
   cpl: number | null;
+  isSafeBlunder?: boolean;
+  isCriticalPosition?: boolean;
+  matchedSfTop1?: boolean;
+  matchedSfTop3?: boolean;
   topCandidates: CandidateSummary[];
   simulatedThinkMs: number | null;
   reason: SelectionReason | null;

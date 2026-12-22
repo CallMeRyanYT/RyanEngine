@@ -31,12 +31,12 @@ export function UpdatesPanel({ connected, viaRelay }: {
     }
   }
 
-  return <section className="panel-card">
+  return <form className="panel-card" onSubmit={e => { e.preventDefault(); if (!busy) void check(); }}>
     <div className="panel-card__head">
       <h3>Updates</h3><span className="status-chip">v{installedVersion}</span>
     </div>
     <div className="button-row">
-      <button type="button" className="btn-primary flex-1" onClick={check} disabled={busy}>
+      <button type="submit" className="btn-primary flex-1" disabled={busy}>
         <RefreshCw size={14} /> {busy ? 'Checking…' : 'Check for updates'}
       </button>
       <button type="button" className="btn-secondary" onClick={() => void openReleases().catch(() => {
@@ -51,8 +51,9 @@ export function UpdatesPanel({ connected, viaRelay }: {
     <details className="field-hint">
       <summary>Check directly with a GitHub token</summary>
       <p>Use read-only Contents access to RyanEngine. Sent to GitHub for this check only.</p>
-      <input type="password" autoComplete="off" value={token} aria-label="One-time GitHub token"
+      <input hidden readOnly type="text" autoComplete="username" value="GitHub" aria-label="Token provider" />
+      <input type="password" autoComplete="one-time-code" value={token} aria-label="One-time GitHub token"
         className="text-input" placeholder="Token for one check" onChange={e => setToken(e.target.value)} />
     </details>
-  </section>;
+  </form>;
 }

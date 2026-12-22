@@ -35,7 +35,8 @@ export const ChessPieceSvg: React.FC<PieceProps> = React.memo(({ code, className
     <svg
       viewBox="0 0 45 45"
       className={className}
-      style={{ opacity, pointerEvents: 'none', userSelect: 'none' }}
+      opacity={opacity}
+      style={{ pointerEvents: 'none', userSelect: 'none' }}
       aria-hidden="true"
     >
       {kind === 'P' && (

@@ -3,20 +3,24 @@ import { Chess, type PieceSymbol, type Square } from 'chess.js';
 import {
   AlertTriangle,
   HelpCircle,
-  RefreshCw,
+  FlipVertical2,
+  Maximize2,
+  PictureInPicture2,
   RotateCcw,
   Settings,
+  ShieldAlert,
   Undo2,
   Zap,
   CheckCircle2,
 } from 'lucide-react';
 import {
   applyPresetToConfig,
-  BRACKET_ORDER,
   createDefaultEngineConfig,
   ELO_PRESETS,
   getPlyFromFen,
   getTurnFromFen,
+  normalizeBracketId,
+  placementOnlyFromFen,
   RyanEngineController,
   sanitizeFenForMaia,
   STARTING_FEN,
@@ -34,6 +38,22 @@ import {
 import { RelayClient, type RelayConnectionState } from './services/relayClient';
 import { invoke } from '@tauri-apps/api/core';
 import {
+  cancelAccessibilityMove,
+  checkOverlayPermission,
+  enterFloatingMode,
+  executeAccessibilityMove,
+  exitFloatingMode,
+  isAndroidApp,
+  requestOverlayPermission,
+  startPhoneRelay,
+  stopPhoneRelay,
+  subscribeNativeOverlayEvents,
+  updateFloatingState,
+  type FloatingOverlayPayload,
+  type MobileAutoMoveMethod,
+  type SyncHubMode,
+} from './services/nativeBridge';
+import {
   previewReply,
   positionRandom,
   processRelayBoardUpdate,
@@ -41,6 +61,7 @@ import {
   type RelayBoardMessage,
 } from './services/syncStateMachine';
 import { EvalBar } from './components/EvalBar';
+import { MoveHistory, PlayerRow } from './components/GameDetails';
 import { ChessBoard, type BoardMoveInput, type BoardTheme } from './components/ChessBoard';
 import { SuggestionPill } from './components/SuggestionPill';
 import { SettingsDrawer } from './components/SettingsDrawer';
@@ -51,6 +72,8 @@ import type { PieceCode } from './components/ChessPieces';
 const TUTORIAL_SEEN_KEY = 'ryanengine_tutorial_seen_v1';
 const RELAY_URL_STORAGE_KEY = 'ryanengine_relay_url_v1';
 const BOARD_THEME_STORAGE_KEY = 'ryanengine_board_theme_v1';
+const ELO_MODE_STORAGE_KEY = 'ryanengine_elo_mode_v1';
+const SAFE_BLUNDERS_STORAGE_KEY = 'ryanengine_safe_blunders_v1';
 const KINGS_ONLY_FEN = '4k3/8/8/8/8/8/8/4K3 w - - 0 1';
 
 function createEntryId(): string {
@@ -65,10 +88,24 @@ export const App: React.FC = () => {
   const [myColor, setMyColor] = useState<Color>('w');
   const [boardOrientation, setBoardOrientation] = useState<Color>('w');
 
-  // Engine configuration & suggestion state
-  const [config, setConfig] = useState<EngineConfig>(() =>
-    createDefaultEngineConfig('1000-1400')
-  );
+  // Engine configuration & suggestion state (persisted 2-mode toggle + Safe Blunder switch)
+  const [config, setConfig] = useState<EngineConfig>(() => {
+    try {
+      const saved = localStorage.getItem(ELO_MODE_STORAGE_KEY);
+      const base = createDefaultEngineConfig(normalizeBracketId(saved));
+      const rawBlunder = localStorage.getItem(SAFE_BLUNDERS_STORAGE_KEY);
+      if (rawBlunder) {
+        const parsed = JSON.parse(rawBlunder) as { enabled?: boolean; budget?: number };
+        base.safeBlundersEnabled = Boolean(parsed.enabled);
+        base.safeBlunderBudget = parsed.budget === 2 ? 2 : 1;
+      }
+      return base;
+    } catch {
+      return createDefaultEngineConfig('1000-plus');
+    }
+  });
+  const [safeBlundersMade, setSafeBlundersMade] = useState(0);
+  const [armedBlunder, setArmedBlunder] = useState(false);
   const [suggestion, setSuggestion] = useState<EngineSuggestion | null>(null);
   const [thinking, setThinking] = useState(false);
   const [evalWhiteCp, setEvalWhiteCp] = useState<number>(15);
@@ -79,10 +116,14 @@ export const App: React.FC = () => {
   const [smartOneTap, setSmartOneTap] = useState<boolean>(true);
   const [autoQueen, setAutoQueen] = useState<boolean>(true);
   const [autoApplyMyMove, setAutoApplyMyMove] = useState<boolean>(false);
+  const [fastAnimations, setFastAnimations] = useState(() => {
+    try { return localStorage.getItem('ryanengine_fast') === 'true'; } catch { return false; }
+  });
+  const fast = config.lowTimeMode || fastAnimations;
   const [boardTheme, setBoardTheme] = useState<BoardTheme>(() => {
     try {
       const saved = localStorage.getItem(BOARD_THEME_STORAGE_KEY);
-      return saved === 'slate-dark' ? 'slate-dark' : 'chesscom-green';
+      return saved === 'slate-dark' || saved === 'tournament-wood' ? saved : 'chesscom-green';
     } catch {
       return 'chesscom-green';
     }
@@ -101,6 +142,18 @@ export const App: React.FC = () => {
   const [editMode, setEditMode] = useState(false);
   const [editBrush, setEditBrush] = useState<PieceCode | 'clear'>('wQ');
 
+  // Unified Connection & Auto-Move Hub state (Standalone / PC Sync / Phone Sync)
+  const [syncMode, setSyncMode] = useState<SyncHubMode>('standalone');
+  const [phoneRelayRunning, setPhoneRelayRunning] = useState(false);
+  const [mobileAutoMoveEnabled, setMobileAutoMoveEnabled] = useState(false);
+  const [mobileAutoMoveMethod, setMobileAutoMoveMethod] =
+    useState<MobileAutoMoveMethod>('browser-bridge');
+  const [calibrationTick, setCalibrationTick] = useState(0);
+
+  // Floating Window Mode state (Android native overlay / Windows Always-on-Top mini-widget)
+  const [floatingActive, setFloatingActive] = useState(false);
+  const [overlayPrompt, setOverlayPrompt] = useState<string | null>(null);
+
   // Zero-Touch LAN PC Sync state
   const [relayUrl, setRelayUrl] = useState<string>(() => {
     try {
@@ -113,6 +166,8 @@ export const App: React.FC = () => {
   const [relayDetail, setRelayDetail] = useState<string | undefined>(undefined);
   const [host, setHost] = useState<{ url: string | null } | null>(null);
   const [receivedBoard, setReceivedBoard] = useState(false);
+  const [gameId, setGameId] = useState(0);
+  const ignoredPlacement = useRef<string | null>(null);
   const [autoPreview, setAutoPreview] = useState(() => {
     try { return localStorage.getItem('ryan.preview') === '1'; } catch { return false; }
   });
@@ -158,6 +213,10 @@ export const App: React.FC = () => {
   const relayStatusRef = useRef(relayStatus);
   const editModeRef = useRef(editMode);
   const autoApplyRef = useRef(autoApplyMyMove);
+  const smartTapRef = useRef(smartOneTap);
+  const syncModeRef = useRef(syncMode);
+  const mobileAutoMoveRef = useRef({ enabled: mobileAutoMoveEnabled, method: mobileAutoMoveMethod });
+  const lastDispatchedAutoMoveKeyRef = useRef<string>('');
   const searchSeqRef = useRef(0);
   const autoApplyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -170,10 +229,15 @@ export const App: React.FC = () => {
   relayStatusRef.current = relayStatus;
   editModeRef.current = editMode;
   autoApplyRef.current = autoApplyMyMove;
+  smartTapRef.current = smartOneTap;
+  syncModeRef.current = syncMode;
+  mobileAutoMoveRef.current = { enabled: mobileAutoMoveEnabled, method: mobileAutoMoveMethod };
 
   const syncActive = relayStatus !== 'disconnected';
   const isLiveSynced = relayStatus === 'connected' && receivedBoard;
   const waitingForBoard = syncActive && !isLiveSynced;
+  const autoMoveArmed = syncMode === 'phone-sync' && mobileAutoMoveEnabled;
+  const desktopFloatMode = floatingActive && !isAndroidApp();
   const currentTurn = getTurnFromFen(fen);
   const isMyTurn = currentTurn === myColor;
   const preview = useMemo(() => (
@@ -191,21 +255,22 @@ export const App: React.FC = () => {
     return () => clearTimeout(timer);
   }, [autoPreview, isLiveSynced, suggestion, thinking]);
 
-  const gameOverLabel = useMemo(() => {
-    try {
-      const c = new Chess(sanitizeFenForMaia(fen));
-      if (!c.isGameOver()) return null;
-      if (c.isCheckmate()) {
-        return c.turn() === 'w' ? 'Checkmate · Black wins' : 'Checkmate · White wins';
-      }
-      if (c.isStalemate()) return 'Draw · Stalemate';
-      if (c.isThreefoldRepetition()) return 'Draw · Repetition';
-      if (c.isInsufficientMaterial()) return 'Draw · Insufficient Material';
-      return 'Draw';
-    } catch {
-      return null;
-    }
-  }, [fen]);
+  const { gameOverLabel, winner, inCheck } = useMemo(() => {
+    const board = new Chess(sanitizeFenForMaia(fen));
+    const winner: Color | undefined = board.isCheckmate()
+      ? board.turn() === 'w' ? 'b' : 'w' : undefined;
+    // FEN alone has no repetition counter. Compare piece placement, turn,
+    // castling and legal en-passant rights across committed positions.
+    const signature = (position: string) => position.split(' ', 4).join(' ');
+    const current = signature(fen);
+    const repeated = fenHistory.filter(position => signature(position) === current).length >= 3;
+    const gameOverLabel = winner ? `Checkmate · ${winner === 'w' ? 'White' : 'Black'} wins`
+      : board.isStalemate() ? 'Draw · Stalemate'
+      : board.isInsufficientMaterial() ? 'Draw · Insufficient material'
+      : repeated ? 'Draw · Threefold repetition'
+      : board.isDraw() ? 'Draw' : null;
+    return { gameOverLabel, winner, inCheck: board.inCheck() };
+  }, [fen, fenHistory]);
 
   // Clear pending Standalone auto-apply timeout helper
   const clearAutoApplyTimer = useCallback(() => {
@@ -223,7 +288,6 @@ export const App: React.FC = () => {
       matchedSuggestion?: EngineSuggestion | null
     ) => {
       if (relayStatusRef.current !== 'disconnected') return false;
-      clearAutoApplyTimer();
       let chess: Chess;
       try {
         chess = new Chess(sanitizeFenForMaia(fenRef.current));
@@ -236,24 +300,36 @@ export const App: React.FC = () => {
       const side = chess.turn();
       const moveNumber = Math.floor(plyBefore / 2) + 1;
 
-      const applied = chess.move({
-        from: moveInput.from,
-        to: moveInput.to,
-        promotion: moveInput.promotion,
-      });
-      if (!applied) return false;
+      let applied;
+      try {
+        applied = chess.move(moveInput);
+      } catch {
+        // A duplicate or delayed native event can target a previous position.
+        return false;
+      }
+      clearAutoApplyTimer();
+      searchSeqRef.current++;
+      fenRef.current = chess.fen();
+      lastMoveRef.current = { from: applied.from, to: applied.to };
 
       const uci = applied.from + applied.to + (applied.promotion ?? '');
-      const fenAfter = chess.fen();
+      const fenAfter = fenRef.current;
       const activeSug =
-        matchedSuggestion ??
+        (matchedSuggestion?.fen === fenBefore ? matchedSuggestion : null) ??
         (suggestionRef.current && suggestionRef.current.uci === uci
           ? suggestionRef.current
           : null);
 
+      suggestionRef.current = null;
       engineRef.current?.cancelActiveSearch();
       setSuggestion(null);
       setThinking(false);
+      if (activeSug) {
+        setEvalWhiteCp(activeSug.postMoveWhiteCp);
+        setEvalWhiteMate(activeSug.postMoveWhiteMate);
+      } else {
+        setEvalWhiteMate(null);
+      }
       setFen(fenAfter);
       setFenHistory((prev) => [...prev, fenAfter]);
       setLastMove({ from: applied.from, to: applied.to });
@@ -271,7 +347,13 @@ export const App: React.FC = () => {
         maiaProb: activeSug ? activeSug.maiaProb : null,
         evalWhiteCp: activeSug ? activeSug.evalWhiteCp : evaluationRef.current.evalWhiteCp,
         evalWhiteMate: activeSug ? activeSug.evalWhiteMate : evaluationRef.current.evalWhiteMate,
+        postMoveWhiteCp: activeSug ? activeSug.postMoveWhiteCp : null,
+        postMoveWhiteMate: activeSug ? activeSug.postMoveWhiteMate : null,
         cpl: activeSug ? activeSug.cpl : null,
+        isSafeBlunder: activeSug ? activeSug.isSafeBlunder : false,
+        isCriticalPosition: activeSug ? activeSug.isCriticalPosition : false,
+        matchedSfTop1: activeSug ? activeSug.matchedSfTop1 : undefined,
+        matchedSfTop3: activeSug ? activeSug.matchedSfTop3 : undefined,
         topCandidates: activeSug ? activeSug.topCandidates : [],
         simulatedThinkMs: activeSug ? activeSug.timing.targetMs : null,
         reason: activeSug ? activeSug.reason : null,
@@ -332,6 +414,9 @@ export const App: React.FC = () => {
         setSuggestion(result);
         setEvalWhiteCp(result.evalWhiteCp);
         setEvalWhiteMate(result.evalWhiteMate);
+        const gs = controller.getGameImperfectionState();
+        setSafeBlundersMade(gs.safeBlundersMade);
+        setArmedBlunder(gs.armedBlunder);
 
         // Standalone Opponent-Only Tap Mode fallback (NEVER runs during Live PC Sync!)
         if (
@@ -466,6 +551,9 @@ export const App: React.FC = () => {
       if (relayStatusRef.current !== 'connected') return;
       // Skip partial DOM frames during captures and promotion.
       try { sanitizeFenForMaia(msg.fen.replace(' ? ', ' w ')); } catch { return; }
+      // A reconnect may replay the finished game before the next board arrives.
+      if (ignoredPlacement.current === placementOnlyFromFen(msg.fen)) return;
+      ignoredPlacement.current = null;
       setReceivedBoard(true);
       const transition = processRelayBoardUpdate(
         {
@@ -491,6 +579,9 @@ export const App: React.FC = () => {
         suggestionRef.current = null;
         searchSeqRef.current += 1;
         engineRef.current?.cancelActiveSearch();
+        // Cancel any pending Phone Sync auto-move immediately on board change/deviation
+        relayRef.current?.sendCancelMove();
+        void cancelAccessibilityMove();
         setSuggestion(null);
         setThinking(false);
       }
@@ -501,7 +592,10 @@ export const App: React.FC = () => {
       }
 
       if (transition.shouldResetGame) {
+        lastMoveRef.current = null;
         engineRef.current?.resetGame();
+        setSafeBlundersMade(0);
+        setArmedBlunder(false);
         setFen(transition.nextFen);
         setFenHistory([transition.nextFen]);
         setLastMove(null);
@@ -540,7 +634,13 @@ export const App: React.FC = () => {
             maiaProb: followedSug ? followedSug.maiaProb : null,
             evalWhiteCp: followedSug ? followedSug.evalWhiteCp : null,
             evalWhiteMate: followedSug ? followedSug.evalWhiteMate : null,
+            postMoveWhiteCp: followedSug ? followedSug.postMoveWhiteCp : null,
+            postMoveWhiteMate: followedSug ? followedSug.postMoveWhiteMate : null,
             cpl: followedSug ? followedSug.cpl : null,
+            isSafeBlunder: followedSug ? followedSug.isSafeBlunder : false,
+            isCriticalPosition: followedSug ? followedSug.isCriticalPosition : false,
+            matchedSfTop1: followedSug ? followedSug.matchedSfTop1 : undefined,
+            matchedSfTop3: followedSug ? followedSug.matchedSfTop3 : undefined,
             topCandidates: followedSug ? followedSug.topCandidates : [],
             simulatedThinkMs: followedSug ? followedSug.timing.targetMs : null,
             reason: followedSug ? followedSug.reason : null,
@@ -551,7 +651,8 @@ export const App: React.FC = () => {
         const finalMove = transition.appliedMoves[transition.appliedMoves.length - 1];
         setFen(transition.nextFen);
         setFenHistory((prev) => [...prev, ...newFens]);
-        setLastMove({ from: finalMove.from, to: finalMove.to });
+        lastMoveRef.current = { from: finalMove.from, to: finalMove.to };
+        setLastMove(lastMoveRef.current);
         setTelemetry((prev) => [...prev, ...newEntries]);
 
         if (transition.userDeviated) {
@@ -566,6 +667,13 @@ export const App: React.FC = () => {
       }
 
       if (transition.kind === 'fen-reset') {
+        engineRef.current?.resetGame();
+        setTelemetry([]);
+        setSafeBlundersMade(0);
+        setArmedBlunder(false);
+        setEvalWhiteCp(0);
+        setEvalWhiteMate(null);
+        lastMoveRef.current = null;
         setFen(transition.nextFen);
         setFenHistory([transition.nextFen]);
         setLastMove(null);
@@ -584,6 +692,7 @@ export const App: React.FC = () => {
           setEditMode(false);
         }
         if (status !== 'connected') setReceivedBoard(false);
+        if (status === 'disconnected') ignoredPlacement.current = null;
         setRelayStatus(status);
         setRelayDetail(status === 'connected' ? undefined : detail);
       },
@@ -598,15 +707,10 @@ export const App: React.FC = () => {
 
   // 3. Recompute suggestion whenever board FEN, config, side, editMode, or worker readiness updates
   useEffect(() => {
-    if (editMode || waitingForBoard) {
+    clearAutoApplyTimer();
+    if (editMode || waitingForBoard || getTurnFromFen(fen) !== myColor || gameOverLabel) {
       searchSeqRef.current++;
       engineRef.current?.cancelActiveSearch();
-      setSuggestion(null);
-      setThinking(false);
-      return;
-    }
-
-    if (getTurnFromFen(fen) !== myColor) {
       setSuggestion(null);
       setThinking(false);
       return;
@@ -620,11 +724,194 @@ export const App: React.FC = () => {
     myColor,
     editMode,
     waitingForBoard,
+    gameOverLabel,
+    clearAutoApplyTimer,
     syncActive,
+    gameId,
     workerHealth.maiaReady,
     workerHealth.stockfishReady,
     runEngineSuggestion,
   ]);
+
+  // 4. Phone Sync Optional Mobile Auto-Move Dispatch (Phone Mode ONLY — OFF by default)
+  useEffect(() => {
+    if (
+      syncMode !== 'phone-sync' ||
+      !mobileAutoMoveEnabled ||
+      !isLiveSynced ||
+      !suggestion ||
+      thinking ||
+      editMode ||
+      !isMyTurn
+    ) {
+      return;
+    }
+
+    const moveKey = `${suggestion.fen}|${suggestion.uci}`;
+    if (lastDispatchedAutoMoveKeyRef.current === moveKey) return;
+    lastDispatchedAutoMoveKeyRef.current = moveKey;
+
+    const delayMs = suggestion.timing.targetMs;
+    if (mobileAutoMoveMethod === 'browser-bridge') {
+      relayRef.current?.sendAutoMove(suggestion.uci, delayMs, suggestion.fen);
+    } else if (mobileAutoMoveMethod === 'accessibility-tapper') {
+      void executeAccessibilityMove(suggestion.from, suggestion.to, boardOrientation, delayMs).catch(() => {
+        setMobileAutoMoveEnabled(false);
+        setOverlayPrompt('Android input is unavailable. Automatic moves paused.');
+      });
+    }
+  }, [
+    syncMode,
+    mobileAutoMoveEnabled,
+    mobileAutoMoveMethod,
+    isLiveSynced,
+    suggestion,
+    thinking,
+    editMode,
+    isMyTurn,
+    boardOrientation,
+  ]);
+
+  // Build live Floating Overlay payload synced to Android native FloatingWindowService
+  const floatingPayload = useMemo<FloatingOverlayPayload>(() => {
+    const statusText = gameOverLabel
+      ? gameOverLabel
+      : waitingForBoard
+      ? 'Waiting for board...'
+      : isMyTurn
+      ? 'Ready'
+      : 'Opponent turn';
+    return {
+      fen: preview ?? fen,
+      orientation: boardOrientation,
+      boardTheme, fast, gameOver: Boolean(gameOverLabel),
+      myColor,
+      evalWhiteCp,
+      evalWhiteMate,
+      bestMoveSan: suggestion?.san ?? '',
+      bestMoveFrom: syncActive ? null : suggestion?.from ?? null,
+      bestMoveTo: syncActive ? null : suggestion?.to ?? null,
+      replyFrom: syncActive ? null : suggestion?.expectedReply?.from ?? null,
+      replyTo: syncActive ? null : suggestion?.expectedReply?.to ?? null,
+      lastMoveFrom: (preview ? suggestion?.from : lastMove?.from) ?? null,
+      lastMoveTo: (preview ? suggestion?.to : lastMove?.to) ?? null,
+      maiaPct: suggestion && !suggestion.maiaIsFallback ? Math.round(suggestion.maiaProb * 100) : null,
+      paceMs: suggestion?.timing.targetMs ?? 0,
+      thinking,
+      lowTimeMode: config.lowTimeMode,
+      bracket: config.bracket,
+      syncActive,
+      autoMoveArmed,
+      safeBlundersEnabled: config.safeBlundersEnabled && config.mode === 'human-weighted',
+      safeBlundersMade,
+      safeBlunderBudget: config.safeBlunderBudget,
+      armedBlunder,
+      statusText,
+    };
+  }, [
+    preview,
+    fen,
+    boardOrientation,
+    boardTheme, fast,
+    myColor,
+    evalWhiteCp,
+    evalWhiteMate,
+    suggestion,
+    lastMove,
+    thinking,
+    config.lowTimeMode,
+    config.bracket,
+    config.mode,
+    config.safeBlundersEnabled,
+    config.safeBlunderBudget,
+    syncActive,
+    autoMoveArmed,
+    safeBlundersMade,
+    armedBlunder,
+    gameOverLabel,
+    waitingForBoard,
+    isMyTurn,
+  ]);
+
+  // Push live state updates to Android native FloatingWindowService without restarting workers
+  useEffect(() => {
+    if (!floatingActive || !isAndroidApp()) return;
+    void updateFloatingState(floatingPayload).catch(() => undefined);
+  }, [floatingActive, floatingPayload]);
+
+  // Listen for interactive events coming back from Android native FloatingWindowService
+  useEffect(() => {
+    return subscribeNativeOverlayEvents((ev) => {
+      if (ev.type === 'toggle_low_time') {
+        setConfig((prev) => ({ ...prev, lowTimeMode: !prev.lowTimeMode }));
+      } else if (ev.type === 'toggle_bracket') {
+        setConfig((prev) => {
+          const next: EloBracketId = prev.bracket === 'under-1000' ? '1000-plus' : 'under-1000';
+          try {
+            localStorage.setItem(ELO_MODE_STORAGE_KEY, next);
+          } catch {
+            // ignore
+          }
+          return applyPresetToConfig(prev, next);
+        });
+      } else if (ev.type === 'toggle_arm_blunder') {
+        const nextArmed = !engineRef.current?.isArmedBlunder();
+        engineRef.current?.setArmedBlunder(nextArmed);
+        setArmedBlunder(nextArmed);
+      } else if (ev.type === 'toggle_auto_move_kill') {
+        setMobileAutoMoveEnabled(false);
+        relayRef.current?.sendCancelMove();
+        void cancelAccessibilityMove();
+      } else if (ev.type === 'expand_app' || ev.type === 'close_float') {
+        setFloatingActive(false);
+      } else if (ev.type === 'calibration_saved') {
+        setCalibrationTick((t) => t + 1);
+        setDeviationBanner('Board calibrated for Accessibility Tapper');
+        setTimeout(() => setDeviationBanner(null), 2600);
+      } else if (ev.type === 'tap_move') {
+        if (relayStatusRef.current !== 'disconnected') return;
+        const turn = getTurnFromFen(fenRef.current);
+        const src: TelemetryEntry['source'] = turn === myColorRef.current ? 'user' : 'opponent';
+        try {
+          const c = new Chess(sanitizeFenForMaia(fenRef.current));
+          if (!ev.from) {
+            if (!smartTapRef.current) return;
+            // Smart One-Tap Move from floating mini-board
+            const matching = c.moves({ verbose: true }).filter((m) => m.to === ev.to);
+            const uniqueFroms = new Set(matching.map((m) => m.from));
+            if (uniqueFroms.size === 1) {
+              const first = matching[0];
+              commitLocalMove(
+                {
+                  from: first.from as Square,
+                  to: first.to as Square,
+                  promotion: first.promotion ? 'q' : undefined,
+                },
+                src
+              );
+            }
+          } else {
+            const matching = c
+              .moves({ verbose: true })
+              .filter((m) => m.from === ev.from && m.to === ev.to);
+            if (matching.length > 0) {
+              const first = matching[0];
+              commitLocalMove(
+                {
+                  from: first.from as Square,
+                  to: first.to as Square,
+                  promotion: first.promotion ? 'q' : undefined,
+                },
+                src
+              );
+            }
+          }
+        } catch {
+          // ignore illegal tap
+        }
+      }
+    });
+  }, [commitLocalMove]);
 
   // --- UI Action Handlers ---
   const handleToggleMyColor = () => {
@@ -643,28 +930,117 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleCycleBracket = () => {
-    const idx = BRACKET_ORDER.indexOf(config.bracket);
-    const nextBracket: EloBracketId = BRACKET_ORDER[(idx + 1) % BRACKET_ORDER.length];
+  const handleToggleEloMode = () => {
+    const nextBracket: EloBracketId =
+      config.bracket === 'under-1000' ? '1000-plus' : 'under-1000';
+    try {
+      localStorage.setItem(ELO_MODE_STORAGE_KEY, nextBracket);
+    } catch {
+      // ignore
+    }
     setConfig((prev) => applyPresetToConfig(prev, nextBracket));
   };
 
-  const handleUndo = () => {
+  const handleToggleArmBlunder = () => {
+    const nextArmed = !armedBlunder;
+    engineRef.current?.setArmedBlunder(nextArmed);
+    setArmedBlunder(nextArmed);
+  };
+
+  const handleKillAutoMove = () => {
+    setMobileAutoMoveEnabled(false);
+    relayRef.current?.sendCancelMove();
+    void cancelAccessibilityMove();
+  };
+
+  const [floatBusy, setFloatBusy] = useState(false);
+  const handleToggleFloat = async () => {
+    if (floatBusy) return;
+    setFloatBusy(true);
+    try {
+      await changeFloatingMode();
+    } catch (error) {
+      setOverlayPrompt('Floating window unavailable. ' + String(error));
+    } finally {
+      setFloatBusy(false);
+    }
+  };
+
+  const changeFloatingMode = async () => {
+    if (floatingActive) {
+      await exitFloatingMode();
+      setFloatingActive(false);
+      setOverlayPrompt(null);
+      return;
+    }
+
+    if (isAndroidApp()) {
+      const allowed = await checkOverlayPermission().catch(() => false);
+      if (!allowed) {
+        setOverlayPrompt(
+          'Allow "Display over other apps" for RyanEngine in Android settings, then tap Float again.'
+        );
+        await requestOverlayPermission().catch(() => undefined);
+        return;
+      }
+    }
+
+    setOverlayPrompt(null);
+    const started = await enterFloatingMode(floatingPayload);
+    if (!started) throw new Error("Could not open the overlay.");
+    setFloatingActive(true);
+  };
+
+  const resetPosition = (history: string[], entries: TelemetryEntry[]) => {
     clearAutoApplyTimer();
-    if (fenHistory.length <= 1) return;
-    engineRef.current?.cancelActiveSearch();
-    const nextHistory = fenHistory.slice(0, -1);
-    const restoredFen = nextHistory[nextHistory.length - 1];
-    setFenHistory(nextHistory);
-    setFen(restoredFen);
-    setLastMove(null);
+    searchSeqRef.current++;
+    engineRef.current?.resetGame(entries);
+    setSafeBlundersMade(engineRef.current?.getGameImperfectionState().safeBlundersMade ?? 0);
+    setArmedBlunder(false);
+    const previous = entries.at(-1);
+    const restored = history[history.length - 1];
+    const move = previous && previous.fenAfter === restored
+      ? { from: previous.uci.slice(0, 2), to: previous.uci.slice(2, 4) } : null;
+    fenRef.current = restored;
+    lastMoveRef.current = move;
+    suggestionRef.current = null;
+    setThinking(false);
+    if (restored === fen) setGameId(id => id + 1);
+    setFenHistory(history);
+    setFen(restored);
+    setLastMove(move);
     setSuggestion(null);
-    setTelemetry((prev) => prev.slice(0, -1));
+    setEvalWhiteCp(previous?.postMoveWhiteCp ?? previous?.evalWhiteCp ?? 0);
+    setEvalWhiteMate(previous?.postMoveWhiteMate ?? null);
+    setTelemetry(entries);
+  };
+
+  const handleUndo = () => {
+    if (syncActive || fenHistory.length <= 1) return;
+    resetPosition(fenHistory.slice(0, -1), telemetry.slice(0, -1));
   };
 
   const handleNewGame = () => {
     clearAutoApplyTimer();
+    searchSeqRef.current++;
+    lastDispatchedAutoMoveKeyRef.current = '';
+    relayRef.current?.sendCancelMove();
+    void cancelAccessibilityMove();
     engineRef.current?.resetGame();
+    setSafeBlundersMade(0);
+    setArmedBlunder(false);
+    if (syncActive) {
+      if (!ignoredPlacement.current && fenRef.current !== STARTING_FEN) {
+        ignoredPlacement.current = placementOnlyFromFen(fenRef.current);
+      }
+      if (ignoredPlacement.current) setReceivedBoard(false);
+    }
+    fenRef.current = STARTING_FEN;
+    suggestionRef.current = null;
+    lastMoveRef.current = null;
+    setShownReply(null);
+    setGameId(id => id + 1);
+    setEditMode(false);
     setFen(STARTING_FEN);
     setFenHistory([STARTING_FEN]);
     setLastMove(null);
@@ -686,7 +1062,7 @@ export const App: React.FC = () => {
   };
 
   const handleApplySuggestionPill = () => {
-    if (!suggestion || syncActive) return;
+    if (!suggestion || syncActive || suggestion.fen !== fenRef.current) return;
     commitLocalMove(
       {
         from: suggestion.from as Square,
@@ -699,12 +1075,7 @@ export const App: React.FC = () => {
   };
 
   const handleSetCustomFen = (nextFen: string) => {
-    clearAutoApplyTimer();
-    engineRef.current?.cancelActiveSearch();
-    setFen(nextFen);
-    setFenHistory([nextFen]);
-    setLastMove(null);
-    setSuggestion(null);
+    if (!syncActive) resetPosition([nextFen], []);
   };
 
   const handleEditSquare = (sq: Square) => {
@@ -746,6 +1117,8 @@ export const App: React.FC = () => {
   };
 
   const handleRelayConnect = (url: string) => {
+    setSyncMode('pc-sync');
+    setMobileAutoMoveEnabled(false);
     setRelayUrl(url);
     try {
       // Pairing paths are single-session secrets.
@@ -760,6 +1133,69 @@ export const App: React.FC = () => {
     relayRef.current?.connect(url);
   };
 
+  const handleDisconnectAllSync = async () => {
+    setMobileAutoMoveEnabled(false);
+    relayRef.current?.sendCancelMove();
+    void cancelAccessibilityMove();
+    if (host) {
+      await invoke('stop_host').catch(() => undefined);
+      setHost(null);
+    }
+    if (phoneRelayRunning) {
+      await stopPhoneRelay().catch(() => undefined);
+      setPhoneRelayRunning(false);
+    }
+    relayRef.current?.disconnect();
+  };
+
+  const handleSyncModeChange = async (nextMode: SyncHubMode) => {
+    if (nextMode === syncMode) return;
+    await handleDisconnectAllSync();
+    setSyncMode(nextMode);
+  };
+
+  const handleStartPhoneRelay = async () => {
+    setSyncMode('phone-sync');
+    if (host) {
+      await invoke('stop_host').catch(() => undefined);
+      setHost(null);
+    }
+    const localUrl = await startPhoneRelay();
+    setPhoneRelayRunning(true);
+    relayRef.current?.connect(localUrl);
+  };
+
+  const handleConfigChange = (next: EngineConfig) => {
+    if (next.bracket !== config.bracket) {
+      try {
+        localStorage.setItem(ELO_MODE_STORAGE_KEY, next.bracket);
+      } catch {
+        // ignore
+      }
+    }
+    if (
+      next.safeBlundersEnabled !== config.safeBlundersEnabled ||
+      next.safeBlunderBudget !== config.safeBlunderBudget
+    ) {
+      try {
+        localStorage.setItem(
+          SAFE_BLUNDERS_STORAGE_KEY,
+          JSON.stringify({
+            enabled: next.safeBlundersEnabled,
+            budget: next.safeBlunderBudget,
+          })
+        );
+      } catch {
+        // ignore
+      }
+      if (!next.safeBlundersEnabled) {
+        engineRef.current?.setArmedBlunder(false);
+        setArmedBlunder(false);
+      }
+    }
+    setConfig(next);
+  };
+
   const handleLoadLocalOnnxFile = (file: File) => {
     const worker = maiaWorkerRef.current;
     if (!worker) return;
@@ -769,8 +1205,16 @@ export const App: React.FC = () => {
       maiaModelName: `Loading ${file.name}...`,
       maiaWarning: undefined,
     }));
-    setCustomMaia(true);
-    void worker.loadLocalModelFile(file);
+    void worker.loadLocalModelFile(file).then(() => {
+      if (maiaWorkerRef.current === worker) setCustomMaia(true);
+    }).catch(error => {
+      if (maiaWorkerRef.current !== worker) return;
+      setWorkerHealth(prev => ({
+        ...prev, maiaReady: worker.isReady(), maiaModelName: worker.name,
+        maiaIsFallback: worker.isFallback, maiaWarning: worker.warning,
+      }));
+      setOverlayPrompt('Could not load ' + file.name + '. ' + String(error));
+    });
   };
 
   const handleBoardThemeChange = (theme: BoardTheme) => {
@@ -792,13 +1236,23 @@ export const App: React.FC = () => {
   };
 
   const activePreset = ELO_PRESETS[config.bracket];
+  const currentMoves = useMemo(() =>
+    fenHistory.length > 1 ? telemetry.slice(1 - fenHistory.length) : [],
+    [telemetry, fenHistory.length]
+  );
+  const player = (side: Color) => (
+    <PlayerRow side={side} mine={myColor === side} winner={winner}
+      active={currentTurn === side && !gameOverLabel && !waitingForBoard && !editMode}
+      inCheck={inCheck}
+      lastMove={currentMoves.slice(-2).find(move => move.side === side)?.san} />
+  );
 
   return (
-    <div className="app-shell">
+    <div className="app-shell" data-fast={fast} data-float-mode={desktopFloatMode ? 'true' : 'false'}>
       {/* ==================== TOP BAR (CLEAN & ZERO CLUTTER) ==================== */}
       <header className="top-bar">
         <div className="top-bar__brand">
-          <div className="brand-mark" aria-hidden="true">♞</div>
+          <img className="brand-mark" src="/favicon.svg" alt="" />
           <div className="brand-titles">
             <h1 className="brand-name">RyanEngine</h1>
             <div className="status-badges">
@@ -806,10 +1260,18 @@ export const App: React.FC = () => {
                 type="button"
                 className={`sync-pill is-${relayStatus}`}
                 onClick={() => setSettingsOpen(true)}
-                title="Open PC LAN Sync settings"
+                title="Open Connection & Auto-Move Hub"
               >
                 <span className="sync-dot" />
-                <span>{isLiveSynced ? 'Synced' : waitingForBoard ? 'Waiting' : 'Standalone'}</span>
+                <span>
+                  {isLiveSynced
+                    ? syncMode === 'phone-sync'
+                      ? 'Phone Sync'
+                      : 'PC Sync'
+                    : waitingForBoard
+                    ? 'Waiting'
+                    : 'Standalone'}
+                </span>
               </button>
               <button
                 type="button"
@@ -831,8 +1293,8 @@ export const App: React.FC = () => {
                   {!workerHealth.maiaReady
                     ? 'Maia...'
                     : workerHealth.maiaIsFallback
-                    ? 'Maia Missing · SF-Human'
-                    : 'Maia ON'}
+                    ? 'Fallback'
+                    : customMaia ? 'Custom' : maiaVariant === 'rapid' ? 'Rapid' : 'Maia'}
                 </span>
               </button>
             </div>
@@ -840,25 +1302,79 @@ export const App: React.FC = () => {
         </div>
 
         <div className="top-bar__actions">
+          {config.safeBlundersEnabled && config.mode === 'human-weighted' && (
+            <button
+              type="button"
+              className={`top-chip top-chip--blunder ${armedBlunder ? 'is-armed' : ''}`}
+              onClick={handleToggleArmBlunder}
+              title={
+                armedBlunder
+                  ? 'Safe Blunder Armed — fires at next safe opportunity (tap to disarm)'
+                  : 'Safe Blunders ON — tap to arm next safe blunder immediately'
+              }
+              aria-pressed={armedBlunder}
+            >
+              <span>
+                {armedBlunder
+                  ? `Armed ${safeBlundersMade}/${config.safeBlunderBudget}`
+                  : `Blunders ${safeBlundersMade}/${config.safeBlunderBudget}`}
+              </span>
+            </button>
+          )}
+
+          {autoMoveArmed && (
+            <button
+              type="button"
+              className="top-chip top-chip--kill"
+              onClick={handleKillAutoMove}
+              title="Tap to pause Mobile Auto-Move immediately"
+            >
+              <ShieldAlert size={14} />
+              <span>Auto ON</span>
+            </button>
+          )}
+
           <button
             type="button"
-            className="top-chip"
-            onClick={handleToggleMyColor}
-            title="Switch your side (White / Black)"
+            className={`top-chip top-chip--float ${floatingActive ? 'is-active' : ''}`}
+            onClick={() => void handleToggleFloat()}
+            title={
+              floatingActive
+                ? 'Exit Floating Window Mode'
+                : isAndroidApp()
+                ? 'Open draggable Floating Chess Overlay'
+                : 'Pin Always-on-Top Corner Mini-Widget'
+            }
+            aria-label={floatingActive ? 'Restore' : 'Float'}
+            disabled={floatBusy}
+            aria-pressed={floatingActive}
           >
-            <span className={`color-swatch ${myColor === 'w' ? 'is-white' : 'is-black'}`} />
-            <span>{myColor === 'w' ? 'White' : 'Black'}</span>
+            {desktopFloatMode ? <Maximize2 size={14} /> : <PictureInPicture2 size={14} />}
+            <span>{desktopFloatMode ? 'Restore' : 'Float'}</span>
           </button>
+
+          {!desktopFloatMode && (
+            <button
+              type="button"
+              className="top-chip"
+              onClick={handleToggleMyColor}
+              title="Switch your side (White / Black)"
+            >
+              <span className={`color-swatch ${myColor === 'w' ? 'is-white' : 'is-black'}`} />
+              <span>{myColor === 'w' ? 'White' : 'Black'}</span>
+            </button>
+          )}
 
           <button
             type="button"
             className={`top-chip top-chip--blitz ${config.lowTimeMode ? 'is-active' : ''}`}
             onClick={handleToggleLowTime}
             title="Low-Time Scramble Mode (<45s remaining)"
+            aria-label="Low Time"
             aria-pressed={config.lowTimeMode}
           >
             <Zap size={14} />
-            <span>Low Time</span>
+            <span>{desktopFloatMode ? 'Low' : 'Low Time'}</span>
           </button>
 
           <button
@@ -871,17 +1387,33 @@ export const App: React.FC = () => {
             <Settings size={18} />
           </button>
 
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={() => setTutorialOpen(true)}
-            aria-label="Help Tutorial"
-            title="How To Play"
-          >
-            <HelpCircle size={18} />
-          </button>
+          {!desktopFloatMode && (
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => setTutorialOpen(true)}
+              aria-label="Help Tutorial"
+              title="How To Play"
+            >
+              <HelpCircle size={18} />
+            </button>
+          )}
         </div>
       </header>
+
+      {/* Android Floating Overlay Permission Prompt Banner */}
+      {overlayPrompt && (
+        <div className="context-banner is-edit" role="status">
+          <span>{overlayPrompt}</span>
+          <button
+            type="button"
+            className="banner-btn"
+            onClick={() => setOverlayPrompt(null)}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {/* Clear red warning banner whenever Maia-2 ONNX is missing or failed to load */}
       {workerHealth.maiaReady && workerHealth.maiaIsFallback && (
@@ -929,21 +1461,24 @@ export const App: React.FC = () => {
       <main className="main-workspace">
         {/* LEFT / CENTER: EVAL BAR + LARGE INTERACTIVE CHESSBOARD */}
         <section className="board-stage" aria-label="Interactive Chessboard">
+          {player(boardOrientation === 'w' ? 'b' : 'w')}
           <div className="board-frame">
             <EvalBar
+              result={winner ?? (gameOverLabel ? 'draw' : undefined)}
               evalWhiteCp={evalWhiteCp}
               evalWhiteMate={evalWhiteMate}
               orientation={boardOrientation}
             />
             <ChessBoard
-              key={syncActive ? 'sync' : 'local'}
+              key={`${syncActive}-${gameId}`}
               fen={preview ?? fen}
               orientation={boardOrientation}
               boardTheme={boardTheme}
-              suggestion={preview || waitingForBoard ? null : suggestion}
+              suggestion={syncActive ? null : suggestion}
               lastMove={preview ? suggestion : lastMove}
               smartOneTap={smartOneTap}
-              autoQueen={autoQueen}
+              fast={fast}
+              autoQueen={autoQueen || config.lowTimeMode}
               disabled={syncActive || Boolean(gameOverLabel)}
               editMode={editMode}
               editBrush={editBrush}
@@ -951,10 +1486,12 @@ export const App: React.FC = () => {
               onUserMove={handleUserMove}
             />
           </div>
+          {player(boardOrientation)}
         </section>
 
         {/* RIGHT (DESKTOP) / BOTTOM DOCK (MOBILE): 4 THUMB-FRIENDLY CONTROLS */}
         <section className="control-dock" aria-label="Blitz Controls">
+          <MoveHistory moves={currentMoves} />
           {/* 1. Large Suggestion Pill wrapped with subtle circular Human Pace Ring */}
           <SuggestionPill
             suggestion={suggestion}
@@ -964,6 +1501,9 @@ export const App: React.FC = () => {
             isLiveSynced={syncActive}
             previewing={Boolean(preview)}
             waitingForBoard={waitingForBoard}
+            waitingForNewGame={ignoredPlacement.current !== null}
+            winner={winner}
+            inCheck={inCheck}
             gameOverLabel={gameOverLabel}
             lowTimeMode={config.lowTimeMode}
             onApplySuggestion={handleApplySuggestionPill}
@@ -983,37 +1523,28 @@ export const App: React.FC = () => {
               <span>Undo</span>
             </button>
 
-            {/* Control 3: New Game / Flip Board */}
-            <div className="dock-split-btn">
-              <button
-                type="button"
-                className="dock-split-half"
-                onClick={handleNewGame}
-                disabled={syncActive}
-                title="Start a fresh game"
-              >
-                <RotateCcw size={15} />
-                <span>New</span>
-              </button>
-              <button
-                type="button"
-                className="dock-split-half"
-                onClick={handleFlipBoard}
-                title="Flip board perspective"
-              >
-                <RefreshCw size={15} />
-                <span>Flip</span>
-              </button>
-            </div>
+            <button type="button" className={`dock-btn new-game ${gameOverLabel ? 'finished' : ''}`}
+              onClick={handleNewGame}
+              title={syncActive ? 'Reset RyanEngine and wait for the next PC position' : 'Start a fresh game'}>
+              <RotateCcw size={17} />
+              <span>New game</span>
+            </button>
+            <button type="button" className="dock-btn" onClick={handleFlipBoard} title="Flip board perspective">
+              <FlipVertical2 size={17} />
+              <span>Flip</span>
+            </button>
 
-            {/* Control 4: Bracket Quick Pill */}
+            {/* Control 4: 1-Tap 2-Mode Elo Toggle Pill (<1000 Elo / 1000+ Elo) */}
             <button
               type="button"
-              className="dock-btn dock-btn--bracket"
-              onClick={handleCycleBracket}
-              title={`Target opponent bracket: ${activePreset.label} (tap to cycle)`}
+              className={`dock-btn dock-btn--bracket ${
+                config.bracket === 'under-1000' ? 'is-under1000' : 'is-1000plus'
+              }`}
+              onClick={handleToggleEloMode}
+              title={`Active Elo mode: ${activePreset.label} (tap to toggle <1000 / 1000+)`}
+              aria-pressed={config.bracket === '1000-plus'}
             >
-              <span className="dock-btn__eyebrow">Bracket</span>
+              <span className="dock-btn__eyebrow">Elo Mode</span>
               <strong>{activePreset.shortLabel}</strong>
             </button>
           </div>
@@ -1026,7 +1557,7 @@ export const App: React.FC = () => {
                 {workerHealth.maiaReady
                   ? workerHealth.maiaIsFallback
                     ? 'SF-Human Fallback'
-                    : 'Maia ON'
+                    : customMaia ? 'Custom' : maiaVariant === 'rapid' ? 'Rapid' : 'Normal'
                   : 'Warming...'}
               </strong>
             </div>
@@ -1034,9 +1565,11 @@ export const App: React.FC = () => {
               <span>Tactics</span>
               <strong className={workerHealth.stockfishReady ? 'text-emerald' : 'text-amber'}>
                 {workerHealth.stockfishReady
-                  ? config.lowTimeMode
-                    ? 'SF 60ms · PV5'
-                    : 'SF 220ms · PV6'
+                  ? config.mode === 'max-stockfish'
+                    ? 'SF 600ms · PV1'
+                    : config.lowTimeMode
+                    ? 'SF 60ms · PV4'
+                    : 'SF 220ms · PV8'
                   : 'Warming...'}
               </strong>
             </div>
@@ -1053,10 +1586,13 @@ export const App: React.FC = () => {
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
         config={config}
-        onConfigChange={setConfig}
+        onConfigChange={handleConfigChange}
         onResetSlidersToBracket={() =>
           setConfig((prev) => applyPresetToConfig(prev, prev.bracket))
         }
+        safeBlundersMade={safeBlundersMade}
+        armedBlunder={armedBlunder}
+        onToggleArmBlunder={handleToggleArmBlunder}
         smartOneTap={smartOneTap}
         onSmartOneTapChange={setSmartOneTap}
         autoQueen={autoQueen}
@@ -1064,32 +1600,52 @@ export const App: React.FC = () => {
         autoApplyMyMove={autoApplyMyMove}
         onAutoApplyMyMoveChange={setAutoApplyMyMove}
         boardTheme={boardTheme}
+        fastAnimations={fastAnimations}
+        onFastAnimationsChange={value => {
+          setFastAnimations(value);
+          try { localStorage.setItem('ryanengine_fast', String(value)); } catch { /* session only */ }
+        }}
         onBoardThemeChange={handleBoardThemeChange}
+        syncMode={syncMode}
+        onSyncModeChange={handleSyncModeChange}
         relayUrl={relayUrl}
         onRelayUrlChange={setRelayUrl}
         relayStatus={relayStatus}
         relayDetail={relayDetail}
         receivedBoard={receivedBoard}
         host={host}
+        phoneRelayRunning={phoneRelayRunning}
         onStartHost={async (address) => {
+          setSyncMode('pc-sync');
+          setMobileAutoMoveEnabled(false);
+          if (phoneRelayRunning) {
+            await stopPhoneRelay().catch(() => undefined);
+            setPhoneRelayRunning(false);
+          }
           const url = await invoke<string | null>('start_host', { address });
           setHost({ url });
           relayRef.current?.connect('ws://127.0.0.1:8765');
         }}
+        onStartPhoneRelay={handleStartPhoneRelay}
         onCheckRelayVersion={() => relayRef.current?.checkVersion() ?? Promise.resolve(null)}
         autoPreview={autoPreview}
         onAutoPreviewChange={(enabled) => {
           setAutoPreview(enabled);
           try { localStorage.setItem('ryan.preview', enabled ? '1' : '0'); } catch { /* session only */ }
         }}
-        onRelayConnect={handleRelayConnect}
-        onRelayDisconnect={async () => {
-          if (host) {
-            await invoke('stop_host');
-            setHost(null);
+        mobileAutoMoveEnabled={mobileAutoMoveEnabled}
+        onMobileAutoMoveEnabledChange={(enabled) => {
+          setMobileAutoMoveEnabled(enabled);
+          if (!enabled) {
+            relayRef.current?.sendCancelMove();
+            void cancelAccessibilityMove();
           }
-          relayRef.current?.disconnect();
         }}
+        mobileAutoMoveMethod={mobileAutoMoveMethod}
+        onMobileAutoMoveMethodChange={setMobileAutoMoveMethod}
+        calibrationTick={calibrationTick}
+        onRelayConnect={handleRelayConnect}
+        onRelayDisconnect={handleDisconnectAllSync}
         onOpenQrScanner={() => setQrOpen(true)}
         maiaVariant={customMaia ? null : maiaVariant}
         onMaiaChange={(variant) => {

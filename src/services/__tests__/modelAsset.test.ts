@@ -16,7 +16,7 @@ it.each([false, true])('checks Tauri response bytes even when the MIME type is t
   const worker = {
     location: { origin: 'http://tauri.localhost' },
     postMessage: vi.fn(),
-    onmessage: null as null | ((event: { data: unknown }) => Promise<void>),
+    onmessage: null as null | ((event: { data: unknown }) => void),
   };
   const model = new Uint8Array(1_100_000);
   model.set(html ? new TextEncoder().encode(' <!doctype html>') : [8, 8, 18, 13]);
@@ -28,7 +28,9 @@ it.each([false, true])('checks Tauri response bytes even when the MIME type is t
   // Stop at the inference boundary. The engine suite tests the real weights.
   create.mockRejectedValue(new Error('Reached ONNX Runtime'));
   await import('../../workers/maia.worker');
-  await worker.onmessage!({ data: { type: 'init', modelUrls: ['/models/test.onnx'] } });
+  // Worker listeners return void. Wait for the response sent after the queued init.
+  worker.onmessage!({ data: { type: 'init', modelUrls: ['/models/test.onnx'] } });
+  await vi.waitFor(() => expect(worker.postMessage).toHaveBeenCalledOnce());
   expect(create).toHaveBeenCalledTimes(html ? 0 : 1);
-  expect(worker.postMessage).toHaveBeenCalledOnce();
+  expect(worker.postMessage.mock.calls[0][0]).toMatchObject({ type: "ready", isFallback: true });
 });

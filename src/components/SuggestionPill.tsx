@@ -1,6 +1,9 @@
-import React, { useEffect, useState } from 'react';
-import { Sparkles, Zap, ShieldCheck, BookOpen } from 'lucide-react';
-import type { EngineMode, EngineSuggestion } from '../engine';
+import React from 'react';
+import {
+  BookOpen, BrainCircuit, CirclePlay, Crown, Eye, Handshake, Hourglass,
+  Radio, ShieldAlert, ShieldCheck, Sparkles, Swords, Timer, Zap,
+} from 'lucide-react';
+import type { Color, EngineMode, EngineSuggestion, SelectionReason } from '../engine';
 
 interface SuggestionPillProps {
   suggestion: EngineSuggestion | null;
@@ -10,177 +13,101 @@ interface SuggestionPillProps {
   isLiveSynced: boolean;
   previewing: boolean;
   waitingForBoard: boolean;
+  waitingForNewGame: boolean;
   gameOverLabel: string | null;
+  winner?: Color;
+  inCheck: boolean;
   lowTimeMode: boolean;
   onApplySuggestion: () => void;
 }
 
-/**
- * Large Suggestion Pill wrapped with a subtle circular Human Pace Ring
- * that visualizes Stage 4's simulated 5+0 human think time without ever blocking input.
- */
+const labels: Record<SelectionReason, string> = {
+  book: 'Opening book',
+  'punisher-mate': 'Forced mate',
+  'punisher-blunder': 'Tactical opportunity',
+  'cruise-control': 'Practical cruise',
+  'critical-imperfection': 'Human choice',
+  'budgeted-mistake': 'Human inaccuracy',
+  'safe-blunder-cushion': 'Safe blunder',
+  'safe-blunder-oversight': 'Safe oversight',
+  'blunder-guard-fallback': 'Blunder guard',
+  'sf-human-fallback': 'SF-Human',
+  'low-time-practical': 'Blitz',
+  'pure-maia': 'Pure Maia',
+  'max-stockfish': 'Max Stockfish',
+  'human-weighted': 'Balanced',
+  forced: 'Only move',
+};
+
 export const SuggestionPill: React.FC<SuggestionPillProps> = ({
-  suggestion,
-  thinking,
-  engineMode,
-  isMyTurn,
-  isLiveSynced,
-  previewing,
-  waitingForBoard,
-  gameOverLabel,
-  lowTimeMode,
-  onApplySuggestion,
+  suggestion, thinking, engineMode, isMyTurn, isLiveSynced, previewing,
+  waitingForBoard, waitingForNewGame, gameOverLabel, winner, inCheck, lowTimeMode, onApplySuggestion,
 }) => {
-  const [paceProgress, setPaceProgress] = useState(0);
-
-  useEffect(() => {
-    if (!suggestion) {
-      setPaceProgress(0);
-      return;
-    }
-
-    const duration = Math.max(280, suggestion.timing.targetMs);
-    const start = performance.now();
-    let rafId = 0;
-
-    const tick = (now: number) => {
-      const elapsed = now - start;
-      const ratio = Math.min(1, elapsed / duration);
-      setPaceProgress(ratio);
-      if (ratio < 1) {
-        rafId = requestAnimationFrame(tick);
-      }
-    };
-
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
-  }, [suggestion]);
-
-  // SVG circular Human Pace Ring around the left icon badge
-  const ringRadius = 15;
-  const ringCircumference = 2 * Math.PI * ringRadius;
-  const strokeDashoffset = ringCircumference * (1 - paceProgress);
-  const paceReady = paceProgress >= 0.99;
-
-  const canClickToApply = Boolean(suggestion && !isLiveSynced && !gameOverLabel);
-
-  const renderBadgeIcon = () => {
-    if (suggestion?.reason === 'book') {
-      return <BookOpen size={15} className="pace-ring__icon" />;
-    }
-    if (
-      suggestion?.reason === 'punisher-mate' ||
-      suggestion?.reason === 'punisher-blunder' ||
-      suggestion?.reason === 'blunder-guard-fallback'
-    ) {
-      return <ShieldCheck size={15} className="pace-ring__icon" />;
-    }
-    if (lowTimeMode) {
-      return <Zap size={15} className="pace-ring__icon is-amber" />;
-    }
-    return <Sparkles size={15} className="pace-ring__icon" />;
-  };
-
-  let primaryText = 'Waiting for move';
-  let subText = isLiveSynced ? 'PC Live Sync active' : 'Tap board to play';
+  const canPlay = Boolean(suggestion && !isLiveSynced && !gameOverLabel && !thinking);
+  let state = 'idle';
+  let Icon = Timer;
+  let title = 'Your move';
+  let detail = isLiveSynced ? 'Following the PC board' : 'Select a piece to move';
+  let score = '';
+  let pace = 0;
 
   if (waitingForBoard) {
-    primaryText = 'Waiting for PC board';
-    subText = 'See ? → Connect extension';
-  } else if (previewing && suggestion) {
-    primaryText = `Preview · ${suggestion.san}`;
-    subText = `App only · ${suggestion.from} → ${suggestion.to}`;
+    state = 'sync';
+    Icon = Radio;
+    title = waitingForNewGame ? 'New game ready' : 'Waiting for PC board';
+    detail = waitingForNewGame ? 'Start the next game in your browser' : 'See ? → Connect extension';
   } else if (gameOverLabel) {
-    primaryText = gameOverLabel;
-    subText = isLiveSynced ? 'Waiting for the next board' : 'Start New Game below';
+    state = winner ? 'mate' : 'draw';
+    Icon = winner ? Crown : Handshake;
+    title = gameOverLabel;
+    detail = isLiveSynced ? 'PC sync stays connected' : 'Start another game below';
+    score = winner === 'w' ? '1–0' : winner === 'b' ? '0–1' : '½–½';
   } else if (thinking) {
-    const modeLabel =
-      engineMode === 'max-stockfish'
-        ? 'Max Stockfish'
-        : engineMode === 'pure-maia'
-        ? 'Pure Maia-2'
-        : 'Maia-2 + Stockfish';
-    primaryText = lowTimeMode ? 'Scramble scan...' : 'Thinking...';
-    subText = lowTimeMode ? `${modeLabel} · <120ms` : modeLabel;
+    state = 'thinking';
+    Icon = BrainCircuit;
+    title = lowTimeMode ? 'Quick scan…' : 'Thinking…';
+    detail = engineMode === 'max-stockfish' ? 'Max Stockfish'
+      : engineMode === 'pure-maia' ? 'Pure Maia-2' : 'Maia-2 + Stockfish';
+  } else if (previewing && suggestion) {
+    state = 'preview';
+    Icon = Eye;
+    title = `Preview · ${suggestion.san}`;
+    detail = `App only · ${suggestion.from} → ${suggestion.to}`;
   } else if (suggestion) {
-    const humanPct = Math.round(suggestion.maiaProb * 100);
-    primaryText =
-      suggestion.reason === 'sf-human-fallback'
-        ? `Play ${suggestion.san} · SF-Human`
-        : suggestion.reason === 'max-stockfish'
-        ? `Play ${suggestion.san} · Max SF`
-        : `Play ${suggestion.san} · Human ${humanPct}%`;
-    const paceSec = (suggestion.timing.targetMs / 1000).toFixed(1);
-    const tag =
-      suggestion.reason === 'book'
-        ? 'Book'
-        : suggestion.reason === 'punisher-mate'
-        ? 'Mate Punish'
-        : suggestion.reason === 'punisher-blunder'
-        ? 'Punish Blunder'
-        : suggestion.reason === 'blunder-guard-fallback'
-        ? 'Blunder Guard'
-        : suggestion.reason === 'sf-human-fallback'
-        ? 'SF-Human Fallback'
-        : suggestion.reason === 'low-time-practical'
-        ? 'Blitz Practical'
-        : suggestion.reason === 'pure-maia'
-        ? 'Pure Maia'
-        : suggestion.reason === 'max-stockfish'
-        ? 'Max SF'
-        : 'Balanced';
-
-    subText = `${tag} · ${paceSec}s pace${
-      suggestion.expectedReply ? ` · Expect ${suggestion.expectedReply.san}` : ''
-    }`;
+    const { reason, maiaProb, san, timing, expectedReply } = suggestion;
+    state = inCheck ? 'check' : lowTimeMode ? 'blitz' : 'suggestion';
+    Icon = inCheck ? ShieldAlert : lowTimeMode ? Zap : reason === 'book' ? BookOpen
+      : reason === 'punisher-mate' || reason === 'punisher-blunder' ? Swords
+      : reason === 'blunder-guard-fallback' ? ShieldCheck : Sparkles;
+    const probability = reason === 'max-stockfish' || suggestion.maiaIsFallback ? ''
+      : ` · ${Math.round(maiaProb * 100)}%`;
+    title = `Play ${san}${probability}`;
+    pace = Math.max(280, timing.targetMs);
+    const reply = expectedReply ? ` · Expect ${expectedReply.san}` : '';
+    detail = `${labels[reason]} · ${(pace / 1000).toFixed(1)}s${reply}`;
   } else if (!isMyTurn) {
-    primaryText = isLiveSynced ? 'Opponent to move' : 'Tap opponent move';
-    subText = isLiveSynced ? 'Mirroring PC board live' : 'Your move auto-suggests next';
+    state = 'opponent';
+    Icon = Hourglass;
+    title = isLiveSynced ? 'Opponent to move' : 'Tap opponent move';
+    detail = isLiveSynced ? 'Following the PC board' : 'Your suggestion follows their move';
   }
 
   return (
-    <button
-      type="button"
-      className={`suggestion-pill ${suggestion ? 'has-suggestion' : ''} ${
-        paceReady && suggestion ? 'is-pace-ready' : ''
-      } ${lowTimeMode ? 'is-low-time' : ''}`}
-      onClick={() => {
-        if (canClickToApply) onApplySuggestion();
-      }}
-      disabled={!canClickToApply}
-      title={
-        isLiveSynced
-          ? 'Live PC Sync: make the move on your PC — board mirrors automatically'
-          : canClickToApply
-          ? 'Tap to play suggested move on board'
-          : undefined
-      }
-    >
-      {/* Subtle circular Human Pace Ring */}
+    <button type="button" className="suggestion-pill" data-state={state}
+      onClick={canPlay ? onApplySuggestion : undefined} disabled={!canPlay}
+      title={canPlay ? 'Play this move on the app board' : undefined}>
       <span className="pace-ring" aria-hidden="true">
-        <svg viewBox="0 0 38 38" className="pace-ring__svg">
-          <circle
-            cx="19"
-            cy="19"
-            r={ringRadius}
-            className="pace-ring__track"
-          />
-          <circle
-            cx="19"
-            cy="19"
-            r={ringRadius}
-            className={`pace-ring__progress ${paceReady ? 'is-done' : ''}`}
-            strokeDasharray={ringCircumference}
-            strokeDashoffset={suggestion ? strokeDashoffset : ringCircumference}
-          />
-        </svg>
-        {renderBadgeIcon()}
+        <Icon key={state} size={22} strokeWidth={1.9} />
+        {pace > 0 && <svg key={suggestion?.fen + ':' + suggestion?.uci} viewBox="0 0 44 44" className="pace-ring__svg">
+          <circle cx="22" cy="22" r="20.5" pathLength="1" style={{ animationDuration: pace + 'ms' }} />
+        </svg>}
       </span>
-
-      <span className="suggestion-pill__text">
-        <span className="suggestion-pill__main">{primaryText}</span>
-        <span className="suggestion-pill__sub">{subText}</span>
+      <span className="suggestion-pill__text" aria-live="polite" aria-atomic="true">
+        <span className="suggestion-pill__main">{title}</span>
+        <span className="suggestion-pill__sub">{detail}</span>
       </span>
+      {score && <span className="game-score">{score}</span>}
+      {canPlay && <CirclePlay className="apply-move" size={22} aria-hidden="true" />}
     </button>
   );
 };

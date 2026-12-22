@@ -121,7 +121,7 @@ describe('Blunder Guard Regression Suite', () => {
       inferenceMs: 0,
     };
 
-    const forbiddenMoves = new Set(['d8d5', 'c5d4', 'c5f2', 'e5f3', 'f5g6', 'f5d3', 'd8d7', 'd8c8']);
+    const forbiddenMoves = new Set(['d8d5', 'c5d4', 'c5f2', 'e5f3', 'f5g6', 'f5d3', 'd8d7']);
 
     for (const bracket of BRACKET_ORDER) {
       for (const lowTimeMode of [false, true]) {
@@ -140,18 +140,18 @@ describe('Blunder Guard Regression Suite', () => {
             expect(forbiddenMoves.has(out.uci), `${bracket} low=${lowTimeMode} picked ${out.san}`).toBe(
               false
             );
-            expect(['d8g5', 'd8f6']).toContain(out.uci);
+            // Only safe winning moves (+515 Qg5, +511 Qf6, or under SF-Human cruise-control +339 Qc8)
+            expect(['d8g5', 'd8f6', 'd8c8']).toContain(out.uci);
             // Black moverCp must stay crushing (> +300 cp for Black)
             expect(out.moverCp).toBeGreaterThan(300);
             expect(out.bestMoverCp).toBe(515);
             // Strict cpDrop calculation: bestMoverCp - candidateMoverCp
             expect(out.cpl).toBe(out.bestMoverCp - out.moverCp);
-            expect(out.cpl).toBeLessThanOrEqual(config.maxCpDrop);
+            expect(out.cpl).toBeLessThanOrEqual(Math.max(config.maxCpDrop, config.cruiseDropMax));
             // Every reported top candidate must have real evaluated moverCp (never fake -0.1 / 0)
             for (const cand of out.topCandidates) {
-              expect(cand.moverCp).toBeGreaterThan(300);
+              expect(cand.moverCp).toBeGreaterThan(150);
               expect(cand.cpDrop).toBe(out.bestMoverCp - cand.moverCp);
-              expect(cand.cpDrop).toBeLessThanOrEqual(config.maxCpDrop);
             }
           }
         }
@@ -204,7 +204,7 @@ describe('Blunder Guard Regression Suite', () => {
         expect(sug!.evalMoverCp).toBeGreaterThan(300); // Black is crushing (+3.00+ for Black)
         expect(sug!.evalWhiteCp).toBeLessThan(-300); // UI Eval Bar shows -3.00+ (Black winning)
         expect(sug!.evalWhiteCp).toBe(-sug!.evalMoverCp); // Exact sign-flip ONLY for UI whiteCp!
-        expect(sug!.cpl).toBeLessThanOrEqual(config.maxCpDrop);
+        expect(sug!.cpl).toBeLessThanOrEqual(Math.max(config.maxCpDrop, config.cruiseDropMax));
       }
     } finally {
       sfController.dispose();
@@ -324,7 +324,7 @@ describe('Blunder Guard Regression Suite', () => {
     }
   });
 
-  it('StockfishUciController race-condition guard: drains stale info & bestmove via isready/readyok before resolving new search', async () => {
+  it.each([3, 24])('drains stale bestmove arriving after %i ms, on either side of readyok', async (delay) => {
     const listeners = new Set<(line: string) => void>();
     const emit = (line: string) => {
       for (const fn of listeners) fn(line);
@@ -342,9 +342,8 @@ describe('Blunder Guard Regression Suite', () => {
           setTimeout(() => {
             emit('info depth 10 multipv 1 score cp -999 pv a7a6');
             emit('bestmove a7a6');
-          }, 3);
+          }, delay);
         } else if (cmd === 'isready') {
-          // Stockfish always processes `stop` and emits its stale bestmove BEFORE `readyok`
           setTimeout(() => emit('readyok'), 10);
         } else if (cmd.startsWith('go ')) {
           goCount += 1;
@@ -386,5 +385,518 @@ describe('Blunder Guard Regression Suite', () => {
     expect(res2.bestMove).toBe('d8g5');
     expect(res2.lines.map((l) => l.uci)).toEqual(['d8g5', 'd8f6']);
     expect(res2.lines[0].moverCp).toBe(515);
+  });
+
+  it('Controlled Imperfection: Advantage Relaxation ("Cruise Control") allows safe 100–160cp practical moves when >= +220 while keeping >= +120', () => {
+    const fen = 'r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 0 7';
+    const config = createDefaultEngineConfig('under-1000', 'natural');
+    const sfAnalysis = {
+      bestMove: 'c1g5',
+      depth: 14,
+      elapsedMs: 120,
+      lines: [
+        { multipv: 1, uci: 'c1g5', moverCp: 380, mate: null, depth: 14, pv: ['c1g5'] },
+        { multipv: 2, uci: 'h2h3', moverCp: 240, mate: null, depth: 14, pv: ['h2h3'] }, // cpDrop=140, stays +240 winning!
+        { multipv: 3, uci: 'a2a3', moverCp: 90, mate: null, depth: 14, pv: ['a2a3'] }, // drops < +120 -> REJECTED!
+      ],
+    };
+    const policy = {
+      moves: [
+        { uci: 'h2h3', san: 'h3', probability: 0.65 },
+        { uci: 'a2a3', san: 'a3', probability: 0.25 },
+        { uci: 'c1g5', san: 'Bg5', probability: 0.10 },
+      ],
+      winProbability: 0.85,
+      modelName: 'test-maia',
+      isFallback: false,
+      inferenceMs: 10,
+    };
+
+    const chosen = selectMove({
+      fen,
+      config,
+      policy,
+      uci: sfAnalysis,
+      rng: () => 0.5,
+    });
+    expect(chosen.uci).toBe('h2h3');
+    expect(chosen.reason).toBe('cruise-control');
+    expect(chosen.moverCp).toBeGreaterThanOrEqual(120);
+    expect(chosen.cpl).toBe(140);
+    expect(chosen.topCandidates[0].uci).toBe('h2h3');
+
+    // With imperfection OFF, h2h3 (140 cpDrop > 115 maxCpDrop) must be rejected in favor of c1g5
+    const strictConfig = createDefaultEngineConfig('under-1000', 'off');
+    const strictChosen = selectMove({
+      fen,
+      config: strictConfig,
+      policy,
+      uci: sfAnalysis,
+      rng: () => 0.1,
+    });
+    expect(strictChosen.uci).toBe('c1g5');
+  });
+
+  it('Controlled Imperfection: Critical-Position Imperfection breaks 100% SF#1 streak while respecting Safety Floor', () => {
+    const fen = 'r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 0 7';
+    const config = createDefaultEngineConfig('1000-plus', 'natural'); // criticalMissChance = 0.34
+    const sfAnalysis = {
+      bestMove: 'c1g5',
+      depth: 14,
+      elapsedMs: 120,
+      lines: [
+        { multipv: 1, uci: 'c1g5', moverCp: 110, mate: null, depth: 14, pv: ['c1g5'] },
+        { multipv: 2, uci: 'c1e3', moverCp: 20, mate: null, depth: 14, pv: ['c1e3'] }, // gap=90 (critical!), moverCp=20 -> WAIT: best>=100 requires >=80!
+        { multipv: 3, uci: 'h2h3', moverCp: 10, mate: null, depth: 14, pv: ['h2h3'] },
+      ],
+    };
+    const equalSfAnalysis = {
+      bestMove: 'c1g5',
+      depth: 14,
+      elapsedMs: 120,
+      lines: [
+        { multipv: 1, uci: 'c1g5', moverCp: 60, mate: null, depth: 14, pv: ['c1g5'] },
+        { multipv: 2, uci: 'c1e3', moverCp: -40, mate: null, depth: 14, pv: ['c1e3'] }, // gap=100, moverCp=-40 >= -120 Safety Floor!
+      ],
+    };
+    const policy = {
+      moves: [
+        { uci: 'c1e3', san: 'Be3', probability: 0.35 },
+        { uci: 'c1g5', san: 'Bg5', probability: 0.30 },
+        { uci: 'h2h3', san: 'h3', probability: 0.20 },
+      ],
+      winProbability: 0.55,
+      modelName: 'test-maia',
+      isFallback: false,
+      inferenceMs: 10,
+    };
+
+    // Ahead (+110 -> +20 violates >= +80 ahead safety floor -> must NOT miss!)
+    const safeAhead = selectMove({
+      fen,
+      config,
+      policy,
+      uci: sfAnalysis,
+      rng: () => 0.05,
+    });
+    expect(safeAhead.isCriticalPosition).toBe(true);
+    expect(safeAhead.uci).toBe('c1g5');
+    expect(safeAhead.matchedSfTop1).toBe(true);
+
+    // Equal (+60 -> -40 passes >= -120 safety floor, roll 0.05 < 0.28 -> intentional critical miss!)
+    const missed = selectMove({
+      fen,
+      config,
+      policy,
+      uci: equalSfAnalysis,
+      rng: () => 0.05,
+    });
+    expect(missed.isCriticalPosition).toBe(true);
+    expect(missed.uci).toBe('c1e3');
+    expect(missed.reason).toBe('critical-imperfection');
+    expect(missed.matchedSfTop1).toBe(false);
+
+    // Same equal position with roll 0.90 > 0.28 -> plays SF #1!
+    const nailed = selectMove({
+      fen,
+      config,
+      policy,
+      uci: equalSfAnalysis,
+      rng: () => 0.9,
+    });
+    expect(nailed.isCriticalPosition).toBe(true);
+    expect(nailed.uci).toBe('c1g5');
+    expect(nailed.matchedSfTop1).toBe(true);
+  });
+
+  it('Controlled Imperfection: Budgeted Minor Mistake respects move>=8, cooldown>=5, and <=175cp ceiling', () => {
+    // Move 12 (ply >= 16)
+    const fen = 'r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 0 12';
+    const config = createDefaultEngineConfig('under-1000', 'natural'); // minorMistakeChance = 0.14
+    const sfAnalysis = {
+      bestMove: 'c1g5',
+      depth: 14,
+      elapsedMs: 120,
+      lines: [
+        { multipv: 1, uci: 'c1g5', moverCp: 40, mate: null, depth: 14, pv: ['c1g5'] },
+        { multipv: 2, uci: 'h2h3', moverCp: 20, mate: null, depth: 14, pv: ['h2h3'] },
+        { multipv: 3, uci: 'a2a3', moverCp: -85, mate: null, depth: 14, pv: ['a2a3'] }, // cpDrop=125, moverCp=-85 >= -140!
+        { multipv: 4, uci: 'g2g4', moverCp: -210, mate: null, depth: 14, pv: ['g2g4'] }, // cpDrop=250 -> HARD REJECTED!
+      ],
+    };
+    const policy = {
+      moves: [
+        { uci: 'a2a3', san: 'a3', probability: 0.25 },
+        { uci: 'g2g4', san: 'g4', probability: 0.30 },
+        { uci: 'c1g5', san: 'Bg5', probability: 0.25 },
+        { uci: 'h2h3', san: 'h3', probability: 0.20 },
+      ],
+      winProbability: 0.52,
+      modelName: 'test-maia',
+      isFallback: false,
+      inferenceMs: 10,
+    };
+
+    // Cooldown satisfied (movesSinceLastMistake = 6), roll 0.05 < 0.14 -> picks safe 125cp inaccuracy (NEVER g2g4!)
+    const injected = selectMove({
+      fen,
+      config,
+      policy,
+      uci: sfAnalysis,
+      gameState: {
+        minorMistakesMade: 0,
+        movesSinceLastMistake: 6,
+        consecutiveTop1Streak: 0,
+        safeBlundersMade: 0,
+        movesSinceLastBlunder: 8,
+        armedBlunder: false,
+        engineMovesPlayed: 10,
+        totalCpl: 100,
+        avgCPL: 10,
+        criticalPositionsSeen: 2,
+        criticalTopHits: 1,
+        sfTop1Matches: 6,
+        sfTop3Matches: 8,
+      },
+      rng: () => 0.05,
+    });
+    expect(injected.uci).toBe('a2a3');
+    expect(injected.reason).toBe('budgeted-mistake');
+    expect(injected.cpl).toBe(125);
+
+    // During cooldown (movesSinceLastMistake = 2 < 5) -> MUST NOT chain back-to-back mistakes!
+    const duringCooldown = selectMove({
+      fen,
+      config,
+      policy,
+      uci: sfAnalysis,
+      gameState: {
+        minorMistakesMade: 1,
+        movesSinceLastMistake: 2,
+        consecutiveTop1Streak: 0,
+        safeBlundersMade: 0,
+        movesSinceLastBlunder: 8,
+        armedBlunder: false,
+        engineMovesPlayed: 12,
+        totalCpl: 225,
+        avgCPL: 18.75,
+        criticalPositionsSeen: 2,
+        criticalTopHits: 1,
+        sfTop1Matches: 7,
+        sfTop3Matches: 9,
+      },
+      rng: () => 0.01,
+    });
+    expect(['c1g5', 'h2h3']).toContain(duringCooldown.uci);
+    expect(duringCooldown.cpl).toBeLessThan(100);
+  });
+
+  it('Low-Suspicion Streak Breaker: applies 0.25x weight penalty to SF #1 after streakCap consecutive #1 moves', () => {
+    const fen = 'r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 0 7';
+    const config = createDefaultEngineConfig('under-1000', 'natural'); // streakCap = 2
+    const sfAnalysis = {
+      bestMove: 'c1g5',
+      depth: 14,
+      elapsedMs: 120,
+      lines: [
+        { multipv: 1, uci: 'c1g5', moverCp: 35, mate: null, depth: 14, pv: ['c1g5'] },
+        { multipv: 2, uci: 'c1e3', moverCp: 30, mate: null, depth: 14, pv: ['c1e3'] },
+        { multipv: 3, uci: 'h2h3', moverCp: 25, mate: null, depth: 14, pv: ['h2h3'] },
+      ],
+    };
+    const policy = {
+      moves: [
+        { uci: 'c1g5', san: 'Bg5', probability: 0.6 },
+        { uci: 'c1e3', san: 'Be3', probability: 0.25 },
+        { uci: 'h2h3', san: 'h3', probability: 0.15 },
+      ],
+      winProbability: 0.52,
+      modelName: 'test-maia',
+      isFallback: false,
+      inferenceMs: 10,
+    };
+
+    const noStreak = selectMove({
+      fen,
+      config,
+      policy,
+      uci: sfAnalysis,
+      gameState: {
+        minorMistakesMade: 0,
+        movesSinceLastMistake: 1,
+        consecutiveTop1Streak: 0,
+        safeBlundersMade: 0,
+        movesSinceLastBlunder: 8,
+        armedBlunder: false,
+        engineMovesPlayed: 5,
+        totalCpl: 50,
+        avgCPL: 10,
+        criticalPositionsSeen: 0,
+        criticalTopHits: 0,
+        sfTop1Matches: 2,
+        sfTop3Matches: 4,
+      },
+      rng: () => 0.1,
+    });
+    const atCap = selectMove({
+      fen,
+      config,
+      policy,
+      uci: sfAnalysis,
+      gameState: {
+        minorMistakesMade: 0,
+        movesSinceLastMistake: 1,
+        consecutiveTop1Streak: 2, // === streakCap -> 0.25x penalty on c1g5!
+        safeBlundersMade: 0,
+        movesSinceLastBlunder: 8,
+        armedBlunder: false,
+        engineMovesPlayed: 5,
+        totalCpl: 50,
+        avgCPL: 10,
+        criticalPositionsSeen: 0,
+        criticalTopHits: 0,
+        sfTop1Matches: 4,
+        sfTop3Matches: 5,
+      },
+      rng: () => 0.1,
+    });
+
+    const wNoStreak = noStreak.topCandidates.find((c) => c.uci === 'c1g5')?.weight ?? 0;
+    const wAtCap = atCap.topCandidates.find((c) => c.uci === 'c1g5')?.weight ?? 0;
+    expect(wNoStreak).toBeGreaterThan(0);
+    expect(wAtCap).toBeLessThan(wNoStreak * 0.5);
+  });
+
+  it('Safe Blunder Switch: Tier 1 Cushion Blunder fires cleanly from searchmoves, vetoes Q/R hangs & mates, and leaves Max Stockfish untouched', () => {
+    // Move 13 (ply >= 24)
+    const fen = 'r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 0 13';
+    const baseCfg = {
+      ...createDefaultEngineConfig('1000-plus', 'natural'),
+      safeBlundersEnabled: true,
+      safeBlunderBudget: 1 as const,
+    };
+
+    const sfMain = {
+      bestMove: 'c1g5',
+      depth: 14,
+      elapsedMs: 120,
+      lines: [
+        { multipv: 1, uci: 'c1g5', moverCp: 460, mate: null, depth: 14, pv: ['c1g5'] },
+        { multipv: 2, uci: 'h2h3', moverCp: 420, mate: null, depth: 14, pv: ['h2h3'] },
+      ],
+    };
+
+    // Discovered via searchmoves: a2a3 drops 260cp (+460 -> +200, >= +140 winning!),
+    // while c4f7 drops to -50 (rejected) and d1h5 hangs Q / mate (rejected).
+    const extraLines = [
+      { multipv: 1, uci: 'a2a3', moverCp: 200, mate: null, depth: 10, pv: ['a2a3'] },
+      { multipv: 2, uci: 'c4f7', moverCp: 80, mate: null, depth: 10, pv: ['c4f7'] }, // < +140 floor -> vetoed!
+      { multipv: 3, uci: 'd1e2', moverCp: -99998, mate: -2, depth: 10, pv: ['d1e2'] }, // mate against -> vetoed!
+    ];
+
+    const policy = {
+      moves: [
+        { uci: 'a2a3', san: 'a3', probability: 0.16 },
+        { uci: 'c4f7', san: 'Bxf7+', probability: 0.22 },
+        { uci: 'd1e2', san: 'Qe2', probability: 0.18 },
+        { uci: 'c1g5', san: 'Bg5', probability: 0.28 },
+      ],
+      winProbability: 0.88,
+      modelName: 'test-maia',
+      isFallback: false,
+      inferenceMs: 10,
+    };
+
+    // Tier 1 fires when rng < 0.45 -> chooses a2a3 (cpDrop=260, still +200 winning!)
+    const fired = selectMove({
+      fen,
+      config: baseCfg,
+      policy,
+      uci: sfMain,
+      extraBlunderLines: extraLines,
+      gameState: {
+        minorMistakesMade: 0,
+        movesSinceLastMistake: 6,
+        consecutiveTop1Streak: 0,
+        safeBlundersMade: 0,
+        movesSinceLastBlunder: 8,
+        armedBlunder: false,
+        engineMovesPlayed: 12,
+        totalCpl: 120,
+        avgCPL: 10,
+        criticalPositionsSeen: 2,
+        criticalTopHits: 1,
+        sfTop1Matches: 5,
+        sfTop3Matches: 8,
+      },
+      rng: () => 0.1,
+    });
+    expect(fired.uci).toBe('a2a3');
+    expect(fired.reason).toBe('safe-blunder-cushion');
+    expect(fired.isSafeBlunder).toBe(true);
+    expect(fired.cpl).toBe(260);
+    expect(fired.moverCp).toBe(200);
+
+    // Budget exhausted (safeBlundersMade = 1 === budget 1) -> MUST NOT fire again!
+    const exhausted = selectMove({
+      fen,
+      config: baseCfg,
+      policy,
+      uci: sfMain,
+      extraBlunderLines: extraLines,
+      gameState: {
+        minorMistakesMade: 1,
+        movesSinceLastMistake: 8,
+        consecutiveTop1Streak: 0,
+        safeBlundersMade: 1,
+        movesSinceLastBlunder: 9,
+        armedBlunder: false,
+        engineMovesPlayed: 21,
+        totalCpl: 380,
+        avgCPL: 18,
+        criticalPositionsSeen: 2,
+        criticalTopHits: 1,
+        sfTop1Matches: 9,
+        sfTop3Matches: 14,
+      },
+      rng: () => 0.05,
+    });
+    expect(exhausted.isSafeBlunder).toBe(false);
+    expect(['c1g5', 'h2h3']).toContain(exhausted.uci);
+
+    // Max Stockfish mode MUST stay 100% immune even if safeBlundersEnabled & armedBlunder are true!
+    const maxSf = selectMove({
+      fen,
+      config: { ...baseCfg, mode: 'max-stockfish' },
+      policy,
+      uci: sfMain,
+      extraBlunderLines: extraLines,
+      gameState: {
+        minorMistakesMade: 0,
+        movesSinceLastMistake: 8,
+        consecutiveTop1Streak: 0,
+        safeBlundersMade: 0,
+        movesSinceLastBlunder: 10,
+        armedBlunder: true,
+        engineMovesPlayed: 12,
+        totalCpl: 0,
+        avgCPL: 0,
+        criticalPositionsSeen: 0,
+        criticalTopHits: 0,
+        sfTop1Matches: 12,
+        sfTop3Matches: 12,
+      },
+      rng: () => 0.01,
+    });
+    expect(maxSf.uci).toBe('c1g5');
+    expect(maxSf.isSafeBlunder).toBe(false);
+    expect(maxSf.reason).toBe('max-stockfish');
+  });
+
+  it('Safe Blunder Switch: Tier 2 Recoverable Oversight respects post-move floor (-75 for 1000+, -140 for <1000) and never hangs Queen cleanly', () => {
+    // Move 16 (ply >= 30 -> past move 14)
+    const fen = 'r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 0 16';
+    const sfMain = {
+      bestMove: 'c1g5',
+      depth: 14,
+      elapsedMs: 120,
+      lines: [{ multipv: 1, uci: 'c1g5', moverCp: 120, mate: null, depth: 14, pv: ['c1g5'] }],
+    };
+    // a2a3 drops 240cp (+120 -> -120): valid in <1000 (floor -140), REJECTED in 1000+ (floor -75)!
+    const extraLines = [
+      { multipv: 1, uci: 'a2a3', moverCp: -120, mate: null, depth: 10, pv: ['a2a3'] },
+    ];
+    const policy = {
+      moves: [
+        { uci: 'a2a3', san: 'a3', probability: 0.22 },
+        { uci: 'c1g5', san: 'Bg5', probability: 0.45 },
+      ],
+      winProbability: 0.6,
+      modelName: 'test-maia',
+      isFallback: false,
+      inferenceMs: 10,
+    };
+
+    const gs = {
+      minorMistakesMade: 0,
+      movesSinceLastMistake: 6,
+      consecutiveTop1Streak: 0,
+      safeBlundersMade: 0,
+      movesSinceLastBlunder: 10,
+      armedBlunder: true,
+      engineMovesPlayed: 15,
+      totalCpl: 150,
+      avgCPL: 10,
+      criticalPositionsSeen: 1,
+      criticalTopHits: 1,
+      sfTop1Matches: 6,
+      sfTop3Matches: 10,
+    };
+
+    const highElo = selectMove({
+      fen,
+      config: {
+        ...createDefaultEngineConfig('1000-plus', 'natural'),
+        safeBlundersEnabled: true,
+        safeBlunderBudget: 1,
+      },
+      policy,
+      uci: sfMain,
+      extraBlunderLines: extraLines,
+      gameState: gs,
+      rng: () => 0.05,
+    });
+    expect(highElo.isSafeBlunder).toBe(false);
+    expect(highElo.uci).toBe('c1g5');
+
+    const lowElo = selectMove({
+      fen,
+      config: {
+        ...createDefaultEngineConfig('under-1000', 'natural'),
+        safeBlundersEnabled: true,
+        safeBlunderBudget: 1,
+      },
+      policy,
+      uci: sfMain,
+      extraBlunderLines: extraLines,
+      gameState: gs,
+      rng: () => 0.05,
+    });
+    expect(lowElo.isSafeBlunder).toBe(true);
+    expect(lowElo.reason).toBe('safe-blunder-oversight');
+    expect(lowElo.uci).toBe('a2a3');
+    expect(lowElo.cpl).toBe(240);
+
+    // Move 13 Black FEN: even with Safe Blunders ON & ARMED, NEVER plays Qxd5?? (hangs Queen in 1 ply!)
+    const move13Armed = selectMove({
+      fen: MOVE_13_BLACK_FEN,
+      config: {
+        ...createDefaultEngineConfig('under-1000', 'natural'),
+        safeBlundersEnabled: true,
+        safeBlunderBudget: 2,
+      },
+      policy: {
+        moves: [
+          { uci: 'd8d5', san: 'Qxd5', probability: 0.45 },
+          { uci: 'd8g5', san: 'Qg5', probability: 0.25 },
+        ],
+        winProbability: 0.85,
+        modelName: 'test-maia',
+        isFallback: false,
+        inferenceMs: 10,
+      },
+      uci: {
+        bestMove: 'd8g5',
+        depth: 14,
+        elapsedMs: 120,
+        lines: [{ multipv: 1, uci: 'd8g5', moverCp: 515, mate: null, depth: 14, pv: ['d8g5'] }],
+      },
+      extraBlunderLines: [
+        { multipv: 1, uci: 'd8d5', moverCp: 200, mate: null, depth: 10, pv: ['d8d5'] },
+      ],
+      gameState: gs,
+      rng: () => 0.01,
+    });
+    expect(move13Armed.uci).not.toBe('d8d5');
   });
 });

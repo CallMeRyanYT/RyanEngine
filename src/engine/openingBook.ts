@@ -23,11 +23,9 @@ interface OpeningBookSchema {
 
 const BOOK = openingBookData as unknown as OpeningBookSchema;
 
-const TIER_INDEX: Record<EloBracketId, 0 | 1 | 2 | 3> = {
+const TIER_INDEX: Record<EloBracketId, 0 | 2> = {
   'under-1000': 0,
-  '1000-1400': 1,
-  '1400-1700': 2,
-  '1700-2000+': 3,
+  '1000-plus': 2,
 };
 
 export interface BookLookupResult {
@@ -70,7 +68,7 @@ function selectWeightedMove(
  * Stage 1 — Human Opening Book (Plies 1–10).
  *
  * Returns an instant 0ms human opening move weighted by the active persona
- * (`solid` or `aggressive`) and Elo tier (`under-1000` .. `1700-2000+`).
+ * (`solid` or `aggressive`) and Elo mode (`under-1000` or `1000-plus`).
  * If the opponent played an off-book / bizarre beginner move or ply >= 10,
  * returns `null` so RyanEngine immediately exits into Stages 2–3.
  */
@@ -97,7 +95,7 @@ export function lookupOpeningBook(
     return null;
   }
 
-  const tierIdx = TIER_INDEX[bracket];
+  const tierIdx = TIER_INDEX[bracket] ?? 2;
   // Primary persona first; if opponent dragged us into a valid opening covered by the other persona,
   // allow graceful fallback only if the primary persona has no entry for this exact reply.
   const primaryList = pos[persona];

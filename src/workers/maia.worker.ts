@@ -36,6 +36,7 @@ const DEFAULT_MODEL_CANDIDATES = [
 const ORT_WASM_URL = '/engines/ort/ort-wasm-simd-threaded.wasm';
 
 let policyModel: IHumanPolicyModel | null = null;
+let activeSession: ort.InferenceSession | undefined;
 let initPromise: Promise<void> | null = null;
 let cachedWasmBytes: ArrayBuffer | null = null;
 let lastDiagnostics: ModelLoadDiagnostics = {
@@ -122,14 +123,21 @@ async function createMaiaSessionFromBytes(
   });
 
   // Warmup White + verify Black-to-move mirroring invariant before reporting ready
-  await maiaModel.warmup();
-  const mirrorCheck = verifyBlackMirroringInvariants(
-    'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1'
-  );
-  if (!mirrorCheck.mirrored || !mirrorCheck.allMovesRoundTrip) {
-    throw new Error('Maia-2 Black-to-move mirroring self-check failed');
+  try {
+    await maiaModel.warmup();
+    const mirrorCheck = verifyBlackMirroringInvariants(
+      'rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1'
+    );
+    if (!mirrorCheck.mirrored || !mirrorCheck.allMovesRoundTrip) {
+      throw new Error('Maia-2 Black-to-move mirroring self-check failed');
+    }
+  } catch (error) {
+    await session.release().catch(() => undefined);
+    throw error;
   }
 
+  await activeSession?.release().catch(() => undefined);
+  activeSession = session;
   policyModel = maiaModel;
   lastDiagnostics = {
     status: 'ready',
@@ -198,7 +206,7 @@ function postReady(): void {
   ctx.postMessage(response);
 }
 
-ctx.onmessage = async (event: MessageEvent<WorkerRequest>) => {
+async function processRequest(event: MessageEvent<WorkerRequest>) {
   const msg = event.data;
 
   if (msg.type === 'init') {
@@ -225,20 +233,8 @@ ctx.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       postReady();
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
-      const fallback = new UnavailablePolicyModel(
-        `Maia-2 ONNX missing — running Stockfish-only fallback (${detail})`
-      );
-      policyModel = fallback;
-      lastDiagnostics = {
-        status: 'fallback',
-        modelName: fallback.name,
-        loadedFrom: msg.fileName || null,
-        modelBytes: msg.bytes.byteLength,
-        wasmBytes: cachedWasmBytes?.byteLength ?? null,
-        loadMs: null,
-        errorDetail: detail,
-      };
-      postReady();
+      // Keep the working model when the replacement cannot be opened.
+      ctx.postMessage({ type: 'error', message: detail } satisfies WorkerResponse);
     }
     return;
   }
@@ -266,9 +262,18 @@ ctx.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   }
 
   if (msg.type === 'dispose') {
+    await activeSession?.release().catch(() => undefined);
     policyModel = null;
     initPromise = null;
     cachedWasmBytes = null;
     ctx.close();
   }
+}
+
+// Inference and model replacement must never overlap on the same WASM session.
+let work = Promise.resolve();
+ctx.onmessage = (event: MessageEvent<WorkerRequest>) => {
+  work = work.then(() => processRequest(event)).catch(error => {
+    ctx.postMessage({ type: 'error', message: String(error) } satisfies WorkerResponse);
+  });
 };

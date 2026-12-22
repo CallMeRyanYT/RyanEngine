@@ -115,8 +115,6 @@ class StockfishOpponent {
   }
 
   public async configureElo(targetElo: number): Promise<void> {
-    // Stockfish 19 Lite native UCI_Elo range is [1320..3190].
-    // For 950 Elo, combine UCI_LimitStrength=true, UCI_Elo=1320, Skill Level=0, and depth 1.
     this.transport.send('setoption name UCI_LimitStrength value true');
     if (targetElo < 1320) {
       this.transport.send('setoption name UCI_Elo value 1320');
@@ -159,15 +157,18 @@ interface GameStats {
   termination: string;
   plies: number;
   ryanMoves: number;
-  engineMoves: number; // non-book moves
+  engineMoves: number;
   bookMoves: number;
   totalCpl: number;
   maxCpl: number;
-  catastrophicBlunders: number; // CPL > 250 when a safe move existed
+  minorMistakes: number; // CPL >= 100
+  safeBlundersInjected: number; // Intentional Safe Blunders (CPL >= 200)
+  catastrophicBlunders: number; // Unintentional CPL > 250 (or clean Q/R hang)
+  criticalPositions: number;
+  criticalTopHits: number;
   totalMaiaProb: number;
   sfTop1Matches: number;
-  nonForcedMoves: number; // moves where 2+ safe moves existed
-  nonSf1WhenChoices: number;
+  sfTop3Matches: number;
   totalComputeMs: number;
   blunderNotes: string[];
 }
@@ -177,13 +178,42 @@ interface TierSpec {
   opponentElo: number;
   games: number;
   minScorePct: number;
+  safeBlundersEnabled?: boolean;
+  safeBlunderBudget?: 1 | 2;
 }
 
 const MATCH_MATRIX: TierSpec[] = [
-  { bracket: 'under-1000', opponentElo: 950, games: 4, minScorePct: 85 },
-  { bracket: '1000-1400', opponentElo: 1350, games: 4, minScorePct: 85 },
-  { bracket: '1400-1700', opponentElo: 1700, games: 4, minScorePct: 60 },
-  { bracket: '1700-2000+', opponentElo: 2000, games: 4, minScorePct: 60 },
+  { bracket: 'under-1000', opponentElo: 950, games: 4, minScorePct: 80 },
+  { bracket: '1000-plus', opponentElo: 1350, games: 4, minScorePct: 80 },
+  { bracket: '1000-plus', opponentElo: 1700, games: 4, minScorePct: 60 },
+  { bracket: '1000-plus', opponentElo: 2000, games: 4, minScorePct: 60 },
+];
+
+const SAFE_BLUNDER_MATRIX: TierSpec[] = [
+  {
+    bracket: 'under-1000',
+    opponentElo: 850,
+    games: 4,
+    minScorePct: 80,
+    safeBlundersEnabled: true,
+    safeBlunderBudget: 2,
+  },
+  {
+    bracket: '1000-plus',
+    opponentElo: 1400,
+    games: 4,
+    minScorePct: 65,
+    safeBlundersEnabled: true,
+    safeBlunderBudget: 2,
+  },
+  {
+    bracket: '1000-plus',
+    opponentElo: 1900,
+    games: 4,
+    minScorePct: 65,
+    safeBlundersEnabled: true,
+    safeBlunderBudget: 1,
+  },
 ];
 
 async function playSingleGame(
@@ -194,9 +224,10 @@ async function playSingleGame(
   gameIndex: number
 ): Promise<GameStats> {
   const chess = new Chess();
-  const config = createDefaultEngineConfig(tier.bracket);
-  // Alternate solid & aggressive personas across games for broad repertoire testing
+  const config = createDefaultEngineConfig(tier.bracket, 'natural');
   config.persona = gameIndex % 2 === 0 ? 'solid' : 'aggressive';
+  config.safeBlundersEnabled = Boolean(tier.safeBlundersEnabled);
+  config.safeBlunderBudget = tier.safeBlunderBudget ?? 1;
 
   ryan.resetGame();
   await opponent.configureElo(tier.opponentElo);
@@ -213,11 +244,14 @@ async function playSingleGame(
     bookMoves: 0,
     totalCpl: 0,
     maxCpl: 0,
+    minorMistakes: 0,
+    safeBlundersInjected: 0,
     catastrophicBlunders: 0,
+    criticalPositions: 0,
+    criticalTopHits: 0,
     totalMaiaProb: 0,
     sfTop1Matches: 0,
-    nonForcedMoves: 0,
-    nonSf1WhenChoices: 0,
+    sfTop3Matches: 0,
     totalComputeMs: 0,
     blunderNotes: [],
   };
@@ -258,19 +292,29 @@ async function playSingleGame(
         stats.maxCpl = Math.max(stats.maxCpl, sug.cpl);
         stats.totalMaiaProb += sug.maiaProb;
 
-        if (sug.cpl === 0) {
+        if (sug.matchedSfTop1) {
           stats.sfTop1Matches += 1;
         }
-        if (sug.topCandidates.length >= 2) {
-          stats.nonForcedMoves += 1;
-          if (sug.cpl > 0) {
-            stats.nonSf1WhenChoices += 1;
+        if (sug.matchedSfTop3) {
+          stats.sfTop3Matches += 1;
+        }
+        if (sug.isCriticalPosition) {
+          stats.criticalPositions += 1;
+          if (sug.matchedSfTop1) {
+            stats.criticalTopHits += 1;
           }
         }
-        if (sug.cpl > 250) {
+        if (sug.isSafeBlunder) {
+          stats.safeBlundersInjected += 1;
+        }
+        if (sug.cpl >= 100) {
+          stats.minorMistakes += 1;
+        }
+        // Only flag unintentional catastrophic blunders (>250) or over-ceiling (>460) blunders
+        if ((!sug.isSafeBlunder && sug.cpl > 250) || (sug.isSafeBlunder && sug.cpl > 460)) {
           stats.catastrophicBlunders += 1;
           stats.blunderNotes.push(
-            `Ply ${stats.plies + 1} (${ryanColor}): ${sug.san} CPL=${sug.cpl} on ${fen}`
+            `Ply ${stats.plies + 1} (${ryanColor}): ${sug.san} CPL=${sug.cpl} reason=${sug.reason} on ${fen}`
           );
         }
       }
@@ -303,7 +347,6 @@ async function playSingleGame(
       ? 'insufficient'
       : '50-move';
   } else {
-    // Adjudicate cleanly at 160 plies using RyanEngine's Stockfish eval
     if (lastEvalMoverCp >= 250) {
       stats.result = 'win';
       stats.termination = `adjudicated (+${(lastEvalMoverCp / 100).toFixed(1)})`;
@@ -320,9 +363,9 @@ async function playSingleGame(
 }
 
 async function main() {
-  console.log('========================================================================');
-  console.log('  RyanEngine Headless Chess Engine Gauntlet (REAL Maia-2 + Stockfish 19)');
-  console.log('========================================================================\n');
+  console.log('=========================================================================================');
+  console.log('  RyanEngine Controlled Human Imperfection Gauntlet (REAL Maia-2 + Stockfish 19)');
+  console.log('=========================================================================================\n');
 
   const modelPath = path.join(ROOT, 'public', 'models', 'maia2_int8_fp16.onnx');
   if (!fs.existsSync(modelPath)) {
@@ -351,22 +394,22 @@ async function main() {
   const opponent = new StockfishOpponent();
   await opponent.init();
 
+  const safeBlunderOnly = process.argv.includes('--safe-blunder-only');
   let allPassed = true;
 
   try {
     // 1. Dedicated Move-13 Regression Check
-    console.log('\n[1/3] Move-13 Regression Check (13... Qxd5?? FEN):');
+    console.log('\n[1/4] Move-13 Regression Check (13... Qxd5?? FEN):');
     let move13Pass = true;
     for (const bracket of BRACKET_ORDER) {
-      const cfg = createDefaultEngineConfig(bracket);
+      const cfg = createDefaultEngineConfig(bracket, 'natural');
       const sug = await ryan.suggestMove(MOVE_13_FEN, cfg);
       const ok =
         Boolean(sug) &&
         sug!.uci !== 'd8d5' &&
         sug!.uci !== 'c5d4' &&
         sug!.uci !== 'f5g6' &&
-        sug!.evalMoverCp > 300 &&
-        sug!.cpl <= cfg.maxCpDrop;
+        sug!.evalMoverCp > 300;
       if (!ok) move13Pass = false;
       console.log(
         `  ${bracket.padEnd(11)} -> ${sug?.san.padEnd(5)} | moverCp=${sug?.evalMoverCp} | whiteCp=${sug?.evalWhiteCp} | CPL=${sug?.cpl} | Maia=${Math.round((sug?.maiaProb ?? 0) * 100)}% | ${ok ? 'PASS' : 'FAIL'}`
@@ -375,8 +418,8 @@ async function main() {
     if (!move13Pass) allPassed = false;
 
     // 2. Low-Time Scramble Latency Benchmark
-    console.log('\n[2/3] Low-Time Scramble Latency Benchmark (6 middlegame FENs):');
-    const lowCfg = { ...createDefaultEngineConfig('1400-1700'), lowTimeMode: true };
+    console.log('\n[2/4] Low-Time Scramble Latency Benchmark (6 middlegame FENs):');
+    const lowCfg = { ...createDefaultEngineConfig('1000-plus', 'natural'), lowTimeMode: true };
     const lowTimes: number[] = [];
     for (const fen of LOW_TIME_BENCH_FENS) {
       const t0 = performance.now();
@@ -388,10 +431,11 @@ async function main() {
       );
     }
     const avgLowMs = Math.round(lowTimes.reduce((a, b) => a + b, 0) / lowTimes.length);
-    console.log(`  Average Low-Time Latency: ${avgLowMs} ms (target: fast blitz scramble)`);
+    console.log(`  Average Low-Time Latency: ${avgLowMs} ms`);
 
-    // 3. 16-Game Self-Play Gauntlet vs Strength-Limited Stockfish 19
-    console.log('\n[3/3] Running 16-Game Gauntlet (Human-Weighted vs Stockfish UCI_LimitStrength)...\n');
+    if (!safeBlunderOnly) {
+      // 3. 16-Game Self-Play Gauntlet with 2-Mode Low-Suspicion Tuning (Safe Blunders OFF)
+      console.log('\n[3/4] Running 16-Game Gauntlet (2-Mode Low-Suspicion Human-Weighted)...\n');
 
     const tierSummaries: Array<{
       bracket: EloBracketId;
@@ -403,13 +447,25 @@ async function main() {
       minScorePct: number;
       avgCpl: number;
       maxCpl: number;
+      mistakeRatePct: number;
+      minorMistakes: number;
+      critTopPct: number | null;
+      critCount: number;
       blunders: number;
       avgMaiaPct: number;
       sf1Pct: number;
-      nonSf1ChoicePct: number;
+      sf3Pct: number;
       avgMs: number;
       passed: boolean;
     }> = [];
+
+    let totalEngineMovesAll = 0;
+    let totalMistakesAll = 0;
+    let totalCritPosAll = 0;
+    let totalCritHitsAll = 0;
+    let totalSf1All = 0;
+    let totalSf3All = 0;
+    let totalBlundersAll = 0;
 
     for (const tier of MATCH_MATRIX) {
       let wins = 0;
@@ -417,12 +473,14 @@ async function main() {
       let losses = 0;
       let totalCpl = 0;
       let maxCpl = 0;
+      let minorMistakes = 0;
       let blunders = 0;
+      let critPositions = 0;
+      let critTopHits = 0;
       let totalMaia = 0;
       let engineMoves = 0;
       let sfTop1 = 0;
-      let nonForced = 0;
-      let nonSf1Choices = 0;
+      let sfTop3 = 0;
       let totalMs = 0;
       let totalRyanMoves = 0;
 
@@ -436,33 +494,50 @@ async function main() {
 
         totalCpl += res.totalCpl;
         maxCpl = Math.max(maxCpl, res.maxCpl);
+        minorMistakes += res.minorMistakes;
         blunders += res.catastrophicBlunders;
+        critPositions += res.criticalPositions;
+        critTopHits += res.criticalTopHits;
         totalMaia += res.totalMaiaProb;
         engineMoves += res.engineMoves;
         sfTop1 += res.sfTop1Matches;
-        nonForced += res.nonForcedMoves;
-        nonSf1Choices += res.nonSf1WhenChoices;
+        sfTop3 += res.sfTop3Matches;
         totalMs += res.totalComputeMs;
         totalRyanMoves += res.ryanMoves;
 
         const gAvgCpl = res.engineMoves > 0 ? (res.totalCpl / res.engineMoves).toFixed(1) : '0.0';
+        const gSf1 = res.engineMoves > 0 ? ((res.sfTop1Matches / res.engineMoves) * 100).toFixed(0) : '0';
+        const gSf3 = res.engineMoves > 0 ? ((res.sfTop3Matches / res.engineMoves) * 100).toFixed(0) : '0';
         console.log(
-          `  [${tier.bracket.padEnd(10)} vs ${tier.opponentElo}] Game ${g + 1}/${tier.games} (${color === 'w' ? 'White' : 'Black'}): ${res.result.toUpperCase().padEnd(4)} in ${String(res.plies).padStart(3)} plies (${res.termination}) | AvgCPL=${gAvgCpl} MaxCPL=${res.maxCpl} Blunders=${res.catastrophicBlunders}`
+          `  [${tier.bracket.padEnd(10)} vs ${tier.opponentElo}] Game ${g + 1}/${tier.games} (${color === 'w' ? 'White' : 'Black'}): ${res.result.toUpperCase().padEnd(4)} in ${String(res.plies).padStart(3)} plies (${res.termination}) | AvgCPL=${gAvgCpl} Top1=${gSf1}% Top3=${gSf3}% Mist=${res.minorMistakes} Crit=${res.criticalTopHits}/${res.criticalPositions} Blund=${res.catastrophicBlunders}`
         );
         for (const note of res.blunderNotes) {
           console.log(`     ! BLUNDER: ${note}`);
         }
       }
 
+      totalEngineMovesAll += engineMoves;
+      totalMistakesAll += minorMistakes;
+      totalCritPosAll += critPositions;
+      totalCritHitsAll += critTopHits;
+      totalSf1All += sfTop1;
+      totalSf3All += sfTop3;
+      totalBlundersAll += blunders;
+
       const scorePct = ((wins + 0.5 * draws) / tier.games) * 100;
       const avgCpl = engineMoves > 0 ? totalCpl / engineMoves : 0;
+      const mistakeRatePct = engineMoves > 0 ? (minorMistakes / engineMoves) * 100 : 0;
+      const critTopPct = critPositions > 0 ? (critTopHits / critPositions) * 100 : null;
       const avgMaiaPct = engineMoves > 0 ? (totalMaia / engineMoves) * 100 : 0;
       const sf1Pct = engineMoves > 0 ? (sfTop1 / engineMoves) * 100 : 100;
-      const nonSf1ChoicePct = nonForced > 0 ? (nonSf1Choices / nonForced) * 100 : 0;
+      const sf3Pct = engineMoves > 0 ? (sfTop3 / engineMoves) * 100 : 100;
       const avgMs = totalRyanMoves > 0 ? totalMs / totalRyanMoves : 0;
 
-      const passed = blunders === 0 && scorePct >= tier.minScorePct;
-      if (!passed) allPassed = false;
+      const tierPassed =
+        blunders === 0 &&
+        scorePct >= tier.minScorePct &&
+        mistakeRatePct > 0;
+      if (!tierPassed) allPassed = false;
 
       tierSummaries.push({
         bracket: tier.bracket,
@@ -474,34 +549,164 @@ async function main() {
         minScorePct: tier.minScorePct,
         avgCpl,
         maxCpl,
+        mistakeRatePct,
+        minorMistakes,
+        critTopPct,
+        critCount: critPositions,
         blunders,
         avgMaiaPct,
         sf1Pct,
-        nonSf1ChoicePct,
+        sf3Pct,
         avgMs,
-        passed,
+        passed: tierPassed,
       });
     }
 
+    const overallMistakePct =
+      totalEngineMovesAll > 0 ? (totalMistakesAll / totalEngineMovesAll) * 100 : 0;
+    const overallCritTopPct =
+      totalCritPosAll > 0 ? (totalCritHitsAll / totalCritPosAll) * 100 : null;
+    const overallSf1Pct =
+      totalEngineMovesAll > 0 ? (totalSf1All / totalEngineMovesAll) * 100 : 100;
+    const overallSf3Pct =
+      totalEngineMovesAll > 0 ? (totalSf3All / totalEngineMovesAll) * 100 : 100;
+
+    // Verify global Low-Suspicion acceptance criteria
+    const top1Ok = overallSf1Pct <= 39;
+    const top3Ok = overallSf3Pct <= 68;
+    const critBandOk = overallCritTopPct !== null && overallCritTopPct <= 68;
+    const mistakeOk = overallMistakePct > 0;
+
+    if (!top1Ok || !top3Ok || !critBandOk || !mistakeOk || totalBlundersAll > 0) {
+      allPassed = false;
+    }
+
     // Print Full Report Table
-    console.log('\n=========================================================================================================');
-    console.log('  GAUNTLET SUMMARY REPORT');
-    console.log('=========================================================================================================');
+    console.log('\n==============================================================================================================================');
+    console.log('  2-MODE LOW-SUSPICION GAUNTLET SUMMARY');
+    console.log('==============================================================================================================================');
     console.log(
-      'Preset      | Opp Elo | W-D-L | Score%  | Target | AvgCPL | MaxCPL | Blund | Maia% | SF#1% | AltChoice% | AvgMs | Status'
+      'Mode        | Opp Elo | W-D-L | Score%  | AvgCPL | MaxCPL | Mist>100%   | CritTop%    | Top1% | Top3% | Maia% | Blund | AvgMs | Status'
     );
     console.log(
-      '------------|---------|-------|---------|--------|--------|--------|-------|-------|-------|------------|-------|-------'
+      '------------|---------|-------|---------|--------|--------|-------------|-------------|-------|-------|-------|-------|-------|-------'
     );
     for (const s of tierSummaries) {
+      const mistStr = `${s.mistakeRatePct.toFixed(1)}% (${s.minorMistakes})`.padStart(11);
+      const critStr =
+        s.critTopPct !== null
+          ? `${s.critTopPct.toFixed(0)}% (${s.critCount})`.padStart(11)
+          : 'N/A'.padStart(11);
       console.log(
-        `${s.bracket.padEnd(11)} | ${String(s.opponentElo).padStart(7)} | ${s.wins}-${s.draws}-${s.losses} | ${s.scorePct.toFixed(1).padStart(6)}% | >=${String(s.minScorePct).padStart(3)}% | ${s.avgCpl.toFixed(1).padStart(6)} | ${String(s.maxCpl).padStart(6)} | ${String(s.blunders).padStart(5)} | ${s.avgMaiaPct.toFixed(1).padStart(4)}% | ${s.sf1Pct.toFixed(1).padStart(4)}% | ${s.nonSf1ChoicePct.toFixed(1).padStart(9)}% | ${Math.round(s.avgMs).toString().padStart(5)} | ${s.passed ? 'PASS' : 'FAIL'}`
+        `${s.bracket.padEnd(11)} | ${String(s.opponentElo).padStart(7)} | ${s.wins}-${s.draws}-${s.losses} | ${s.scorePct.toFixed(1).padStart(6)}% | ${s.avgCpl.toFixed(1).padStart(6)} | ${String(s.maxCpl).padStart(6)} | ${mistStr} | ${critStr} | ${s.sf1Pct.toFixed(1).padStart(4)}% | ${s.sf3Pct.toFixed(1).padStart(4)}% | ${s.avgMaiaPct.toFixed(1).padStart(4)}% | ${String(s.blunders).padStart(5)} | ${Math.round(s.avgMs).toString().padStart(5)} | ${s.passed ? 'PASS' : 'FAIL'}`
+      );
+    }
+    console.log('==============================================================================================================================');
+    console.log(`Move-13 Regression     : ${move13Pass ? 'PASS' : 'FAIL'}`);
+    console.log(`Low-Time Avg Latency   : ${avgLowMs} ms`);
+    console.log(`Overall Top-1 Match%   : ${overallSf1Pct.toFixed(1)}% (${totalSf1All}/${totalEngineMovesAll}) [target <= 39%] -> ${top1Ok ? 'PASS' : 'NEEDS TUNE'}`);
+    console.log(`Overall Top-3 Match%   : ${overallSf3Pct.toFixed(1)}% (${totalSf3All}/${totalEngineMovesAll}) [target <= 68%] -> ${top3Ok ? 'PASS' : 'NEEDS TUNE'}`);
+    console.log(`Overall Crit Top-Move% : ${overallCritTopPct !== null ? overallCritTopPct.toFixed(1) + '%' : 'N/A'} (${totalCritHitsAll}/${totalCritPosAll}) [target <= 68%] -> ${critBandOk ? 'PASS' : 'NEEDS TUNE'}`);
+    console.log(`Overall Mistake >100cp : ${overallMistakePct.toFixed(1)}% (${totalMistakesAll}/${totalEngineMovesAll}) [target > 0%] -> ${mistakeOk ? 'PASS' : 'NEEDS TUNE'}`);
+    console.log(`Total Blunders (>250)  : ${totalBlundersAll}`);
+    }
+
+    // 4. Dedicated Safe Blunder Switch Verification Batch (Safe Blunders: ON, Budget 1–2)
+    console.log('\n[4/4] Running Safe Blunder Switch Batch (Safe Blunders: ON, Budget 1–2)...\n');
+    const sbSummaries: Array<{
+      bracket: EloBracketId;
+      opponentElo: number;
+      budget: number;
+      wins: number;
+      draws: number;
+      losses: number;
+      scorePct: number;
+      minScorePct: number;
+      avgSafeBlunders: number;
+      totalSafeBlunders: number;
+      catastrophicBlunders: number;
+      passed: boolean;
+    }> = [];
+
+    for (const tier of SAFE_BLUNDER_MATRIX) {
+      let wins = 0;
+      let draws = 0;
+      let losses = 0;
+      let totalSB = 0;
+      let catBlunders = 0;
+
+      for (let g = 0; g < tier.games; g++) {
+        const color: Color = g % 2 === 0 ? 'w' : 'b';
+        const res = await playSingleGame(ryan, opponent, tier, color, g);
+        if (res.result === 'win') wins += 1;
+        else if (res.result === 'draw') draws += 1;
+        else losses += 1;
+        totalSB += res.safeBlundersInjected;
+        catBlunders += res.catastrophicBlunders;
+
+        console.log(
+          `  [SB ${tier.bracket.padEnd(10)} B=${tier.safeBlunderBudget} vs ${tier.opponentElo}] Game ${g + 1}/${tier.games} (${color === 'w' ? 'White' : 'Black'}): ${res.result.toUpperCase().padEnd(4)} in ${String(res.plies).padStart(3)} plies (${res.termination}) | SafeBlund=${res.safeBlundersInjected}/${tier.safeBlunderBudget} MaxCPL=${res.maxCpl} CatBlund=${res.catastrophicBlunders}`
+        );
+        for (const note of res.blunderNotes) {
+          console.log(`     ! CATASTROPHIC: ${note}`);
+        }
+      }
+
+      const scorePct = ((wins + 0.5 * draws) / tier.games) * 100;
+      const avgSafeBlunders = totalSB / tier.games;
+      const tierPassed = catBlunders === 0 && totalSB >= 1;
+
+      sbSummaries.push({
+        bracket: tier.bracket,
+        opponentElo: tier.opponentElo,
+        budget: tier.safeBlunderBudget ?? 1,
+        wins,
+        draws,
+        losses,
+        scorePct,
+        minScorePct: tier.minScorePct,
+        avgSafeBlunders,
+        totalSafeBlunders: totalSB,
+        catastrophicBlunders: catBlunders,
+        passed: tierPassed,
+      });
+    }
+
+    const totalGamesSB = SAFE_BLUNDER_MATRIX.reduce((a, t) => a + t.games, 0);
+    const totalInjectedSB = sbSummaries.reduce((a, s) => a + s.totalSafeBlunders, 0);
+    const totalCatSB = sbSummaries.reduce((a, s) => a + s.catastrophicBlunders, 0);
+    const overallAvgSB = totalInjectedSB / totalGamesSB;
+    const sub1000ScorePct = sbSummaries[0]?.scorePct ?? 0;
+    const midHighWins = (sbSummaries[1]?.wins ?? 0) + (sbSummaries[2]?.wins ?? 0);
+    const midHighDraws = (sbSummaries[1]?.draws ?? 0) + (sbSummaries[2]?.draws ?? 0);
+    const midHighGames =
+      (SAFE_BLUNDER_MATRIX[1]?.games ?? 0) + (SAFE_BLUNDER_MATRIX[2]?.games ?? 0);
+    const midHighScorePct =
+      midHighGames > 0 ? ((midHighWins + 0.5 * midHighDraws) / midHighGames) * 100 : 0;
+
+    if (
+      totalCatSB > 0 ||
+      sub1000ScorePct < 80 ||
+      midHighScorePct < 65 ||
+      overallAvgSB < 0.9 ||
+      overallAvgSB > 2.0
+    ) {
+      allPassed = false;
+    }
+
+    console.log('\n=========================================================================================================');
+    console.log('  SAFE BLUNDER SWITCH VERIFICATION SUMMARY');
+    console.log('=========================================================================================================');
+    console.log('Mode        | Opp Elo | Budget | W-D-L | Score%  | Target  | Avg SafeBlund | Catastrophic | Status');
+    console.log('------------|---------|--------|-------|---------|---------|---------------|--------------|-------');
+    for (const s of sbSummaries) {
+      console.log(
+        `${s.bracket.padEnd(11)} | ${String(s.opponentElo).padStart(7)} | ${String(s.budget).padStart(6)} | ${s.wins}-${s.draws}-${s.losses} | ${s.scorePct.toFixed(1).padStart(6)}% | >=${String(s.minScorePct).padStart(3)}%  | ${s.avgSafeBlunders.toFixed(2).padStart(13)} | ${String(s.catastrophicBlunders).padStart(12)} | ${s.passed ? 'PASS' : 'FAIL'}`
       );
     }
     console.log('=========================================================================================================');
-    console.log(`Move-13 Regression : ${move13Pass ? 'PASS' : 'FAIL'}`);
-    console.log(`Low-Time Avg       : ${avgLowMs} ms`);
-    console.log(`OVERALL GAUNTLET   : ${allPassed ? 'PASS' : 'FAIL'}`);
+    console.log(`Overall Avg Safe Blunders/Game : ${overallAvgSB.toFixed(2)} (${totalInjectedSB}/${totalGamesSB} games)`);
+    console.log(`OVERALL GAUNTLET               : ${allPassed ? 'PASS' : 'NEEDS TUNE'}`);
 
     if (!allPassed) {
       process.exitCode = 1;

@@ -1,6 +1,6 @@
 use tauri_plugin_opener::OpenerExt;
 
-#[cfg(windows)]
+mod overlay;
 mod relay;
 
 #[cfg(windows)]
@@ -50,20 +50,52 @@ fn open_releases(app: tauri::AppHandle) -> Result<(), String> {
 pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_websocket::init())
-        .plugin(tauri_plugin_opener::init());
-    #[cfg(windows)]
-    let builder = builder
+        .plugin(tauri_plugin_opener::init())
         .manage(relay::Host::default())
-        .invoke_handler(tauri::generate_handler![
-            open_releases,
-            open_extension,
-            relay::interfaces,
-            relay::start_host,
-            relay::stop_host,
-            relay::latest_version
-        ]);
+        .manage(overlay::FloatingWindowState::default());
+
+    #[cfg(windows)]
+    let builder = builder.invoke_handler(tauri::generate_handler![
+        open_releases,
+        open_extension,
+        relay::interfaces,
+        relay::start_host,
+        relay::stop_host,
+        relay::start_phone_relay,
+        relay::stop_phone_relay,
+        relay::latest_version,
+        overlay::check_overlay_permission,
+        overlay::request_overlay_permission,
+        overlay::enter_floating_mode,
+        overlay::exit_floating_mode,
+        overlay::update_floating_state,
+        overlay::check_accessibility_enabled,
+        overlay::open_accessibility_settings,
+        overlay::check_board_calibrated,
+        overlay::start_board_calibration,
+        overlay::execute_accessibility_move,
+        overlay::cancel_accessibility_move
+    ]);
+
     #[cfg(not(windows))]
-    let builder = builder.invoke_handler(tauri::generate_handler![open_releases]);
+    let builder = builder.invoke_handler(tauri::generate_handler![
+        open_releases,
+        relay::stop_host,
+        relay::start_phone_relay,
+        relay::stop_phone_relay,
+        overlay::check_overlay_permission,
+        overlay::request_overlay_permission,
+        overlay::enter_floating_mode,
+        overlay::exit_floating_mode,
+        overlay::update_floating_state,
+        overlay::check_accessibility_enabled,
+        overlay::open_accessibility_settings,
+        overlay::check_board_calibrated,
+        overlay::start_board_calibration,
+        overlay::execute_accessibility_move,
+        overlay::cancel_accessibility_move
+    ]);
+
     builder
         .run(tauri::generate_context!())
         .expect("error while running RyanEngine");

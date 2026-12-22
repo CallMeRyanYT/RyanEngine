@@ -1,9 +1,11 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { reducedMotion, spring, useBoardPointer } from './useBoardPointer';
 import { Chess, type Square } from 'chess.js';
 import { sanitizeFenForMaia, type Color, type EngineSuggestion } from '../engine';
 import { ChessPieceSvg, type PieceCode } from './ChessPieces';
 
-export type BoardTheme = 'chesscom-green' | 'slate-dark';
+export type BoardTheme = 'chesscom-green' | 'slate-dark' | 'tournament-wood';
 
 export interface BoardMoveInput {
   from: Square;
@@ -18,6 +20,7 @@ interface ChessBoardProps {
   suggestion: EngineSuggestion | null;
   lastMove: { from: string; to: string } | null;
   smartOneTap: boolean;
+  fast: boolean;
   autoQueen: boolean;
   disabled?: boolean;
   /** Board Editor mode props */
@@ -87,6 +90,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
   lastMove,
   smartOneTap,
   autoQueen,
+  fast,
   disabled = false,
   editMode,
   editBrush,
@@ -100,13 +104,8 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
     to: Square;
     color: Color;
   } | null>(null);
-  const [dragState, setDragState] = useState<{
-    from: Square;
-    piece: PieceCode;
-    clientX: number;
-    clientY: number;
-    moved: boolean;
-  } | null>(null);
+  const dropped = useRef<Square | null>(null);
+  const previous = useRef<Map<Square, PieceCode> | null>(null);
 
   const { chess, pieces, legalMoves, checkedKingSquare } = useMemo(() => {
     let instance: Chess;
@@ -211,7 +210,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
 
     // 3. Smart One-Tap Move: tapping an empty square or enemy piece immediately moves
     //    if EXACTLY ONE legal piece (unique origin square) can reach `sq`!
-    if (smartOneTap) {
+    if (!selectedSquare && smartOneTap) {
       const reaching = legalMoves.filter((m) => m.to === sq);
       const uniqueOrigins = new Set(reaching.map((m) => m.from));
       if (uniqueOrigins.size === 1) {
@@ -224,87 +223,70 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
     setSelectedSquare(null);
   };
 
-  const squareFromClientPoint = (clientX: number, clientY: number): Square | null => {
-    const el = boardRef.current;
-    if (!el) return null;
-    const rect = el.getBoundingClientRect();
-    const relX = clientX - rect.left;
-    const relY = clientY - rect.top;
-    if (relX < 0 || relY < 0 || relX > rect.width || relY > rect.height) return null;
+  const pointer = useBoardPointer({
+    board: boardRef, position: fen + ':' + editMode, orientation, fast,
+    blocked: (Boolean(disabled) && !editMode) || Boolean(pendingPromotion),
+    select: setSelectedSquare,
+    tap: handleSquareTap,
+    canDrag: sq => !editMode && pieces.get(sq)?.[0] === chess.turn(),
+    drop(from, to) {
+      const valid = commitOrPromptPromotion(from, to);
+      if (valid) dropped.current = to;
+      return valid;
+    },
+  });
 
-    const col = Math.min(7, Math.max(0, Math.floor((relX / rect.width) * 8)));
-    const row = Math.min(7, Math.max(0, Math.floor((relY / rect.height) * 8)));
-    const fileIdx = orientation === 'w' ? col : 7 - col;
-    const rankIdx = orientation === 'w' ? row : 7 - row;
-    return `${FILES[fileIdx]}${RANKS[rankIdx]}` as Square;
-  };
+  useLayoutEffect(() => {
+    setPendingPromotion(null);
+    dropped.current = null;
+  }, [orientation, disabled, editMode]);
 
-  const handlePointerDown = (e: React.PointerEvent, sq: Square) => {
-    if (editMode) {
-      e.preventDefault();
-      onEditSquare(sq);
-      return;
-    }
-    if (disabled || e.button > 0) return;
-
-    const piece = pieces.get(sq);
-    const turn = chess.turn();
-
-    // Only initiate drag if pressing a piece belonging to side-to-move
-    if (piece && piece[0] === turn) {
-      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-      setDragState({
-        from: sq,
-        piece,
-        clientX: e.clientX,
-        clientY: e.clientY,
-        moved: false,
-      });
-    } else {
-      handleSquareTap(sq);
-    }
-  };
-
-  const handlePointerMove = (e: React.PointerEvent) => {
-    if (!dragState) return;
-    const moved =
-      dragState.moved ||
-      Math.hypot(e.clientX - dragState.clientX, e.clientY - dragState.clientY) > 6;
-    setDragState({
-      ...dragState,
-      clientX: e.clientX,
-      clientY: e.clientY,
-      moved,
-    });
-    if (moved && selectedSquare !== dragState.from) {
-      setSelectedSquare(dragState.from);
-    }
-  };
-
-  const handlePointerUp = (e: React.PointerEvent) => {
-    if (!dragState) return;
-    const currentDrag = dragState;
-    setDragState(null);
-
-    if (!currentDrag.moved) {
-      // Short press without drag -> treat as normal tap
-      handleSquareTap(currentDrag.from);
-      return;
-    }
-
-    const dropSq = squareFromClientPoint(e.clientX, e.clientY);
-    if (dropSq && dropSq !== currentDrag.from) {
-      if (!commitOrPromptPromotion(currentDrag.from, dropSq)) {
-        setSelectedSquare(null);
+  useLayoutEffect(() => {
+    setPendingPromotion(null);
+    const before = previous.current;
+    previous.current = pieces;
+    const skip = dropped.current;
+    dropped.current = null;
+    const board = boardRef.current;
+    if (!before || !board || editMode || reducedMotion()) return;
+    const removed = [...before].filter(([sq, code]) => pieces.get(sq) !== code);
+    const added = [...pieces].filter(([sq, code]) => before.get(sq) !== code);
+    // Arbitrary position imports aren't moves. Two destinations allow
+    // castling and undoing a capture (including en passant).
+    if (removed.length > 2 || added.length > 2) return;
+    const animations: Animation[] = [];
+    for (const [to, code] of added) {
+      const origin = removed.find(([sq, old]) => sq !== to && old === code)
+        ?? removed.find(([sq, old]) => old[0] === code[0] && (
+          (old[1] === 'P' && /[18]/.test(to)) || (code[1] === 'P' && /[18]/.test(sq))
+        ));
+      if (!origin) continue;
+      const target = board.querySelector<HTMLElement>('[data-square="' + to + '"]')!;
+      if (to !== skip) {
+        const start = squareToPercentCenter(origin[0], orientation);
+        const end = squareToPercentCenter(to, orientation);
+        const scale = board.clientWidth / 100;
+        const svg = target.querySelector('.board-sq__piece')!;
+        animations.push(svg.animate([
+          { transform: 'translate3d(' + (start.x - end.x) * scale + 'px,' + (start.y - end.y) * scale + 'px,0)', zIndex: 5 },
+          { transform: 'translate3d(0,0,0)', zIndex: 5 },
+        ], { duration: fast ? 65 : 190, easing: spring }));
+      }
+      if (removed.length > added.length) {
+        animations.push(target.querySelector('.capture-burst')!.animate([
+          { opacity: 1, transform: 'scale(.38)' }, { opacity: 0, transform: 'scale(1.25)' },
+        ], { delay: to === skip || fast ? 0 : 100, duration: fast ? 90 : 240, easing: 'ease-out' }));
       }
     }
-  };
+    return () => animations.forEach(animation => animation.cancel());
+  }, [pieces, orientation, editMode, fast]);
 
+  const promoAnchor = pendingPromotion && squareToPercentCenter(pendingPromotion.to, orientation);
   const orderedRanks = orientation === 'w' ? RANKS : [...RANKS].reverse();
   const orderedFiles = orientation === 'w' ? FILES : [...FILES].reverse();
 
   const primaryArrow =
-    suggestion && !editMode
+    suggestion && !editMode && !pendingPromotion
       ? renderArrowGeometry(suggestion.from, suggestion.to, orientation, 3.2)
       : null;
 
@@ -322,9 +304,8 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
     <div
       ref={boardRef}
       className={`chess-board ${editMode ? 'is-edit-mode' : ''}`}
-      onPointerMove={handlePointerMove}
-      onPointerUp={handlePointerUp}
-      onPointerCancel={() => setDragState(null)}
+      {...pointer.handlers}
+      onContextMenu={e => e.preventDefault()}
       data-board-theme={boardTheme}
       data-edit-brush={editMode ? editBrush : undefined}
     >
@@ -341,9 +322,11 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
             const piece = pieces.get(sq);
             const isSelected = selectedSquare === sq;
             const isLegalTarget = legalTargetsFromSelected.has(sq);
+            const capture = isLegalTarget && (piece || legalMoves.some(m =>
+              m.from === selectedSquare && m.to === sq && m.isEnPassant()));
             const isLastMove = lastMove?.from === sq || lastMove?.to === sq;
             const isCheck = checkedKingSquare === sq;
-            const isDraggingOrigin = dragState?.moved && dragState.from === sq;
+
             const isGhostTarget = ghostPiece?.square === sq;
 
             return (
@@ -359,7 +342,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
                 ]
                   .filter(Boolean)
                   .join(' ')}
-                onPointerDown={(e) => handlePointerDown(e, sq)}
+                onPointerDown={(e) => pointer.down(e, sq)}
                 data-square={sq}
               >
                 {/* Rank & File coordinates on outer edges */}
@@ -371,11 +354,11 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
                 )}
 
                 {/* Legal target indicator */}
-                {isLegalTarget && !piece && <span className="board-sq__dot" />}
-                {isLegalTarget && piece && <span className="board-sq__ring" />}
+                {isLegalTarget && !capture && <span className="board-sq__dot" />}
+                {capture && <span className="board-sq__ring" />}
 
                 {/* Subtle translucent ghost piece for suggested move */}
-                {isGhostTarget && ghostPiece && (
+                {isGhostTarget && !pendingPromotion && ghostPiece && (
                   <ChessPieceSvg
                     code={ghostPiece.code}
                     className="board-sq__ghost-piece"
@@ -383,8 +366,8 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
                   />
                 )}
 
-                {/* Actual piece */}
-                {piece && !isDraggingOrigin && (
+                <span className="capture-burst" />
+                {piece && (
                   <ChessPieceSvg code={piece} className="board-sq__piece" />
                 )}
               </div>
@@ -394,7 +377,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
       </div>
 
       {/* SVG Arrow Layer: High-contrast vivid orange primary arrow + subtle charcoal/white dashed reply arrow */}
-      <svg
+      {primaryArrow && <svg
         className="chess-board__arrows"
         viewBox="0 0 100 100"
         preserveAspectRatio="none"
@@ -445,40 +428,27 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
             />
             <polygon
               points={primaryArrow.headPoints}
-              fill="rgba(255, 170, 0, 0.94)"
+              fill="rgba(255, 170, 0, 0.88)"
             />
           </g>
         )}
-      </svg>
+      </svg>}
 
-      {/* Dragged floating piece */}
-      {dragState?.moved && (
-        <div
-          className="chess-board__drag-ghost"
-          style={{
-            left: dragState.clientX,
-            top: dragState.clientY,
-          }}
-        >
-          <ChessPieceSvg code={dragState.piece} className="chess-board__drag-svg" />
-        </div>
-      )}
+      {createPortal(<div aria-hidden="true" className="chess-board__drag-ghost" ref={pointer.overlay} />, document.body)}
 
-      {/* Inline promotion picker when Auto-Queen is disabled */}
-      {pendingPromotion && (
-        <div
-          className="promotion-overlay"
-          onClick={() => setPendingPromotion(null)}
-        >
-          <div
-            className="promotion-picker"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="promotion-picker__title">Promote Pawn</div>
-            <div className="promotion-picker__row">
+      {pendingPromotion && promoAnchor && (
+        <div className="promotion-overlay" onClick={() => {
+          dropped.current = null;
+          setPendingPromotion(null);
+        }}>
+          <div className="promotion-picker" role="group" aria-label="Promote pawn"
+            style={{ left: (promoAnchor.x - 6.25) + '%',
+              ...(promoAnchor.y < 50 ? { top: 0 } : { bottom: 0, flexDirection: 'column-reverse' }) }}
+            onClick={e => e.stopPropagation()}>
               {(['q', 'r', 'b', 'n'] as const).map((promo) => (
                 <button
                   key={promo}
+                  aria-label={'Promote to ' + ({ q: 'queen', r: 'rook', b: 'bishop', n: 'knight' })[promo]}
                   type="button"
                   className="promotion-picker__btn"
                   onClick={() => {
@@ -496,7 +466,6 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
                   />
                 </button>
               ))}
-            </div>
           </div>
         </div>
       )}

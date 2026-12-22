@@ -3,9 +3,20 @@ import type { Color, EngineConfig, TelemetryEntry } from '../engine';
 export interface TelemetrySummaryStats {
   totalMoves: number;
   engineMoves: number;
+  nonBookEngineMoves: number;
   avgCpl: number | null;
   avgMaiaProb: number | null;
   avgThinkMs: number | null;
+  /** Percentage of non-book engine moves with CPL >= 100 */
+  mistakeRatePct: number | null;
+  mistakeCount: number;
+  /** Percentage of critical positions (50-165cp gap) where SF #1 was played */
+  criticalTopMovePct: number | null;
+  criticalPositions: number;
+  /** Percentage of non-book engine moves matching Stockfish #1 */
+  engineTop1MatchPct: number | null;
+  /** Percentage of non-book engine moves inside Stockfish Top 3 */
+  engineTop3MatchPct: number | null;
   bookMoves: number;
   punisherSaves: number;
 }
@@ -15,23 +26,53 @@ export function computeTelemetryStats(entries: ReadonlyArray<TelemetryEntry>): T
   const maiaProbs: number[] = [];
   const thinkTimes: number[] = [];
   let engineMoves = 0;
+  let nonBookEngineMoves = 0;
+  let mistakeCount = 0;
+  let criticalPositions = 0;
+  let criticalTopHits = 0;
+  let sfTop1Matches = 0;
+  let sfTop3Matches = 0;
   let bookMoves = 0;
   let punisherSaves = 0;
 
   for (const e of entries) {
-    if (e.source === 'engine' || e.maiaProb !== null) {
+    const isBook = e.reason === 'book';
+    const isEngineScored = typeof e.cpl === 'number' && Number.isFinite(e.cpl);
+
+    if (e.source === 'engine' || e.maiaProb !== null || isEngineScored) {
       engineMoves += 1;
     }
-    if (typeof e.cpl === 'number' && Number.isFinite(e.cpl)) {
-      cpls.push(e.cpl);
+    if (isBook) {
+      bookMoves += 1;
+    } else if (isEngineScored) {
+      nonBookEngineMoves += 1;
+      cpls.push(e.cpl!);
+      if (e.cpl! >= 100) {
+        mistakeCount += 1;
+      }
+      const matchedTop1 = typeof e.matchedSfTop1 === 'boolean' ? e.matchedSfTop1 : e.cpl === 0;
+      if (matchedTop1) {
+        sfTop1Matches += 1;
+      }
+      const matchedTop3 =
+        typeof e.matchedSfTop3 === 'boolean' ? e.matchedSfTop3 : matchedTop1;
+      if (matchedTop3) {
+        sfTop3Matches += 1;
+      }
+      if (e.isCriticalPosition) {
+        criticalPositions += 1;
+        if (matchedTop1) {
+          criticalTopHits += 1;
+        }
+      }
     }
+
     if (typeof e.maiaProb === 'number' && Number.isFinite(e.maiaProb)) {
       maiaProbs.push(e.maiaProb);
     }
     if (typeof e.simulatedThinkMs === 'number' && Number.isFinite(e.simulatedThinkMs)) {
       thinkTimes.push(e.simulatedThinkMs);
     }
-    if (e.reason === 'book') bookMoves += 1;
     if (e.reason === 'punisher-mate' || e.reason === 'punisher-blunder') {
       punisherSaves += 1;
     }
@@ -43,9 +84,20 @@ export function computeTelemetryStats(entries: ReadonlyArray<TelemetryEntry>): T
   return {
     totalMoves: entries.length,
     engineMoves,
+    nonBookEngineMoves,
     avgCpl: avg(cpls),
     avgMaiaProb: avg(maiaProbs),
     avgThinkMs: avg(thinkTimes),
+    mistakeRatePct:
+      nonBookEngineMoves > 0 ? (mistakeCount / nonBookEngineMoves) * 100 : null,
+    mistakeCount,
+    criticalTopMovePct:
+      criticalPositions > 0 ? (criticalTopHits / criticalPositions) * 100 : null,
+    criticalPositions,
+    engineTop1MatchPct:
+      nonBookEngineMoves > 0 ? (sfTop1Matches / nonBookEngineMoves) * 100 : null,
+    engineTop3MatchPct:
+      nonBookEngineMoves > 0 ? (sfTop3Matches / nonBookEngineMoves) * 100 : null,
     bookMoves,
     punisherSaves,
   };
