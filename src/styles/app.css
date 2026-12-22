@@ -2003,3 +2003,8 @@ textarea {
   .top-bar :is(.top-chip, .icon-btn) { height: 40px; }
   .drawer-tab, .seg-btn, .btn-primary, .btn-secondary { min-height: 42px; }
 }
+
+.update-download { display: grid; gap: 6px; margin: 12px 0; }
+.update-download .btn-primary { min-height: 46px; font-size: 14px; height: auto; padding: 9px; flex-wrap: wrap; }
+.update-download .btn-primary span { font-size: 12px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.update-download .field-hint { text-align: center; margin: 0; }

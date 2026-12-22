@@ -2664,7 +2664,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "ryanengine"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "futures-util",
  "if-addrs",
@@ -2673,10 +2673,12 @@ dependencies = [
  "rand",
  "serde",
  "serde_json",
+ "sha2",
  "tauri",
  "tauri-build",
  "tauri-plugin-opener",
  "tauri-plugin-websocket",
+ "tempfile",
  "tokio",
  "tokio-tungstenite",
 ]

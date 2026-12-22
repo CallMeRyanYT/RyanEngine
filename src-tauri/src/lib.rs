@@ -2,6 +2,7 @@ use tauri_plugin_opener::OpenerExt;
 
 mod overlay;
 mod relay;
+mod updates;
 
 #[cfg(windows)]
 #[tauri::command]
@@ -57,7 +58,10 @@ pub fn run() {
     #[cfg(windows)]
     let builder = builder.invoke_handler(tauri::generate_handler![
         open_releases,
+        updates::open_update,
         open_extension,
+        updates::download_installer,
+        updates::show_installer,
         relay::interfaces,
         relay::start_host,
         relay::stop_host,
@@ -80,6 +84,7 @@ pub fn run() {
     #[cfg(not(windows))]
     let builder = builder.invoke_handler(tauri::generate_handler![
         open_releases,
+        updates::open_update,
         relay::stop_host,
         relay::start_phone_relay,
         relay::stop_phone_relay,

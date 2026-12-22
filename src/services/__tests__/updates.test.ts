@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { checkLatest, compareVersions } from '../updates';
+import { browserDownloadUrl, checkLatest, compareVersions, downloadUpdate, installedVersion } from '../updates';
 
 describe('Release checks', () => {
   afterEach(() => vi.unstubAllGlobals());
@@ -9,6 +9,26 @@ describe('Release checks', () => {
     expect(compareVersions('1.0', '1.0.0')).toBe(0);
     expect(compareVersions('v1.2.0', '1.2.1')).toBeLessThan(0);
     expect(() => compareVersions('failed', '1.2.0')).toThrow();
+  });
+
+  it('targets the exact checked tag and the matching file, without any token', () => {
+    const prefix = 'https://github.com/CallMeRyanYT/RyanEngine/releases/download/v1.4.0/';
+    expect(browserDownloadUrl('v1.4.0', false)).toBe(prefix + 'RyanEngine_1.4.0_x64-setup.exe');
+    expect(browserDownloadUrl('v1.4.0', true)).toBe(prefix + 'RyanEngine-1.4.0-universal.apk');
+    for (const bad of ['v1.4/path', 'v1.4.0?url=test', 'v1.4.0#', 'v1.4..', 'https://example.org']) {
+      expect(() => browserDownloadUrl(bad, true)).toThrow();
+    }
+  });
+
+  it('refuses current, older or invalid releases and opens only a newer asset', async () => {
+    const open = vi.fn();
+    vi.stubGlobal('window', { open });
+    for (const tag of [installedVersion, 'v1.0', 'v1.0.1/other']) {
+      await expect(downloadUpdate(tag)).rejects.toThrow();
+    }
+    expect(open).not.toHaveBeenCalled();
+    await expect(downloadUpdate('v99.0.0')).resolves.toBe('browser');
+    expect(open).toHaveBeenCalledWith(browserDownloadUrl('v99.0.0', false), '_blank', 'noopener,noreferrer');
   });
 
   it('uses the connected PC for private releases without sending credentials', async () => {

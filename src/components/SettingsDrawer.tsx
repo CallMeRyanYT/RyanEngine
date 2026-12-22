@@ -32,7 +32,7 @@ import {
   downloadTextFile,
 } from '../services/telemetryExport';
 import { SyncPanel, type SyncProps } from './SyncPanel';
-import { UpdatesPanel } from './UpdatesPanel';
+import { UpdatesPanel, useUpdateStatus } from './UpdatesPanel';
 import type { WorkerHealthStatus } from '../services/workerBridge';
 import { ChessPieceSvg, type PieceCode } from './ChessPieces';
 import type { BoardTheme } from './ChessBoard';
@@ -194,6 +194,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
     }, 180);
   };
 
+  const update = useUpdateStatus();
   if (!usePresence(open)) return null;
 
   const isConnected = sync.relayStatus !== 'disconnected';
@@ -254,7 +255,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
           {activeTab === 'engine' && (
             <div className="drawer-section-stack">
               <SyncPanel {...sync} />
-              <UpdatesPanel connected={sync.relayStatus === 'connected'} viaRelay={onCheckRelayVersion} />
+              <UpdatesPanel update={update} connected={sync.relayStatus === 'connected'} viaRelay={onCheckRelayVersion} />
 
               {/* Engine Mode, 2-Mode Elo Toggle & Opening Persona */}
               <section className="panel-card">

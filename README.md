@@ -166,7 +166,9 @@ The optional legacy Node server (`cd relay/server`, then `npm ci` and `npm start
 
 ### Check for updates
 
-**Settings → Engine & Sync → Check for updates** compares the installed version with the latest GitHub release. On Windows, install GitHub CLI in its standard Program Files location and sign in with `gh auth login` using an account that can read the repository. A paired Android app can request just the version tag through the Windows app. For a direct check, supply a fine-grained token with read-only Contents access for this repo. The app clears that field on check. Use **GitHub** to open the latest release in a signed-in browser and choose a download. Installation is manual.
+**Settings → Engine & Sync → Check for updates** compares the installed version with the latest GitHub release. On Windows, install GitHub CLI in its standard Program Files location and sign in with `gh auth login` using an account that can read the repository. A paired Android app can request just the version tag through the Windows app. For a direct check, supply a fine-grained token with read-only Contents access for this repo. The app clears that field on check. If a newer release is available, press **Download update**. On Windows, the app uses GitHub CLI to download and verify the installer. Press **Show in Downloads** and run the installer to finish. If the CLI fails, use **Download in browser**. Android opens the APK for your device in the browser. Sign in to GitHub there with access to this private repository, then open the downloaded APK. The one-time check token is never passed to the browser. **GitHub** opens the release page for other downloads.
+
+Versions through 1.4.0 require a one-time manual installation of 1.4.1 or later to get the download button.
 
 ---
 

@@ -64,7 +64,7 @@ pub async fn latest_version() -> Result<String, String> {
 }
 
 #[cfg(windows)]
-async fn query_github() -> Result<String, String> {
+pub(crate) fn github_cli() -> Result<tokio::process::Command, String> {
     use std::path::PathBuf;
     let gh = std::env::var_os("ProgramFiles")
         .map(PathBuf::from)
@@ -74,9 +74,16 @@ async fn query_github() -> Result<String, String> {
     if !gh.is_absolute() || !gh.is_file() {
         return Err("GitHub CLI is unavailable on this PC.".into());
     }
+    let mut command = tokio::process::Command::new(gh);
+    command.env("GH_PROMPT_DISABLED", "1").creation_flags(0x08000000).kill_on_drop(true);
+    Ok(command)
+}
+
+#[cfg(windows)]
+async fn query_github() -> Result<String, String> {
     let output = timeout(
         Duration::from_secs(12),
-        tokio::process::Command::new(gh)
+        github_cli()?
             .args([
                 "api",
                 "--hostname",
@@ -85,9 +92,6 @@ async fn query_github() -> Result<String, String> {
                 "--jq",
                 ".tag_name",
             ])
-            .env("GH_PROMPT_DISABLED", "1")
-            .creation_flags(0x08000000)
-            .kill_on_drop(true)
             .output(),
     )
     .await

@@ -1,6 +1,6 @@
 [package]
 name = "ryanengine"
-version = "1.4.0"
+version = "1.4.1"
 description = "RyanEngine — 100% offline cross-platform blitz chess companion"
 authors = ["RyanEngine"]
 edition = "2021"
@@ -26,6 +26,8 @@ futures-util = { version = "0.3", features = ["sink"] }
 tokio = { version = "1", features = ["process"] }
 if-addrs = "0.16"
 rand = "0.10"
+sha2 = "0.11"
+tempfile = "3"
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"

@@ -10,6 +10,33 @@ export async function openReleases() {
   else window.open(`https://github.com/${repo}/releases/latest`, '_blank', 'noopener,noreferrer');
 }
 
+export const androidDevice = typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent);
+
+export function browserDownloadUrl(tag: string, android: boolean) {
+  if (!/^v?\d+\.\d+(?:\.\d+)?$/.test(tag) || tag.length > 48) {
+    throw new Error('Invalid update version.');
+  }
+  const version = tag.replace(/^v/, '');
+  const file = android ? `RyanEngine-${version}-universal.apk` : `RyanEngine_${version}_x64-setup.exe`;
+  return `https://github.com/${repo}/releases/download/${tag}/${file}`;
+}
+
+export async function downloadUpdate(tag: string, browser = false) {
+  if (compareVersions(tag, installedVersion) <= 0) throw new Error('No newer release available.');
+  const url = browserDownloadUrl(tag, androidDevice);
+  if (windowsApp && !browser) {
+    await invoke('download_installer', { tag });
+    return 'saved';
+  }
+  if (isTauri()) await invoke('open_update', { tag });
+  else window.open(url, '_blank', 'noopener,noreferrer');
+  return 'browser';
+}
+
+export function showInstaller(tag: string) {
+  return invoke<void>('show_installer', { tag });
+}
+
 export function compareVersions(tag: string, installed: string): number {
   function parts(value: string) {
     const match = /^v?(\d+)\.(\d+)(?:\.(\d+))?$/.exec(value);
