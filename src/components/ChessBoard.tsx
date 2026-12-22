@@ -13,11 +13,20 @@ export interface BoardMoveInput {
   promotion?: 'q' | 'r' | 'b' | 'n';
 }
 
+export interface SecondaryMoveArrow {
+  from: string;
+  to: string;
+  san?: string;
+}
+
 interface ChessBoardProps {
   fen: string;
   orientation: Color;
   boardTheme: BoardTheme;
   suggestion: EngineSuggestion | null;
+  opponentThreat?: SecondaryMoveArrow | null;
+  showOpponentArrow?: boolean;
+  showGhostPiece?: boolean;
   lastMove: { from: string; to: string } | null;
   smartOneTap: boolean;
   fast: boolean;
@@ -47,39 +56,164 @@ function squareToPercentCenter(
   };
 }
 
-function renderArrowGeometry(
+interface SleekArrowGeometry {
+  isKnight: boolean;
+  /** Start point of the shaft (offset ~18% from origin square center) */
+  startX: number;
+  startY: number;
+  /** Tip point of the arrowhead */
+  tipX: number;
+  tipY: number;
+  /** Clean SVG path for the shaft, terminating cleanly BEFORE/AT the arrowhead base */
+  shaftPath: string;
+  /** For straight primary arrows, a sleek tapered polygon widening toward the arrowhead base */
+  taperedShaftPolygon: string | null;
+  /** Pointed geometric arrowhead polygon */
+  headPoints: string;
+}
+
+/**
+ * Compute crisp, modern vector arrow geometry in 0..100 SVG viewBox coordinates:
+ * - Supports smooth rounded 90-degree L-shaped Knight arrows (`|df|=1,|dr|=2` or `|df|=2,|dr|=1`).
+ * - Offsets shaft origin ~18% of square width (`2.25` units) away from piece center.
+ * - Ends the shaft cleanly at `base - shaftGap` so shafts/dashes NEVER bleed underneath the arrowhead!
+ */
+function buildSleekArrowGeometry(
   from: string,
   to: string,
   orientation: Color,
-  shortenTip = 3.2
-): { x1: number; y1: number; x2: number; y2: number; headPoints: string } {
+  options: {
+    headLen?: number;
+    headHalfW?: number;
+    tailHalfW?: number;
+    neckHalfW?: number;
+    shaftGapBeforeBase?: number;
+  } = {}
+): SleekArrowGeometry {
   const start = squareToPercentCenter(from, orientation);
   const end = squareToPercentCenter(to, orientation);
+
+  const df = Math.abs(from.charCodeAt(0) - to.charCodeAt(0));
+  const dr = Math.abs(Number(from[1]) - Number(to[1]));
+  const isKnight = (df === 1 && dr === 2) || (df === 2 && dr === 1);
+
+  const originOffset = 2.25; // ~18% of 12.5 square width
+  const tipInset = 1.15;
+  const headLen = options.headLen ?? 4.25;
+  const headHalfW = options.headHalfW ?? 2.85;
+  const tailHalfW = options.tailHalfW ?? 0.78;
+  const neckHalfW = options.neckHalfW ?? 1.15;
+  const shaftGap = options.shaftGapBeforeBase ?? 0;
+
+  if (isKnight) {
+    // Route along the 2-square leg first, then turn 90 degrees smoothly into the 1-square leg
+    const dx = end.x - start.x;
+    const dy = end.y - start.y;
+    const horizontalFirst = Math.abs(dx) > Math.abs(dy);
+    const cornerX = horizontalFirst ? end.x : start.x;
+    const cornerY = horizontalFirst ? start.y : end.y;
+
+    // Leg 1 direction (start -> corner)
+    const l1x = cornerX - start.x;
+    const l1y = cornerY - start.y;
+    const l1Len = Math.hypot(l1x, l1y) || 1;
+    const u1x = l1x / l1Len;
+    const u1y = l1y / l1Len;
+
+    // Leg 2 direction (corner -> end)
+    const l2x = end.x - cornerX;
+    const l2y = end.y - cornerY;
+    const l2Len = Math.hypot(l2x, l2y) || 1;
+    const u2x = l2x / l2Len;
+    const u2y = l2y / l2Len;
+
+    const startX = start.x + u1x * originOffset;
+    const startY = start.y + u1y * originOffset;
+    const tipX = end.x - u2x * tipInset;
+    const tipY = end.y - u2y * tipInset;
+    const baseX = tipX - u2x * headLen;
+    const baseY = tipY - u2y * headLen;
+    const shaftEndX = baseX - u2x * shaftGap;
+    const shaftEndY = baseY - u2y * shaftGap;
+
+    const cornerRadius = Math.min(3.3, l1Len * 0.28, l2Len * 0.34);
+    const preCornerX = cornerX - u1x * cornerRadius;
+    const preCornerY = cornerY - u1y * cornerRadius;
+    const postCornerX = cornerX + u2x * cornerRadius;
+    const postCornerY = cornerY + u2y * cornerRadius;
+
+    const px = -u2y;
+    const py = u2x;
+    const headPoints = [
+      `${tipX.toFixed(2)},${tipY.toFixed(2)}`,
+      `${(baseX + px * headHalfW).toFixed(2)},${(baseY + py * headHalfW).toFixed(2)}`,
+      `${(baseX - px * headHalfW).toFixed(2)},${(baseY - py * headHalfW).toFixed(2)}`,
+    ].join(' ');
+
+    const shaftPath = `M ${startX.toFixed(2)} ${startY.toFixed(2)} L ${preCornerX.toFixed(
+      2
+    )} ${preCornerY.toFixed(2)} Q ${cornerX.toFixed(2)} ${cornerY.toFixed(2)} ${postCornerX.toFixed(
+      2
+    )} ${postCornerY.toFixed(2)} L ${shaftEndX.toFixed(2)} ${shaftEndY.toFixed(2)}`;
+
+    return {
+      isKnight: true,
+      startX,
+      startY,
+      tipX,
+      tipY,
+      shaftPath,
+      taperedShaftPolygon: null,
+      headPoints,
+    };
+  }
+
+  // Straight move (rank, file, or diagonal)
   const dx = end.x - start.x;
   const dy = end.y - start.y;
   const len = Math.hypot(dx, dy) || 1;
   const ux = dx / len;
   const uy = dy / len;
-
-  const x1 = start.x + ux * 1.4;
-  const y1 = start.y + uy * 1.4;
-  const tipX = end.x - ux * 1.2;
-  const tipY = end.y - uy * 1.2;
-  const x2 = end.x - ux * shortenTip;
-  const y2 = end.y - uy * shortenTip;
-
-  const headLen = 3.8;
-  const headWidth = 2.7;
-  const baseX = tipX - ux * headLen;
-  const baseY = tipY - uy * headLen;
   const px = -uy;
   const py = ux;
 
-  const p1 = `${tipX},${tipY}`;
-  const p2 = `${baseX + px * headWidth},${baseY + py * headWidth}`;
-  const p3 = `${baseX - px * headWidth},${baseY - py * headWidth}`;
+  const startX = start.x + ux * originOffset;
+  const startY = start.y + uy * originOffset;
+  const tipX = end.x - ux * tipInset;
+  const tipY = end.y - uy * tipInset;
+  const baseX = tipX - ux * headLen;
+  const baseY = tipY - uy * headLen;
+  const shaftEndX = baseX - ux * shaftGap;
+  const shaftEndY = baseY - uy * shaftGap;
 
-  return { x1, y1, x2, y2, headPoints: `${p1} ${p2} ${p3}` };
+  const headPoints = [
+    `${tipX.toFixed(2)},${tipY.toFixed(2)}`,
+    `${(baseX + px * headHalfW).toFixed(2)},${(baseY + py * headHalfW).toFixed(2)}`,
+    `${(baseX - px * headHalfW).toFixed(2)},${(baseY - py * headHalfW).toFixed(2)}`,
+  ].join(' ');
+
+  // Sleek tapered vector shaft (narrow tail -> wider neck flush at arrowhead base)
+  const taperedShaftPolygon = [
+    `${(startX + px * tailHalfW).toFixed(2)},${(startY + py * tailHalfW).toFixed(2)}`,
+    `${(baseX + px * neckHalfW).toFixed(2)},${(baseY + py * neckHalfW).toFixed(2)}`,
+    `${(baseX - px * neckHalfW).toFixed(2)},${(baseY - py * neckHalfW).toFixed(2)}`,
+    `${(startX - px * tailHalfW).toFixed(2)},${(startY - py * tailHalfW).toFixed(2)}`,
+  ].join(' ');
+
+  const shaftPath = `M ${startX.toFixed(2)} ${startY.toFixed(2)} L ${shaftEndX.toFixed(
+    2
+  )} ${shaftEndY.toFixed(2)}`;
+
+  return {
+    isKnight: false,
+    startX,
+    startY,
+    tipX,
+    tipY,
+    shaftPath,
+    taperedShaftPolygon,
+    headPoints,
+  };
 }
 
 export const ChessBoard: React.FC<ChessBoardProps> = ({
@@ -87,6 +221,9 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
   orientation,
   boardTheme,
   suggestion,
+  opponentThreat = null,
+  showOpponentArrow = true,
+  showGhostPiece = false,
   lastMove,
   smartOneTap,
   autoQueen,
@@ -153,9 +290,9 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
     return set;
   }, [legalMoves, selectedSquare]);
 
-  // Ghost piece on suggestion destination square
+  // Optional soft 35% ghost silhouette on primary destination square (OFF by default -> uses subtle target ring)
   const ghostPiece = useMemo<{ square: Square; code: PieceCode } | null>(() => {
-    if (!suggestion || editMode) return null;
+    if (!suggestion || editMode || !showGhostPiece) return null;
     const fromPiece = pieces.get(suggestion.from as Square);
     if (!fromPiece) return null;
     const finalCode = suggestion.promotion
@@ -165,7 +302,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
       square: suggestion.to as Square,
       code: finalCode,
     };
-  }, [suggestion, pieces, editMode]);
+  }, [suggestion, pieces, editMode, showGhostPiece]);
 
   const commitOrPromptPromotion = (from: Square, to: Square) => {
     const matching = legalMoves.filter((m) => m.from === from && m.to === to);
@@ -196,20 +333,16 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
     const pieceAtSq = pieces.get(sq);
     const turn = chess.turn();
 
-    // 1. If a piece is already selected and tapped square is a legal target -> move
     if (selectedSquare && legalTargetsFromSelected.has(sq)) {
       commitOrPromptPromotion(selectedSquare, sq);
       return;
     }
 
-    // 2. Tap on our own piece (current side-to-move) -> select/toggle
     if (pieceAtSq && pieceAtSq[0] === turn) {
       setSelectedSquare(selectedSquare === sq ? null : sq);
       return;
     }
 
-    // 3. Smart One-Tap Move: tapping an empty square or enemy piece immediately moves
-    //    if EXACTLY ONE legal piece (unique origin square) can reach `sq`!
     if (!selectedSquare && smartOneTap) {
       const reaching = legalMoves.filter((m) => m.to === sq);
       const uniqueOrigins = new Set(reaching.map((m) => m.from));
@@ -251,8 +384,6 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
     if (!before || !board || editMode || reducedMotion()) return;
     const removed = [...before].filter(([sq, code]) => pieces.get(sq) !== code);
     const added = [...pieces].filter(([sq, code]) => before.get(sq) !== code);
-    // Arbitrary position imports aren't moves. Two destinations allow
-    // castling and undoing a capture (including en passant).
     if (removed.length > 2 || added.length > 2) return;
     const animations: Animation[] = [];
     for (const [to, code] of added) {
@@ -287,17 +418,32 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
 
   const primaryArrow =
     suggestion && !editMode && !pendingPromotion
-      ? renderArrowGeometry(suggestion.from, suggestion.to, orientation, 3.2)
+      ? buildSleekArrowGeometry(suggestion.from, suggestion.to, orientation, {
+          headLen: 4.3,
+          headHalfW: 2.9,
+          tailHalfW: 0.78,
+          neckHalfW: 1.15,
+          shaftGapBeforeBase: 0,
+        })
       : null;
 
-  const expectedReplyArrow =
-    suggestion?.expectedReply && !editMode
-      ? renderArrowGeometry(
-          suggestion.expectedReply.from,
-          suggestion.expectedReply.to,
-          orientation,
-          3.1
-        )
+  const secondarySource: SecondaryMoveArrow | null =
+    showOpponentArrow && !editMode && !pendingPromotion
+      ? suggestion?.expectedReply ?? opponentThreat
+      : null;
+
+  const secondaryArrow = secondarySource
+    ? buildSleekArrowGeometry(secondarySource.from, secondarySource.to, orientation, {
+        headLen: 3.7,
+        headHalfW: 2.45,
+        // Terminate dashed path cleanly BEFORE the arrowhead base (zero overlap!)
+        shaftGapBeforeBase: 0.55,
+      })
+    : null;
+
+  const suggestionTargetSquare =
+    suggestion && !editMode && !pendingPromotion && !showGhostPiece
+      ? (suggestion.to as Square)
       : null;
 
   return (
@@ -313,9 +459,6 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
         {orderedRanks.map((rank, rIdx) =>
           orderedFiles.map((file, fIdx) => {
             const sq = `${file}${rank}` as Square;
-            // Strict FIDE / Chess.com square color parity:
-            // a=0..h=7, rank1=0..rank8=7 -> LIGHT when (fileIndex + rankIndex) % 2 === 1
-            // Ensures a8 & h1 are always LIGHT and h8 & a1 are always DARK in BOTH orientations.
             const fileIndex = FILES.indexOf(file);
             const rankIndex = Number(rank) - 1;
             const isLight = (fileIndex + rankIndex) % 2 === 1;
@@ -326,8 +469,8 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
               m.from === selectedSquare && m.to === sq && m.isEnPassant()));
             const isLastMove = lastMove?.from === sq || lastMove?.to === sq;
             const isCheck = checkedKingSquare === sq;
-
             const isGhostTarget = ghostPiece?.square === sq;
+            const isSuggestionRing = suggestionTargetSquare === sq;
 
             return (
               <div
@@ -345,7 +488,6 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
                 onPointerDown={(e) => pointer.down(e, sq)}
                 data-square={sq}
               >
-                {/* Rank & File coordinates on outer edges */}
                 {fIdx === 0 && (
                   <span className="board-sq__coord board-sq__coord--rank">{rank}</span>
                 )}
@@ -353,16 +495,16 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
                   <span className="board-sq__coord board-sq__coord--file">{file}</span>
                 )}
 
-                {/* Legal target indicator */}
                 {isLegalTarget && !capture && <span className="board-sq__dot" />}
                 {capture && <span className="board-sq__ring" />}
 
-                {/* Subtle translucent ghost piece for suggested move */}
+                {/* Subtle modern destination ring (default) or optional soft 35% ghost silhouette */}
+                {isSuggestionRing && <span className="board-sq__target-ring" aria-hidden="true" />}
                 {isGhostTarget && !pendingPromotion && ghostPiece && (
                   <ChessPieceSvg
                     code={ghostPiece.code}
                     className="board-sq__ghost-piece"
-                    opacity={0.42}
+                    opacity={0.35}
                   />
                 )}
 
@@ -376,63 +518,106 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
         )}
       </div>
 
-      {/* SVG Arrow Layer: High-contrast vivid orange primary arrow + subtle charcoal/white dashed reply arrow */}
-      {primaryArrow && <svg
-        className="chess-board__arrows"
-        viewBox="0 0 100 100"
-        preserveAspectRatio="none"
-        aria-hidden="true"
-      >
-        {expectedReplyArrow && (
-          <g className="arrow-expected-reply">
-            {/* Subtle white halo behind dashed charcoal arrow for crisp readability on both dark green and cream */}
-            <line
-              x1={expectedReplyArrow.x1}
-              y1={expectedReplyArrow.y1}
-              x2={expectedReplyArrow.x2}
-              y2={expectedReplyArrow.y2}
-              stroke="rgba(255, 255, 255, 0.48)"
-              strokeWidth="2.1"
-              strokeLinecap="round"
-              strokeDasharray="2.5 2.1"
-            />
-            <line
-              x1={expectedReplyArrow.x1}
-              y1={expectedReplyArrow.y1}
-              x2={expectedReplyArrow.x2}
-              y2={expectedReplyArrow.y2}
-              stroke="rgba(15, 23, 42, 0.72)"
-              strokeWidth="1.35"
-              strokeLinecap="round"
-              strokeDasharray="2.5 2.1"
-            />
-            <polygon
-              points={expectedReplyArrow.headPoints}
-              fill="rgba(15, 23, 42, 0.76)"
-              stroke="rgba(255, 255, 255, 0.55)"
-              strokeWidth="0.4"
-            />
-          </g>
-        )}
+      {/* Revamped Sleek Dual-Side SVG Move Arrow Layer (supports bent L-shaped Knight paths!) */}
+      {(primaryArrow || secondaryArrow) && (
+        <svg
+          className="chess-board__arrows"
+          viewBox="0 0 100 100"
+          preserveAspectRatio="none"
+          aria-hidden="true"
+        >
+          <defs>
+            {primaryArrow && (
+              <linearGradient
+                id="ryan-primary-arrow-grad"
+                gradientUnits="userSpaceOnUse"
+                x1={primaryArrow.startX}
+                y1={primaryArrow.startY}
+                x2={primaryArrow.tipX}
+                y2={primaryArrow.tipY}
+              >
+                <stop offset="0%" stopColor="#FBBF24" />
+                <stop offset="100%" stopColor="#F59E0B" />
+              </linearGradient>
+            )}
+            <filter id="ryan-arrow-shadow" x="-20%" y="-20%" width="140%" height="140%">
+              <feDropShadow
+                dx="0"
+                dy="0.45"
+                stdDeviation="0.55"
+                floodColor="#020617"
+                floodOpacity="0.42"
+              />
+            </filter>
+          </defs>
 
-        {primaryArrow && (
-          <g className="arrow-suggestion">
-            <line
-              x1={primaryArrow.x1}
-              y1={primaryArrow.y1}
-              x2={primaryArrow.x2}
-              y2={primaryArrow.y2}
-              stroke="rgba(255, 170, 0, 0.88)"
-              strokeWidth="2.55"
-              strokeLinecap="round"
-            />
-            <polygon
-              points={primaryArrow.headPoints}
-              fill="rgba(255, 170, 0, 0.88)"
-            />
-          </g>
-        )}
-      </svg>}
+          {/* Secondary Arrow: Opponent's Best Reply / Threat (Cool Slate-Cyan Dashed, Zero Overlap!) */}
+          {secondaryArrow && (
+            <g className="arrow-expected-reply" opacity="0.76" filter="url(#ryan-arrow-shadow)">
+              <path
+                d={secondaryArrow.shaftPath}
+                fill="none"
+                stroke="#F8FAFC"
+                strokeWidth="2.15"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                strokeDasharray="2.2 1.85"
+                opacity="0.78"
+              />
+              <path
+                d={secondaryArrow.shaftPath}
+                fill="none"
+                stroke="#38BDF8"
+                strokeWidth="1.35"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                strokeDasharray="2.2 1.85"
+              />
+              <polygon
+                points={secondaryArrow.headPoints}
+                fill="#38BDF8"
+                stroke="#F8FAFC"
+                strokeWidth="0.42"
+                strokeLinejoin="round"
+              />
+            </g>
+          )}
+
+          {/* Primary Arrow: Your Recommended Move (Tapered Amber-Gold Gradient + Soft Shadow) */}
+          {primaryArrow && (
+            <g className="arrow-suggestion" opacity="0.88" filter="url(#ryan-arrow-shadow)">
+              {primaryArrow.taperedShaftPolygon ? (
+                <>
+                  <circle
+                    cx={primaryArrow.startX}
+                    cy={primaryArrow.startY}
+                    r="0.78"
+                    fill="#FBBF24"
+                  />
+                  <polygon
+                    points={primaryArrow.taperedShaftPolygon}
+                    fill="url(#ryan-primary-arrow-grad)"
+                  />
+                </>
+              ) : (
+                <path
+                  d={primaryArrow.shaftPath}
+                  fill="none"
+                  stroke="url(#ryan-primary-arrow-grad)"
+                  strokeWidth="2.1"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              )}
+              <polygon
+                points={primaryArrow.headPoints}
+                fill="url(#ryan-primary-arrow-grad)"
+                strokeLinejoin="round"
+              />
+            </g>
+          )}
+        </svg>
+      )}
 
       {createPortal(<div aria-hidden="true" className="chess-board__drag-ghost" ref={pointer.overlay} />, document.body)}
 

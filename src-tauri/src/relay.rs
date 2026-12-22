@@ -157,12 +157,16 @@ pub async fn stop_phone_relay(host: tauri::State<'_, Host>) -> Result<(), String
     stop_host(host).await
 }
 
-#[tauri::command]
-pub async fn stop_host(host: tauri::State<'_, Host>) -> Result<(), String> {
+pub async fn shutdown_host(host: &Host) {
     if let Some(task) = host.0.lock().await.take() {
         task.abort();
         let _ = task.await;
     }
+}
+
+#[tauri::command]
+pub async fn stop_host(host: tauri::State<'_, Host>) -> Result<(), String> {
+    shutdown_host(&host).await;
     Ok(())
 }
 

@@ -33,9 +33,20 @@ import {
 } from '../services/telemetryExport';
 import { SyncPanel, type SyncProps } from './SyncPanel';
 import { UpdatesPanel, useUpdateStatus } from './UpdatesPanel';
+import { windowsApp } from '../services/updates';
 import type { WorkerHealthStatus } from '../services/workerBridge';
 import { ChessPieceSvg, type PieceCode } from './ChessPieces';
 import type { BoardTheme } from './ChessBoard';
+
+export interface SyncDebugInfo {
+  rawFen: string;
+  committedFen: string;
+  turn: Color;
+  orientation: string;
+  source: string;
+  kind: string;
+  timestamp: number;
+}
 
 type DrawerTab = 'engine' | 'editor' | 'telemetry';
 
@@ -54,6 +65,13 @@ interface SettingsDrawerProps extends SyncProps {
   onAutoQueenChange: (v: boolean) => void;
   autoApplyMyMove: boolean;
   onAutoApplyMyMoveChange: (v: boolean) => void;
+  showOpponentArrow: boolean;
+  onShowOpponentArrowChange: (v: boolean) => void;
+  showGhostPiece: boolean;
+  onShowGhostPieceChange: (v: boolean) => void;
+  minimizeToTray: boolean;
+  onMinimizeToTrayChange: (v: boolean) => void;
+  lastSyncDebug: SyncDebugInfo | null;
   fastAnimations: boolean;
   onFastAnimationsChange: (value: boolean) => void;
   boardTheme: BoardTheme;
@@ -97,6 +115,13 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   onAutoQueenChange,
   autoApplyMyMove,
   onAutoApplyMyMoveChange,
+  showOpponentArrow,
+  onShowOpponentArrowChange,
+  showGhostPiece,
+  onShowGhostPieceChange,
+  minimizeToTray,
+  onMinimizeToTrayChange,
+  lastSyncDebug,
   fastAnimations,
   onFastAnimationsChange,
   boardTheme,
@@ -436,12 +461,50 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                 </div>
                 <label className="toggle-row mt-12">
                   <div>
+                    <strong>Show Opponent Reply Arrow</strong>
+                    <span>Draws opponent’s best/expected reply in cool dashed cyan (both turns)</span>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={showOpponentArrow}
+                    onChange={(e) => onShowOpponentArrowChange(e.target.checked)}
+                  />
+                </label>
+
+                <label className="toggle-row mt-8">
+                  <div>
+                    <strong>Soft Ghost Piece Silhouette</strong>
+                    <span>Show a 35% ghost piece on target square instead of subtle target ring</span>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={showGhostPiece}
+                    onChange={(e) => onShowGhostPieceChange(e.target.checked)}
+                  />
+                </label>
+
+                <label className="toggle-row mt-8">
+                  <div>
                     <strong>Fast Blitz Animations</strong>
                     <span>Shorter slides and transitions. Always on in Low Time.</span>
                   </div>
                   <input type="checkbox" checked={fastAnimations}
                     onChange={e => onFastAnimationsChange(e.target.checked)} />
                 </label>
+
+                {windowsApp && (
+                  <label className="toggle-row mt-8">
+                    <div>
+                      <strong>Minimize to Tray on Close</strong>
+                      <span>Hide window to Windows System Tray when closed to keep Phone Sync alive</span>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={minimizeToTray}
+                      onChange={(e) => onMinimizeToTrayChange(e.target.checked)}
+                    />
+                  </label>
+                )}
               </section>
 
               {/* Fine-Tune Sliders */}
@@ -844,6 +907,34 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                     </strong>
                   </div>
                 </div>
+              </section>
+
+              <section className="panel-card">
+                <h3>Sync Debug (Live Mirror)</h3>
+                {lastSyncDebug ? (
+                  <div className="health-list">
+                    <div className="health-row">
+                      <span>Side to Move / Orientation</span>
+                      <strong className="text-emerald">
+                        {lastSyncDebug.turn === 'w' ? 'White (w)' : 'Black (b)'} · {lastSyncDebug.orientation}
+                      </strong>
+                    </div>
+                    <div className="health-row">
+                      <span>Transition / Source</span>
+                      <strong>
+                        {lastSyncDebug.kind} ({lastSyncDebug.source}) ·{' '}
+                        {new Date(lastSyncDebug.timestamp).toLocaleTimeString()}
+                      </strong>
+                    </div>
+                    <div className="telemetry-fen">Committed: {lastSyncDebug.committedFen}</div>
+                    <div className="telemetry-fen">Raw Relay: {lastSyncDebug.rawFen}</div>
+                  </div>
+                ) : (
+                  <p className="field-hint">
+                    No Live Sync board frame received yet. Connect PC Sync or Phone Sync to inspect
+                    live FEN + active turn (`w`/`b`).
+                  </p>
+                )}
               </section>
 
               <section className="panel-card">

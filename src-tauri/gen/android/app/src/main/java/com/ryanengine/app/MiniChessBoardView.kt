@@ -61,19 +61,32 @@ class MiniChessBoardView(context: Context) : View(context) {
   }
 
   private val arrowLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-    color = Color.argb(225, 255, 170, 0)
+    color = Color.argb(226, 245, 158, 11) // Amber-gold #F59E0B
     style = Paint.Style.STROKE
     strokeCap = Paint.Cap.ROUND
+    strokeJoin = Paint.Join.ROUND
   }
   private val arrowHeadPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-    color = Color.argb(225, 255, 170, 0)
+    color = Color.argb(232, 245, 158, 11)
     style = Paint.Style.FILL
   }
-  private val replyLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-    color = Color.argb(165, 30, 41, 59)
+  private val replyHaloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    color = Color.argb(170, 248, 250, 252)
     style = Paint.Style.STROKE
     strokeCap = Paint.Cap.ROUND
-    pathEffect = DashPathEffect(floatArrayOf(10f, 8f), 0f)
+    strokeJoin = Paint.Join.ROUND
+    pathEffect = DashPathEffect(floatArrayOf(9f, 7f), 0f)
+  }
+  private val replyLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    color = Color.argb(205, 56, 189, 248) // Cool slate-cyan #38BDF8
+    style = Paint.Style.STROKE
+    strokeCap = Paint.Cap.ROUND
+    strokeJoin = Paint.Join.ROUND
+    pathEffect = DashPathEffect(floatArrayOf(9f, 7f), 0f)
+  }
+  private val replyHeadPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    color = Color.argb(215, 56, 189, 248)
+    style = Paint.Style.FILL
   }
 
   init {
@@ -228,63 +241,116 @@ class MiniChessBoardView(context: Context) : View(context) {
       }
     }
 
-    // Optional expected reply dashed arrow
+    // Secondary dashed cool slate-cyan arrow (opponent's best reply / threat)
     val rf = replyFrom
     val rt = replyTo
     if (rf != null && rt != null) {
-      val p1 = squareCenter(rf, sqSize)
-      val p2 = squareCenter(rt, sqSize)
-      if (p1 != null && p2 != null) {
-        replyLinePaint.strokeWidth = sqSize * 0.11f
-        canvas.drawLine(p1.first, p1.second, p2.first, p2.second, replyLinePaint)
-      }
+      drawSleekArrow(canvas, rf, rt, sqSize, isSecondary = true)
     }
 
-    // Recommended move bold vivid orange arrow
+    // Primary amber-gold arrow (your recommended move, with bent L-shaped Knight paths!)
     val bf = bestFrom
     val bt = bestTo
     if (bf != null && bt != null) {
-      val p1 = squareCenter(bf, sqSize)
-      val p2 = squareCenter(bt, sqSize)
-      if (p1 != null && p2 != null) {
-        drawArrow(canvas, p1.first, p1.second, p2.first, p2.second, sqSize)
-      }
+      drawSleekArrow(canvas, bf, bt, sqSize, isSecondary = false)
     }
   }
 
-  private fun drawArrow(
+  private fun drawSleekArrow(
     canvas: Canvas,
-    x1: Float,
-    y1: Float,
-    x2: Float,
-    y2: Float,
-    sqSize: Float
+    fromSq: String,
+    toSq: String,
+    sqSize: Float,
+    isSecondary: Boolean
   ) {
-    val angle = atan2((y2 - y1).toDouble(), (x2 - x1).toDouble())
-    val headLen = sqSize * 0.42f
-    val headWidth = sqSize * 0.34f
-    val endX = x2 - (cos(angle) * headLen * 0.65).toFloat()
-    val endY = y2 - (sin(angle) * headLen * 0.65).toFloat()
+    val p1 = squareCenter(fromSq, sqSize) ?: return
+    val p2 = squareCenter(toSq, sqSize) ?: return
 
-    arrowLinePaint.strokeWidth = sqSize * 0.19f
-    canvas.drawLine(x1, y1, endX, endY, arrowLinePaint)
+    val df = kotlin.math.abs(fromSq[0] - toSq[0])
+    val dr = kotlin.math.abs(fromSq[1] - toSq[1])
+    val isKnight = (df == 1 && dr == 2) || (df == 2 && dr == 1)
 
-    val path = Path().apply {
-      moveTo(x2, y2)
-      lineTo(
-        x2 - (cos(angle - Math.PI / 6.0) * headLen).toFloat(),
-        y2 - (sin(angle - Math.PI / 6.0) * headLen).toFloat()
-      )
-      lineTo(
-        x2 - (cos(angle + Math.PI / 6.0) * headLen).toFloat(),
-        y2 - (sin(angle + Math.PI / 6.0) * headLen).toFloat()
-      )
+    val originOffset = sqSize * 0.18f
+    val headLen = sqSize * (if (isSecondary) 0.32f else 0.38f)
+    val headHalfW = sqSize * (if (isSecondary) 0.22f else 0.26f)
+    val shaftGap = if (isSecondary) sqSize * 0.06f else 0f
+
+    val path = Path()
+    val angle: Double
+    val tipX: Float
+    val tipY: Float
+
+    if (isKnight) {
+      val dx = p2.first - p1.first
+      val dy = p2.second - p1.second
+      val horizFirst = kotlin.math.abs(dx) > kotlin.math.abs(dy)
+      val cx = if (horizFirst) p2.first else p1.first
+      val cy = if (horizFirst) p1.second else p2.second
+
+      val l1Len = kotlin.math.hypot((cx - p1.first).toDouble(), (cy - p1.second).toDouble()).toFloat().coerceAtLeast(1f)
+      val u1x = (cx - p1.first) / l1Len
+      val u1y = (cy - p1.second) / l1Len
+
+      val l2Len = kotlin.math.hypot((p2.first - cx).toDouble(), (p2.second - cy).toDouble()).toFloat().coerceAtLeast(1f)
+      val u2x = (p2.first - cx) / l2Len
+      val u2y = (p2.second - cy) / l2Len
+
+      val sx = p1.first + u1x * originOffset
+      val sy = p1.second + u1y * originOffset
+      tipX = p2.first - u2x * (sqSize * 0.1f)
+      tipY = p2.second - u2y * (sqSize * 0.1f)
+      val baseX = tipX - u2x * (headLen + shaftGap)
+      val baseY = tipY - u2y * (headLen + shaftGap)
+
+      val r = sqSize * 0.28f
+      path.moveTo(sx, sy)
+      path.lineTo(cx - u1x * r, cy - u1y * r)
+      path.quadTo(cx, cy, cx + u2x * r, cy + u2y * r)
+      path.lineTo(baseX, baseY)
+      angle = atan2(u2y.toDouble(), u2x.toDouble())
+    } else {
+      val dx = p2.first - p1.first
+      val dy = p2.second - p1.second
+      val len = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat().coerceAtLeast(1f)
+      val ux = dx / len
+      val uy = dy / len
+
+      val sx = p1.first + ux * originOffset
+      val sy = p1.second + uy * originOffset
+      tipX = p2.first - ux * (sqSize * 0.1f)
+      tipY = p2.second - uy * (sqSize * 0.1f)
+      val baseX = tipX - ux * (headLen + shaftGap)
+      val baseY = tipY - uy * (headLen + shaftGap)
+
+      path.moveTo(sx, sy)
+      path.lineTo(baseX, baseY)
+      angle = atan2(uy.toDouble(), ux.toDouble())
+    }
+
+    if (isSecondary) {
+      replyHaloPaint.strokeWidth = sqSize * 0.16f
+      replyLinePaint.strokeWidth = sqSize * 0.10f
+      canvas.drawPath(path, replyHaloPaint)
+      canvas.drawPath(path, replyLinePaint)
+    } else {
+      arrowLinePaint.strokeWidth = sqSize * 0.17f
+      canvas.drawPath(path, arrowLinePaint)
+    }
+
+    val ux = cos(angle).toFloat()
+    val uy = sin(angle).toFloat()
+    val px = -uy
+    val py = ux
+    val hBaseX = tipX - ux * headLen
+    val hBaseY = tipY - uy * headLen
+
+    val headPath = Path().apply {
+      moveTo(tipX, tipY)
+      lineTo(hBaseX + px * headHalfW, hBaseY + py * headHalfW)
+      lineTo(hBaseX - px * headHalfW, hBaseY - py * headHalfW)
       close()
     }
-    canvas.drawPath(path, arrowHeadPaint)
-    // Subtle center dot at origin square
-    val r = headWidth * 0.25f
-    canvas.drawOval(RectF(x1 - r, y1 - r, x1 + r, y1 + r), arrowHeadPaint)
+    canvas.drawPath(headPath, if (isSecondary) replyHeadPaint else arrowHeadPaint)
   }
 
   override fun onTouchEvent(event: MotionEvent): Boolean {

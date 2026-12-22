@@ -4,6 +4,80 @@ mod overlay;
 mod relay;
 mod updates;
 
+#[cfg(desktop)]
+pub struct TrayBehaviorState {
+    pub minimize_to_tray: std::sync::atomic::AtomicBool,
+    pub relay_status_item: std::sync::Mutex<Option<tauri::menu::MenuItem<tauri::Wry>>>,
+}
+
+#[cfg(desktop)]
+impl Default for TrayBehaviorState {
+    fn default() -> Self {
+        Self {
+            minimize_to_tray: std::sync::atomic::AtomicBool::new(true),
+            relay_status_item: std::sync::Mutex::new(None),
+        }
+    }
+}
+
+#[cfg(desktop)]
+fn restore_main_window(app: &tauri::AppHandle) {
+    use tauri::Manager;
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+#[tauri::command]
+fn set_minimize_to_tray(app: tauri::AppHandle, enabled: bool) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        use std::sync::atomic::Ordering;
+        use tauri::Manager;
+        let state = app.state::<TrayBehaviorState>();
+        state.minimize_to_tray.store(enabled, Ordering::Relaxed);
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, enabled);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn set_tray_relay_status(app: tauri::AppHandle, status: String) -> Result<(), String> {
+    #[cfg(desktop)]
+    {
+        use tauri::Manager;
+        let clean = status.trim();
+        if !clean.is_empty() && clean.len() <= 96 {
+            let state = app.state::<TrayBehaviorState>();
+            let item = state
+                .relay_status_item
+                .lock()
+                .ok()
+                .and_then(|guard| guard.clone());
+            if let Some(item) = item {
+                let _ = item.set_text(clean);
+            }
+        }
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, status);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn quit_app(app: tauri::AppHandle, host: tauri::State<'_, relay::Host>) -> Result<(), String> {
+    relay::shutdown_host(&host).await;
+    app.exit(0);
+    Ok(())
+}
+
 #[cfg(windows)]
 #[tauri::command]
 fn open_extension(app: tauri::AppHandle) -> Result<String, String> {
@@ -55,6 +129,91 @@ pub fn run() {
         .manage(relay::Host::default())
         .manage(overlay::FloatingWindowState::default());
 
+    #[cfg(desktop)]
+    let builder = builder
+        .manage(TrayBehaviorState::default())
+        .setup(|app| {
+            use tauri::menu::{Menu, MenuItem};
+            use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+            use tauri::Manager;
+
+            let open_item = MenuItem::with_id(app, "open", "Open RyanEngine", true, None::<&str>)?;
+            let status_item = MenuItem::with_id(
+                app,
+                "relay_status",
+                "Relay Status: Standby",
+                false,
+                None::<&str>,
+            )?;
+            let quit_item = MenuItem::with_id(app, "quit", "Quit RyanEngine", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&open_item, &status_item, &quit_item])?;
+
+            if let Ok(mut guard) = app.state::<TrayBehaviorState>().relay_status_item.lock() {
+                *guard = Some(status_item);
+            }
+
+            let mut tray_builder = TrayIconBuilder::with_id("ryanengine-tray")
+                .tooltip("RyanEngine (Background Sync Ready)")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "open" => restore_main_window(app),
+                    "quit" => {
+                        let handle = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let host = handle.state::<relay::Host>();
+                            relay::shutdown_host(&host).await;
+                            handle.exit(0);
+                        });
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| match event {
+                    TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    }
+                    | TrayIconEvent::DoubleClick {
+                        button: MouseButton::Left,
+                        ..
+                    } => {
+                        restore_main_window(tray.app_handle());
+                    }
+                    _ => {}
+                });
+
+            if let Some(icon) = app.default_window_icon() {
+                tray_builder = tray_builder.icon(icon.clone());
+            }
+
+            tray_builder.build(app)?;
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" {
+                    use std::sync::atomic::Ordering;
+                    use tauri::Manager;
+                    let should_hide = window
+                        .app_handle()
+                        .state::<TrayBehaviorState>()
+                        .minimize_to_tray
+                        .load(Ordering::Relaxed);
+                    if should_hide {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    } else {
+                        let handle = window.app_handle().clone();
+                        tauri::async_runtime::spawn(async move {
+                            let host = handle.state::<relay::Host>();
+                            relay::shutdown_host(&host).await;
+                        });
+                    }
+                }
+            }
+        });
+
     #[cfg(windows)]
     let builder = builder.invoke_handler(tauri::generate_handler![
         open_releases,
@@ -62,6 +221,9 @@ pub fn run() {
         open_extension,
         updates::download_installer,
         updates::show_installer,
+        set_minimize_to_tray,
+        set_tray_relay_status,
+        quit_app,
         relay::interfaces,
         relay::start_host,
         relay::stop_host,
@@ -85,6 +247,9 @@ pub fn run() {
     let builder = builder.invoke_handler(tauri::generate_handler![
         open_releases,
         updates::open_update,
+        set_minimize_to_tray,
+        set_tray_relay_status,
+        quit_app,
         relay::stop_host,
         relay::start_phone_relay,
         relay::stop_phone_relay,

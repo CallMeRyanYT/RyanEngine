@@ -45,6 +45,8 @@ import {
   exitFloatingMode,
   isAndroidApp,
   requestOverlayPermission,
+  setMinimizeToTray,
+  setTrayRelayStatus,
   startPhoneRelay,
   stopPhoneRelay,
   subscribeNativeOverlayEvents,
@@ -62,9 +64,9 @@ import {
 } from './services/syncStateMachine';
 import { EvalBar } from './components/EvalBar';
 import { MoveHistory, PlayerRow } from './components/GameDetails';
-import { ChessBoard, type BoardMoveInput, type BoardTheme } from './components/ChessBoard';
+import { ChessBoard, type BoardMoveInput, type BoardTheme, type SecondaryMoveArrow } from './components/ChessBoard';
 import { SuggestionPill } from './components/SuggestionPill';
-import { SettingsDrawer } from './components/SettingsDrawer';
+import { SettingsDrawer, type SyncDebugInfo } from './components/SettingsDrawer';
 import { TutorialModal } from './components/TutorialModal';
 import { QrScannerModal } from './components/QrScannerModal';
 import type { PieceCode } from './components/ChessPieces';
@@ -74,6 +76,9 @@ const RELAY_URL_STORAGE_KEY = 'ryanengine_relay_url_v1';
 const BOARD_THEME_STORAGE_KEY = 'ryanengine_board_theme_v1';
 const ELO_MODE_STORAGE_KEY = 'ryanengine_elo_mode_v1';
 const SAFE_BLUNDERS_STORAGE_KEY = 'ryanengine_safe_blunders_v1';
+const SHOW_OPP_ARROW_STORAGE_KEY = 'ryanengine_show_opp_arrow_v1';
+const SHOW_GHOST_PIECE_STORAGE_KEY = 'ryanengine_show_ghost_piece_v1';
+const MINIMIZE_TO_TRAY_STORAGE_KEY = 'ryanengine_minimize_to_tray_v1';
 const KINGS_ONLY_FEN = '4k3/8/8/8/8/8/8/4K3 w - - 0 1';
 
 function createEntryId(): string {
@@ -107,6 +112,7 @@ export const App: React.FC = () => {
   const [safeBlundersMade, setSafeBlundersMade] = useState(0);
   const [armedBlunder, setArmedBlunder] = useState(false);
   const [suggestion, setSuggestion] = useState<EngineSuggestion | null>(null);
+  const [opponentThreat, setOpponentThreat] = useState<SecondaryMoveArrow | null>(null);
   const [thinking, setThinking] = useState(false);
   const [evalWhiteCp, setEvalWhiteCp] = useState<number>(15);
   const [evalWhiteMate, setEvalWhiteMate] = useState<number | null>(null);
@@ -116,6 +122,30 @@ export const App: React.FC = () => {
   const [smartOneTap, setSmartOneTap] = useState<boolean>(true);
   const [autoQueen, setAutoQueen] = useState<boolean>(true);
   const [autoApplyMyMove, setAutoApplyMyMove] = useState<boolean>(false);
+  const [showOpponentArrow, setShowOpponentArrow] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(SHOW_OPP_ARROW_STORAGE_KEY);
+      return saved === null ? true : saved === '1';
+    } catch {
+      return true;
+    }
+  });
+  const [showGhostPiece, setShowGhostPiece] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(SHOW_GHOST_PIECE_STORAGE_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
+  const [minimizeToTray, setMinimizeToTrayState] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem(MINIMIZE_TO_TRAY_STORAGE_KEY);
+      return saved === null ? true : saved === '1';
+    } catch {
+      return true;
+    }
+  });
+  const [lastSyncDebug, setLastSyncDebug] = useState<SyncDebugInfo | null>(null);
   const [fastAnimations, setFastAnimations] = useState(() => {
     try { return localStorage.getItem('ryanengine_fast') === 'true'; } catch { return false; }
   });
@@ -564,6 +594,16 @@ export const App: React.FC = () => {
         msg
       );
 
+      setLastSyncDebug({
+        rawFen: msg.fen,
+        committedFen: transition.nextFen,
+        turn: getTurnFromFen(transition.nextFen),
+        orientation: msg.orientation ?? (transition.nextMyColor === 'b' ? 'black' : 'white'),
+        source: msg.source ?? 'relay',
+        kind: transition.kind,
+        timestamp: Date.now(),
+      });
+
       if (transition.kind === 'noop' && !transition.orientationChanged) {
         return;
       }
@@ -607,8 +647,8 @@ export const App: React.FC = () => {
       }
 
       if (transition.kind === 'move-applied' && transition.appliedMoves.length > 0) {
-        // Record each smoothly diffed move from PC into telemetry
-        const stepChess = new Chess(sanitizeFenForMaia(previousFen));
+        // Record each smoothly diffed move from PC into telemetry (uses recovered baseFen if turn self-healed)
+        const stepChess = new Chess(sanitizeFenForMaia(transition.baseFenBeforeMove ?? previousFen));
         const newEntries: TelemetryEntry[] = [];
         const newFens: string[] = [];
 
@@ -705,17 +745,50 @@ export const App: React.FC = () => {
     };
   }, [handleRelayBoardMessage, clearAutoApplyTimer]);
 
-  // 3. Recompute suggestion whenever board FEN, config, side, editMode, or worker readiness updates
+  // 3. Recompute suggestion (on my turn) OR opponent threat arrow (on opponent's turn)
   useEffect(() => {
     clearAutoApplyTimer();
-    if (editMode || waitingForBoard || getTurnFromFen(fen) !== myColor || gameOverLabel) {
+    if (editMode || waitingForBoard || gameOverLabel) {
       searchSeqRef.current++;
       engineRef.current?.cancelActiveSearch();
       setSuggestion(null);
+      setOpponentThreat(null);
       setThinking(false);
       return;
     }
 
+    if (getTurnFromFen(fen) !== myColor) {
+      setSuggestion(null);
+      setThinking(false);
+      if (!showOpponentArrow) {
+        searchSeqRef.current++;
+        engineRef.current?.cancelActiveSearch();
+        setOpponentThreat(null);
+        return;
+      }
+      const controller = engineRef.current;
+      if (!controller) return;
+      const seq = ++searchSeqRef.current;
+      setOpponentThreat(null);
+      void controller
+        .predictOpponentBestMove(fen, config)
+        .then((threat) => {
+          if (seq !== searchSeqRef.current || fenRef.current !== fen) return;
+          if (threat) {
+            setOpponentThreat({ from: threat.from, to: threat.to, san: threat.san });
+            setEvalWhiteCp(threat.evalWhiteCp);
+            setEvalWhiteMate(threat.evalWhiteMate);
+          } else {
+            setOpponentThreat(null);
+          }
+        })
+        .catch(() => {
+          if (seq === searchSeqRef.current) setOpponentThreat(null);
+        });
+      return;
+    }
+
+    setOpponentThreat(null);
     // Run Stage 1 book immediately (0ms), or full Maia-2 + Stockfish once warm
     void runEngineSuggestion(fen, config, myColor);
   }, [
@@ -725,6 +798,7 @@ export const App: React.FC = () => {
     editMode,
     waitingForBoard,
     gameOverLabel,
+    showOpponentArrow,
     clearAutoApplyTimer,
     syncActive,
     gameId,
@@ -732,6 +806,26 @@ export const App: React.FC = () => {
     workerHealth.stockfishReady,
     runEngineSuggestion,
   ]);
+
+  // Sync Windows System Tray minimize behavior & live relay status label
+  useEffect(() => {
+    void setMinimizeToTray(minimizeToTray);
+  }, [minimizeToTray]);
+
+  useEffect(() => {
+    const label = host
+      ? isLiveSynced
+        ? 'Relay Status: PC Sync Active (Board Live)'
+        : 'Relay Status: PC Host Listening (8765)'
+      : isLiveSynced
+      ? syncMode === 'phone-sync'
+        ? 'Relay Status: Phone Sync Live'
+        : 'Relay Status: Connected to PC'
+      : syncActive
+      ? 'Relay Status: Connecting...'
+      : 'Relay Status: Standby (Standalone)';
+    void setTrayRelayStatus(label);
+  }, [host, isLiveSynced, syncActive, syncMode]);
 
   // 4. Phone Sync Optional Mobile Auto-Move Dispatch (Phone Mode ONLY — OFF by default)
   useEffect(() => {
@@ -789,10 +883,16 @@ export const App: React.FC = () => {
       evalWhiteCp,
       evalWhiteMate,
       bestMoveSan: suggestion?.san ?? '',
-      bestMoveFrom: syncActive ? null : suggestion?.from ?? null,
-      bestMoveTo: syncActive ? null : suggestion?.to ?? null,
-      replyFrom: syncActive ? null : suggestion?.expectedReply?.from ?? null,
-      replyTo: syncActive ? null : suggestion?.expectedReply?.to ?? null,
+      bestMoveFrom: preview ? null : suggestion?.from ?? null,
+      bestMoveTo: preview ? null : suggestion?.to ?? null,
+      replyFrom:
+        preview || !showOpponentArrow
+          ? null
+          : suggestion?.expectedReply?.from ?? opponentThreat?.from ?? null,
+      replyTo:
+        preview || !showOpponentArrow
+          ? null
+          : suggestion?.expectedReply?.to ?? opponentThreat?.to ?? null,
       lastMoveFrom: (preview ? suggestion?.from : lastMove?.from) ?? null,
       lastMoveTo: (preview ? suggestion?.to : lastMove?.to) ?? null,
       maiaPct: suggestion && !suggestion.maiaIsFallback ? Math.round(suggestion.maiaProb * 100) : null,
@@ -817,6 +917,8 @@ export const App: React.FC = () => {
     evalWhiteCp,
     evalWhiteMate,
     suggestion,
+    opponentThreat,
+    showOpponentArrow,
     lastMove,
     thinking,
     config.lowTimeMode,
@@ -1474,7 +1576,10 @@ export const App: React.FC = () => {
               fen={preview ?? fen}
               orientation={boardOrientation}
               boardTheme={boardTheme}
-              suggestion={syncActive ? null : suggestion}
+              suggestion={preview ? null : suggestion}
+              opponentThreat={preview ? null : opponentThreat}
+              showOpponentArrow={showOpponentArrow}
+              showGhostPiece={showGhostPiece}
               lastMove={preview ? suggestion : lastMove}
               smartOneTap={smartOneTap}
               fast={fast}
@@ -1599,6 +1704,34 @@ export const App: React.FC = () => {
         onAutoQueenChange={setAutoQueen}
         autoApplyMyMove={autoApplyMyMove}
         onAutoApplyMyMoveChange={setAutoApplyMyMove}
+        showOpponentArrow={showOpponentArrow}
+        onShowOpponentArrowChange={(enabled) => {
+          setShowOpponentArrow(enabled);
+          try {
+            localStorage.setItem(SHOW_OPP_ARROW_STORAGE_KEY, enabled ? '1' : '0');
+          } catch {
+            // ignore
+          }
+        }}
+        showGhostPiece={showGhostPiece}
+        onShowGhostPieceChange={(enabled) => {
+          setShowGhostPiece(enabled);
+          try {
+            localStorage.setItem(SHOW_GHOST_PIECE_STORAGE_KEY, enabled ? '1' : '0');
+          } catch {
+            // ignore
+          }
+        }}
+        minimizeToTray={minimizeToTray}
+        onMinimizeToTrayChange={(enabled) => {
+          setMinimizeToTrayState(enabled);
+          try {
+            localStorage.setItem(MINIMIZE_TO_TRAY_STORAGE_KEY, enabled ? '1' : '0');
+          } catch {
+            // ignore
+          }
+        }}
+        lastSyncDebug={lastSyncDebug}
         boardTheme={boardTheme}
         fastAnimations={fastAnimations}
         onFastAnimationsChange={value => {

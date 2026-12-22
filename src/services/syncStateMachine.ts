@@ -1,6 +1,7 @@
 import { Chess } from 'chess.js';
 import {
-  diffFenMove,
+  cleanCastlingRights,
+  diffFenMoveWithTurnRecovery,
   getTurnFromFen,
   isStartingPlacement,
   placementOnlyFromFen,
@@ -30,6 +31,8 @@ export interface SyncTransition {
   nextMyColor: Color;
   orientationChanged: boolean;
   appliedMoves: Array<{ uci: string; san: string; from: string; to: string; promotion?: string }>;
+  /** Sanitized FEN immediately prior to applying `appliedMoves` (populated on `move-applied`) */
+  baseFenBeforeMove?: string;
   /** True when the user played a different move on PC than what RyanEngine suggested */
   userDeviated: boolean;
   /** True whenever any pending Stockfish / Maia-2 job must be immediately cancelled */
@@ -81,18 +84,23 @@ export function positionRandom(fen: string): () => number {
   };
 }
 
+function explicitTurnFromFen(fen: string): Color | null {
+  const token = fen.trim().split(/\s+/)[1];
+  if (token === 'w' || token === 'b') return token;
+  return null;
+}
+
 /**
  * Pure state machine governing Zero-Touch PC-to-Phone LAN Auto-Sync and Deviation Recovery.
  *
- * Guarantees:
+ * Guarantees symmetric White & Black move mirroring:
  * 1. PC FEN is ALWAYS the single source of truth; recommendations never mutate committed state.
- * 2. Smoothly diffs 1-ply or 2-ply legal transitions via chess.js so any PC move (suggested or
- *    completely different!) animates cleanly.
- * 3. On user deviation, flags `shouldCancelEngine: true` and `userDeviated: true` so Stockfish
- *    receives `stop` immediately, stale arrows clear, and RyanEngine waits for opponent's reply.
- * 4. Free-play support: if the user plays multiple moves solo without looking at the phone,
- *    every move mirrors silently and suggestions resume automatically on the user's turn.
- * 5. Auto new-game & orientation sync when starting FEN or flipped orientation arrives.
+ * 2. Never blocks incoming updates based on `myColor` or `turn`.
+ * 3. Smoothly diffs 1-ply or 2-ply legal transitions (including castling, en passant, captures,
+ *    and promotions) AND self-heals turn phase if an earlier mid-game frame had unknown `?` turn.
+ * 4. If the same board placement arrives with a newly resolved explicit `w`/`b` turn, corrects
+ *    the committed turn immediately instead of ignoring it as a `noop`.
+ * 5. Auto new-game & orientation sync whenever starting FEN or flipped orientation arrives.
  */
 export function processRelayBoardUpdate(
   state: SyncStateInput,
@@ -106,11 +114,13 @@ export function processRelayBoardUpdate(
       : state.myColor;
   const orientationChanged = nextMyColor !== state.myColor;
 
-  // Check if incoming message is a fresh starting position
   const incomingIsStart = isStartingPlacement(msg.fen);
   const currentIsStart = isStartingPlacement(state.currentFen);
+  const currentTurn = getTurnFromFen(state.currentFen);
+  const incomingExplicitTurn = explicitTurnFromFen(msg.fen);
 
-  if (incomingIsStart && !currentIsStart) {
+  // Fresh starting position (or starting position with stale non-white turn) -> clean new game
+  if (incomingIsStart && (!currentIsStart || currentTurn !== 'w')) {
     return {
       kind: 'new-game',
       nextFen: STARTING_FEN,
@@ -126,7 +136,35 @@ export function processRelayBoardUpdate(
 
   // Exact same board placement?
   if (placementOnlyFromFen(state.currentFen) === placementOnlyFromFen(msg.fen)) {
-    const turn = getTurnFromFen(state.currentFen);
+    // If the relay now provides an explicit turn (`w` or `b`) that corrects our inferred turn,
+    // adopt it immediately instead of dropping the update as a noop!
+    if (!incomingIsStart && incomingExplicitTurn && incomingExplicitTurn !== currentTurn) {
+      const parts = sanitizeFenForMaia(state.currentFen).split(/\s+/);
+      const castling = parts[2] === '-' ? 'KQkq' : parts[2];
+      const correctedFen = sanitizeFenForMaia(
+        cleanCastlingRights(
+          `${parts[0]} ${incomingExplicitTurn} ${castling} - ${parts[4] ?? '0'} ${parts[5] ?? '1'}`
+        )
+      );
+      let gameOver = false;
+      try {
+        gameOver = new Chess(correctedFen).isGameOver();
+      } catch {
+        gameOver = false;
+      }
+      return {
+        kind: 'fen-reset',
+        nextFen: correctedFen,
+        nextMyColor,
+        orientationChanged,
+        appliedMoves: [],
+        userDeviated: false,
+        shouldCancelEngine: true,
+        shouldSuggest: !gameOver && incomingExplicitTurn === nextMyColor,
+        shouldResetGame: false,
+      };
+    }
+
     let gameOver = false;
     try {
       gameOver = new Chess(sanitizeFenForMaia(state.currentFen)).isGameOver();
@@ -143,7 +181,7 @@ export function processRelayBoardUpdate(
         appliedMoves: [],
         userDeviated: false,
         shouldCancelEngine: true,
-        shouldSuggest: !gameOver && turn === nextMyColor,
+        shouldSuggest: !gameOver && currentTurn === nextMyColor,
         shouldResetGame: false,
       };
     }
@@ -161,10 +199,21 @@ export function processRelayBoardUpdate(
     };
   }
 
-  // Try chess.js move diffing (1-ply or 2-ply legal sequence from committed FEN)
-  const diff = diffFenMove(state.currentFen, msg.fen);
+  // Symmetric chess.js move diffing (1-ply / 2-ply + automatic turn-phase recovery)
+  const diff = diffFenMoveWithTurnRecovery(state.currentFen, msg.fen);
   if (diff.matched && diff.moves.length > 0) {
-    const chess = new Chess(sanitizeFenForMaia(state.currentFen));
+    let baseFen = sanitizeFenForMaia(state.currentFen);
+    if (diff.recoveredTurn) {
+      const parts = baseFen.split(/\s+/);
+      const castling = parts[2] === '-' ? 'KQkq' : parts[2];
+      baseFen = sanitizeFenForMaia(
+        cleanCastlingRights(
+          `${parts[0]} ${diff.recoveredTurn} ${castling} - ${parts[4] ?? '0'} ${parts[5] ?? '1'}`
+        )
+      );
+    }
+
+    const chess = new Chess(baseFen);
     const prevTurn = chess.turn();
     for (const mv of diff.moves) {
       chess.move({ from: mv.from, to: mv.to, promotion: mv.promotion });
@@ -186,6 +235,7 @@ export function processRelayBoardUpdate(
       nextMyColor,
       orientationChanged,
       appliedMoves: diff.moves,
+      baseFenBeforeMove: baseFen,
       userDeviated,
       shouldCancelEngine: true,
       shouldSuggest: !gameOver && nextTurn === nextMyColor,
@@ -193,22 +243,34 @@ export function processRelayBoardUpdate(
     };
   }
 
-  // Fallback: arbitrary FEN jump (e.g., joined mid-game, board reset, takeback on PC)
+  // Fallback: arbitrary FEN jump (e.g., joined mid-game, takeback, or board jump on PC)
   let adoptedFen: string;
+  const rawParts = msg.fen.trim().split(/\s+/);
+  const placement = placementOnlyFromFen(msg.fen);
+  const rawCastling = rawParts[2] && rawParts[2] !== '-' ? rawParts[2] : 'KQkq';
+  const rawEp = rawParts[3] ?? '-';
+  const rawHalf = rawParts[4] ?? '0';
+  const rawFull = rawParts[5] ?? '1';
+
+  const inferredTurn: Color = incomingIsStart
+    ? 'w'
+    : incomingExplicitTurn
+    ? incomingExplicitTurn
+    : currentIsStart
+    ? nextMyColor
+    : currentTurn === 'w'
+    ? 'b'
+    : 'w';
+
   try {
-    adoptedFen = sanitizeFenForMaia(msg.fen);
+    adoptedFen = sanitizeFenForMaia(
+      cleanCastlingRights(`${placement} ${inferredTurn} ${rawCastling} ${rawEp} ${rawHalf} ${rawFull}`)
+    );
   } catch {
-    // If relay sent placement-only FEN without turn/castling, build a valid 6-field FEN
-    const placement = placementOnlyFromFen(msg.fen);
-    const turnToken = msg.fen.trim().split(/\s+/)[1];
-    const inferredTurn: Color =
-      turnToken === 'b' || turnToken === 'w'
-        ? turnToken
-        : getTurnFromFen(state.currentFen) === 'w'
-        ? 'b'
-        : 'w';
     try {
-      adoptedFen = sanitizeFenForMaia(`${placement} ${inferredTurn} - - 0 1`);
+      adoptedFen = sanitizeFenForMaia(
+        cleanCastlingRights(`${placement} ${inferredTurn} KQkq - 0 1`)
+      );
     } catch {
       return {
         kind: 'noop',

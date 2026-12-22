@@ -133,6 +133,21 @@ export async function cancelAccessibilityMove(): Promise<void> {
   await invoke('cancel_accessibility_move').catch(() => undefined);
 }
 
+export async function setMinimizeToTray(enabled: boolean): Promise<void> {
+  if (!isTauriApp()) return;
+  await invoke('set_minimize_to_tray', { enabled }).catch(() => undefined);
+}
+
+export async function setTrayRelayStatus(status: string): Promise<void> {
+  if (!isTauriApp()) return;
+  await invoke('set_tray_relay_status', { status }).catch(() => undefined);
+}
+
+export async function quitDesktopApp(): Promise<void> {
+  if (!isTauriApp()) return;
+  await invoke('quit_app').catch(() => undefined);
+}
+
 declare global {
   interface Window {
     __RYAN_NATIVE_EVENT__?: (rawJson: string) => void;

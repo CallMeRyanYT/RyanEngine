@@ -108,4 +108,74 @@ describe('Zero-Touch PC-to-Phone Live Sync State Machine', () => {
     expect(transition.orientationChanged).toBe(true);
     expect(transition.shouldSuggest).toBe(false); // White moves first when we are Black
   });
+
+  it('mirrors full White-side game symmetrically (White moves, Black replies, captures, White castling O-O, and ? turns)', () => {
+    const pcBoard = new Chess();
+    let appFen = STARTING_FEN;
+    const myColor = 'w' as const;
+
+    const moves = ['e4', 'e5', 'Nf3', 'Nc6', 'Bc4', 'Nf6', 'O-O', 'Nxe4'];
+    for (let i = 0; i < moves.length; i++) {
+      const moverBefore = pcBoard.turn();
+      const mv = pcBoard.move(moves[i]);
+      expect(mv).not.toBeNull();
+      // Alternate explicit turn and `?` turn (as sent by Chess.com/Chessground DOM observers)
+      const placement = pcBoard.fen().split(' ')[0];
+      const simulatedRelayFen =
+        i % 2 === 0 ? `${placement} ? KQkq - 0 1` : `${placement} ${pcBoard.turn()} KQkq - 0 1`;
+
+      const tr = processRelayBoardUpdate(
+        {
+          currentFen: appFen,
+          myColor,
+          activeSuggestionUci: null,
+        },
+        {
+          type: 'board_state',
+          fen: simulatedRelayFen,
+          orientation: 'white',
+        }
+      );
+
+      expect(tr.kind, `Move ${moves[i]} (${moverBefore}) must apply cleanly`).toBe('move-applied');
+      expect(tr.appliedMoves.map((m) => m.san)).toEqual([mv!.san]);
+      expect(tr.nextFen.split(' ')[1]).toBe(pcBoard.turn());
+      expect(tr.shouldSuggest).toBe(pcBoard.turn() === myColor);
+      appFen = tr.nextFen;
+    }
+  });
+
+  it('self-heals when phone joined mid-game with wrong inferred turn and White plays next', () => {
+    // True PC position: White to move after 1. e4 e5 2. Nf3 Nc6
+    const truePc = new Chess();
+    truePc.move('e4');
+    truePc.move('e5');
+    truePc.move('Nf3');
+    truePc.move('Nc6');
+    const placementBefore = truePc.fen().split(' ')[0];
+
+    // Suppose phone previously had stale wrong turn `b` on that exact placement
+    const staleWrongTurnFen = `${placementBefore} b KQkq - 0 3`;
+
+    // Case A: Relay sends same placement with newly resolved explicit `w` turn -> corrects immediately!
+    const corrected = processRelayBoardUpdate(
+      { currentFen: staleWrongTurnFen, myColor: 'w', activeSuggestionUci: null },
+      { type: 'board_state', fen: `${placementBefore} w KQkq - 0 3`, orientation: 'white' }
+    );
+    expect(corrected.kind).toBe('fen-reset');
+    expect(corrected.nextFen.split(' ')[1]).toBe('w');
+    expect(corrected.shouldSuggest).toBe(true);
+
+    // Case B: Even before turn correction, White plays Bc4 with `?` turn -> self-heals via turn recovery!
+    truePc.move('Bc4');
+    const afterBc4Placement = truePc.fen().split(' ')[0];
+    const recovered = processRelayBoardUpdate(
+      { currentFen: staleWrongTurnFen, myColor: 'w', activeSuggestionUci: null },
+      { type: 'board_state', fen: `${afterBc4Placement} ? KQkq - 0 1`, orientation: 'white' }
+    );
+    expect(recovered.kind).toBe('move-applied');
+    expect(recovered.appliedMoves[0].san).toBe('Bc4');
+    expect(recovered.nextFen.split(' ')[1]).toBe('b');
+    expect(recovered.shouldSuggest).toBe(false);
+  });
 });

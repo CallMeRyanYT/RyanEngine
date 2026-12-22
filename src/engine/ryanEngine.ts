@@ -400,12 +400,14 @@ export class RyanEngineController {
       const { from, to, promotion } = uciToParts(selected.uci);
 
       // Compute opponent's expected reply:
-      // - In Max Stockfish OR Low-Time Scramble (<45s), read Stockfish PV[1] for 0ms extra overhead!
-      // - Otherwise query real Maia-2 (swapped Elos) when ONNX is active.
+      // 1. In normal human modes with Maia-2 active, prefer Maia-2's top predicted opponent reply.
+      // 2. Always fall back cleanly to Stockfish PV[1] (and use PV[1] directly in Max Stockfish
+      //    or Low-Time Scramble for 0ms extra overhead) so the secondary arrow is reliably available.
       let expectedReply: EngineSuggestion['expectedReply'] = null;
-      if (isMaxStockfish || config.lowTimeMode) {
+      const extractSfPvReply = (): EngineSuggestion['expectedReply'] => {
         try {
-          const chosenLine = finalUci?.lines.find((l) => l.uci === selected.uci) ?? finalUci?.lines[0];
+          const chosenLine =
+            finalUci?.lines.find((l) => l.uci === selected.uci) ?? finalUci?.lines[0];
           const pvPonder = chosenLine?.pv?.[1];
           if (pvPonder && pvPonder.length >= 4) {
             const afterChess = new Chess(cleanedFen);
@@ -417,7 +419,7 @@ export class RyanEngineController {
               promotion: pParts.promotion,
             });
             if (appliedReply) {
-              expectedReply = {
+              return {
                 uci: pvPonder,
                 san: appliedReply.san,
                 from: appliedReply.from,
@@ -427,9 +429,12 @@ export class RyanEngineController {
             }
           }
         } catch {
-          expectedReply = null;
+          return null;
         }
-      } else if (!policy.isFallback) {
+        return null;
+      };
+
+      if (!isMaxStockfish && !config.lowTimeMode && !policy.isFallback) {
         try {
           const afterChess = new Chess(cleanedFen);
           const applied = afterChess.move({ from, to, promotion });
@@ -454,6 +459,9 @@ export class RyanEngineController {
         } catch {
           expectedReply = null;
         }
+      }
+      if (!expectedReply) {
+        expectedReply = extractSfPvReply();
       }
 
       if (jobAbort.signal.aborted) {
@@ -547,6 +555,112 @@ export class RyanEngineController {
         return null;
       }
       throw err;
+    } finally {
+      options.signal?.removeEventListener('abort', onExternalAbort);
+      if (this.activeAbort === jobAbort) {
+        this.activeAbort = null;
+      }
+    }
+  }
+
+  /**
+   * Read-only opponent threat / expected move estimator when it is currently the
+   * opponent's turn. NEVER mutates `gameState` imperfection counters or Safe Blunder budget.
+   */
+  public async predictOpponentBestMove(
+    rawFen: string,
+    config: EngineConfig,
+    options: Pick<SuggestOptions, 'signal'> = {}
+  ): Promise<{
+    fen: string;
+    uci: string;
+    san: string;
+    from: string;
+    to: string;
+    probability: number;
+    evalWhiteCp: number;
+    evalWhiteMate: number | null;
+  } | null> {
+    const cleanedFen = sanitizeFenForMaia(rawFen);
+    const chess = new Chess(cleanedFen);
+    if (chess.isGameOver()) return null;
+    const legalMoves = chess.moves({ verbose: true });
+    if (legalMoves.length === 0) return null;
+
+    this.cancelActiveSearch();
+    const jobAbort = new AbortController();
+    this.activeAbort = jobAbort;
+    const onExternalAbort = () => jobAbort.abort();
+    options.signal?.addEventListener('abort', onExternalAbort, { once: true });
+
+    const turn = getTurnFromFen(cleanedFen);
+    const signToWhite = turn === 'w' ? 1 : -1;
+
+    try {
+      const isMaxSf = config.mode === 'max-stockfish';
+      const sfMovetime = config.lowTimeMode ? 55 : isMaxSf ? 200 : 110;
+
+      const policyPromise: Promise<HumanPolicyResult | null> =
+        isMaxSf || this.policyModel.isFallback
+          ? Promise.resolve(null)
+          : this.policyModel.predict(cleanedFen, config.oppoElo, config.selfElo).catch(() => null);
+
+      const uciPromise = this.uciEngine
+        .analyze(cleanedFen, {
+          movetimeMs: sfMovetime,
+          multiPv: 1,
+          signal: jobAbort.signal,
+        })
+        .catch(() => null);
+
+      const [policy, uci] = await Promise.all([policyPromise, uciPromise]);
+      if (jobAbort.signal.aborted) return null;
+
+      const sfTop = uci?.lines[0] ?? null;
+      const evalWhiteCp = sfTop ? Math.round(sfTop.moverCp * signToWhite) : 0;
+      const evalWhiteMate = sfTop && sfTop.mate !== null ? sfTop.mate * signToWhite : null;
+
+      // In Max Stockfish or when Maia is unavailable, show Stockfish's #1 threat;
+      // otherwise show Maia's top likely human move if legal (falling back to SF #1).
+      const legalByUci = new Map(
+        legalMoves.map((m) => [m.from + m.to + (m.promotion ?? ''), m])
+      );
+
+      if (!isMaxSf && policy && !policy.isFallback && policy.moves.length > 0) {
+        const topHuman = policy.moves.find((m) => legalByUci.has(m.uci));
+        if (topHuman) {
+          const mv = legalByUci.get(topHuman.uci)!;
+          return {
+            fen: cleanedFen,
+            uci: topHuman.uci,
+            san: mv.san,
+            from: mv.from,
+            to: mv.to,
+            probability: topHuman.probability,
+            evalWhiteCp,
+            evalWhiteMate,
+          };
+        }
+      }
+
+      if (sfTop && legalByUci.has(sfTop.uci)) {
+        const mv = legalByUci.get(sfTop.uci)!;
+        return {
+          fen: cleanedFen,
+          uci: sfTop.uci,
+          san: mv.san,
+          from: mv.from,
+          to: mv.to,
+          probability: 1,
+          evalWhiteCp,
+          evalWhiteMate,
+        };
+      }
+
+      return null;
+    } catch (err) {
+      if (isAbortError(err) || jobAbort.signal.aborted) return null;
+      return null;
     } finally {
       options.signal?.removeEventListener('abort', onExternalAbort);
       if (this.activeAbort === jobAbort) {

@@ -250,3 +250,60 @@ export function diffFenMove(prevFen: string, nextFen: string): MoveDiffResult {
 
   return { matched: false, moves: [] };
 }
+
+/**
+ * Symmetric turn-resilient move diffing for Live Sync:
+ * 1. Tries standard 1-ply and 2-ply legal diffing from `prevFen`.
+ * 2. If `prevFen` had an inferred/stale side-to-move (e.g., joined mid-game when the
+ *    observer couldn't determine turn), also tests a 1-ply legal move from the opposite
+ *    turn (with cleaned `KQkq` castling) so White and Black moves self-heal cleanly.
+ */
+export function diffFenMoveWithTurnRecovery(
+  prevFen: string,
+  nextFen: string
+): MoveDiffResult & { recoveredTurn?: Color } {
+  const direct = diffFenMove(prevFen, nextFen);
+  if (direct.matched) {
+    return direct;
+  }
+
+  const parts = sanitizeFenForMaia(prevFen).split(/\s+/);
+  const flippedTurn: Color = parts[1] === 'w' ? 'b' : 'w';
+  const castling = parts[2] === '-' ? 'KQkq' : parts[2];
+  const flippedFen = cleanCastlingRights(
+    `${parts[0]} ${flippedTurn} ${castling} - ${parts[4] ?? '0'} ${parts[5] ?? '1'}`
+  );
+
+  let base: Chess;
+  try {
+    base = new Chess(sanitizeFenForMaia(flippedFen));
+  } catch {
+    return { matched: false, moves: [] };
+  }
+
+  const targetPlacement = placementOnlyFromFen(nextFen);
+  const targetTurn = nextFen.trim().split(/\s+/)[1];
+  for (const m of base.moves({ verbose: true })) {
+    base.move(m);
+    const matchesPlacement = placementOnlyFromFen(base.fen()) === targetPlacement;
+    const matchesTurn = !targetTurn || targetTurn === '?' || base.turn() === targetTurn;
+    if (matchesPlacement && matchesTurn) {
+      return {
+        matched: true,
+        recoveredTurn: flippedTurn,
+        moves: [
+          {
+            uci: m.from + m.to + (m.promotion ?? ''),
+            san: m.san,
+            from: m.from,
+            to: m.to,
+            promotion: m.promotion,
+          },
+        ],
+      };
+    }
+    base.undo();
+  }
+
+  return { matched: false, moves: [] };
+}
