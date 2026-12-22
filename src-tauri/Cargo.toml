@@ -1,6 +1,6 @@
 [package]
 name = "ryanengine"
-version = "1.4.4"
+version = "1.4.5"
 description = "RyanEngine — 100% offline cross-platform blitz chess companion"
 authors = ["RyanEngine"]
 edition = "2021"
@@ -18,9 +18,11 @@ tauri-plugin-websocket = "2"
 tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["net", "sync", "macros", "time", "rt-multi-thread"] }
+tokio = { version = "1", features = ["net", "sync", "macros", "time", "rt-multi-thread", "fs", "io-util"] }
 tokio-tungstenite = "0.30"
 futures-util = { version = "0.3", features = ["sink"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+sha2 = "0.11"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri = { version = "2", features = ["tray-icon"] }
@@ -29,7 +31,6 @@ tauri = { version = "2", features = ["tray-icon"] }
 tokio = { version = "1", features = ["process"] }
 if-addrs = "0.16"
 rand = "0.10"
-sha2 = "0.11"
 tempfile = "3"
 
 [target.'cfg(target_os = "android")'.dependencies]

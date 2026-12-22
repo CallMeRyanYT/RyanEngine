@@ -61,6 +61,7 @@ interface SettingsDrawerProps extends SyncProps {
   onToggleArmBlunder: () => void;
   latestBlunderGate?: string | null;
   syncedPlyCount?: number;
+  update: ReturnType<typeof useUpdateStatus>;
   smartOneTap: boolean;
   onSmartOneTapChange: (v: boolean) => void;
   autoQueen: boolean;
@@ -113,6 +114,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   onToggleArmBlunder,
   latestBlunderGate,
   syncedPlyCount,
+  update,
   smartOneTap,
   onSmartOneTapChange,
   autoQueen,
@@ -223,7 +225,6 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
     }, 180);
   };
 
-  const update = useUpdateStatus();
   if (!usePresence(open)) return null;
 
   const isConnected = sync.relayStatus !== 'disconnected';

@@ -25,7 +25,7 @@ pub struct FloatingWindowState {
 }
 
 #[cfg(target_os = "android")]
-mod android_jni {
+pub(crate) mod android_jni {
     use jni::objects::{JClass, JObject, JValue};
     use jni::{JNIEnv, JavaVM};
     use std::mem::ManuallyDrop;

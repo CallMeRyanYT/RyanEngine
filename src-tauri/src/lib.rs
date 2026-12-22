@@ -2,6 +2,7 @@ use tauri_plugin_opener::OpenerExt;
 
 mod overlay;
 mod relay;
+mod updater;
 mod updates;
 
 #[cfg(desktop)]
@@ -221,6 +222,10 @@ pub fn run() {
         open_extension,
         updates::download_installer,
         updates::show_installer,
+        updater::check_app_update,
+        updater::download_and_install_update,
+        updater::can_install_packages,
+        updater::request_install_permission,
         set_minimize_to_tray,
         set_tray_relay_status,
         quit_app,
@@ -247,6 +252,10 @@ pub fn run() {
     let builder = builder.invoke_handler(tauri::generate_handler![
         open_releases,
         updates::open_update,
+        updater::check_app_update,
+        updater::download_and_install_update,
+        updater::can_install_packages,
+        updater::request_install_permission,
         set_minimize_to_tray,
         set_tray_relay_status,
         quit_app,

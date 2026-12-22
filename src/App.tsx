@@ -36,6 +36,7 @@ import {
   type WorkerHealthStatus,
 } from './services/workerBridge';
 import { RelayClient, type RelayConnectionState } from './services/relayClient';
+import { UpdateBanner, useUpdateStatus } from './components/UpdatesPanel';
 import { invoke } from '@tauri-apps/api/core';
 import {
   cancelAccessibilityMove,
@@ -251,6 +252,7 @@ export const App: React.FC = () => {
   const autoApplyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const syncedPlyCountRef = useRef(0);
   const [latestBlunderGate, setLatestBlunderGate] = useState<string | null>(null);
+  const update = useUpdateStatus();
 
   fenRef.current = fen;
   myColorRef.current = myColor;
@@ -1544,6 +1546,9 @@ export const App: React.FC = () => {
         </div>
       </header>
 
+      {/* Non-Intrusive 1-Click In-App Auto-Updater Banner */}
+      <UpdateBanner update={update} />
+
       {/* Android Floating Overlay Permission Prompt Banner */}
       {overlayPrompt && (
         <div className="context-banner is-edit" role="status">
@@ -1741,6 +1746,7 @@ export const App: React.FC = () => {
         onToggleArmBlunder={handleToggleArmBlunder}
         latestBlunderGate={latestBlunderGate}
         syncedPlyCount={syncedPlyCountRef.current}
+        update={update}
         smartOneTap={smartOneTap}
         onSmartOneTapChange={setSmartOneTap}
         autoQueen={autoQueen}

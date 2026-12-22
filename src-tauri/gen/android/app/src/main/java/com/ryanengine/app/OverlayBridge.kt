@@ -4,12 +4,15 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.webkit.WebView
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import org.json.JSONObject
+import java.io.File
 import java.lang.ref.WeakReference
 
 /**
@@ -170,6 +173,60 @@ object OverlayBridge {
   @JvmStatic
   fun cancelAccessibilityMove() {
     RyanAccessibilityService.instance?.cancelPendingMove()
+  }
+
+  @JvmStatic
+  fun canInstallPackages(): Boolean {
+    val ctx = appContext ?: return false
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+      ctx.packageManager.canRequestPackageInstalls()
+    } else {
+      true
+    }
+  }
+
+  @JvmStatic
+  fun requestInstallPermission() {
+    val ctx = appContext ?: return
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+    mainHandler.post {
+      try {
+        val intent = Intent(
+          Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+          Uri.parse("package:${ctx.packageName}")
+        ).apply {
+          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        ctx.startActivity(intent)
+      } catch (_: Throwable) {
+        val fallback = Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES).apply {
+          addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        ctx.startActivity(fallback)
+      }
+    }
+  }
+
+  @JvmStatic
+  fun installApk(filePath: String): Boolean {
+    val ctx = appContext ?: return false
+    val apkFile = File(filePath)
+    if (!apkFile.isFile) return false
+    return try {
+      val contentUri = FileProvider.getUriForFile(
+        ctx,
+        "${ctx.packageName}.fileprovider",
+        apkFile
+      )
+      val intent = Intent(Intent.ACTION_VIEW).apply {
+        setDataAndType(contentUri, "application/vnd.android.package-archive")
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+      ctx.startActivity(intent)
+      true
+    } catch (_: Throwable) {
+      false
+    }
   }
 
   fun bringAppToFront() {
