@@ -798,7 +798,10 @@ export function selectMove(input: SelectionInput): SelectionOutput {
     const vision = chooseMateDefense(input.config, ply, combined, moveByUci,
       maiaProbByUci, rng, move => !allowsCleanQueenHangIn1Ply(cleanedFen, move));
     mateVision = vision.status;
-    if (vision.line) {
+    // A mate defense must still pass the existing Close Loss queen guard.
+    // Otherwise let the calibrated pool pick from the remaining defenses.
+    if (vision.line && (!closeLossEnabled ||
+        !allowsCleanQueenHangIn1Ply(cleanedFen, moveByUci.get(vision.line.uci)!))) {
       const phase = !closeLossEnabled ? 'off' : ply <= 20 ? 'opening'
         : bestMoverCp <= -120 || bestMoverCp >= 60 ? 'fighting-down' : 'drifting';
       return makeFinalOutput(vision.line, input.config.lowTimeMode ? 'low-time-practical' : 'human-weighted', [{line: vision.line, weight: 1}],

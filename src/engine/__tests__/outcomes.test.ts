@@ -97,6 +97,25 @@ describe('Human Mate Vision', () => {
   });
 });
 
+describe('Close Loss queen safety during mate defense', () => {
+  const fen = 'r1bq2r1/6bk/P2p3p/PB1Pp3/2P5/1n1PBPp1/3Q2P1/R4R1K w - - 3 37';
+  it('does not use Bc6 allowing Nxd2 when Qc3 is a legal escape', () => {
+    const result = choose(close, [line('b5c6', -400),line('d2c3', 0, -2)], [0.98,0.02],0.8,72,fen);
+    expect(result.uci).toBe('d2c3');
+  });
+  it('probes escapes when every scored move drops the queen', async () => {
+    const engine = new RyanEngineController({
+      policyModel: {name:'fixture',isFallback:false,isReady:()=>true,warmup:async()=>{},predict:async()=>({
+        moves:[{uci:'b5c6',san:'Bc6',probability:1}],winProbability:0.1,modelName:'fixture',isFallback:false,inferenceMs:1})},
+      uciEngine: {isReady:()=>true,stop:()=>{},warmup:async()=>{},analyze:async(_,opts)=>{
+        const uci = opts.searchMoves?.includes('d2c3') ? 'd2c3' : 'b5c6';
+        return {bestMove:uci,depth:12,elapsedMs:2,lines:[line(uci,-420)]};
+      }},
+    });
+    expect((await engine.suggestMove(fen,close))?.uci).toBe('d2c3');
+  });
+});
+
 describe('Full Loss', () => {
   it('plays six normal moves then gives the edge and trades down', () => {
     expect(fullLossPhase(11,-400)).toBe('opening');

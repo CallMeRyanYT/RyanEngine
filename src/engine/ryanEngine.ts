@@ -2,7 +2,7 @@ import { activeOutcome } from './outcomes';
 import { Chess } from 'chess.js';
 import { getPlyFromFen, getTurnFromFen, sanitizeFenForMaia, uciToParts } from './fen';
 import { lookupOpeningBook } from './openingBook';
-import { selectMove } from './selector';
+import { allowsCleanQueenHangIn1Ply, selectMove } from './selector';
 import { isAbortError } from './stockfishParser';
 import { CognitiveTimer, computePolicyEntropy, computeTacticalTension } from './timing';
 import type {
@@ -410,6 +410,15 @@ export class RyanEngineController {
       // Even if user chose pure-maia, if Maia ONNX is missing we MUST run Stockfish
       const needStockfish = config.mode !== 'pure-maia' || this.policyModel.isFallback;
 
+      // Start the UCI request before ONNX enters synchronous WASM inference.
+      const uciPromise: Promise<UciAnalysisResult | null> = needStockfish
+        ? this.uciEngine.analyze(cleanedFen, {
+            movetimeMs,
+            multiPv,
+            signal: jobAbort.signal,
+          })
+        : Promise.resolve(null);
+
       const policyPromise: Promise<HumanPolicyResult> = isMaxStockfish
         ? Promise.resolve({
             moves: [],
@@ -419,14 +428,6 @@ export class RyanEngineController {
             inferenceMs: 0,
           })
         : this.policyModel.predict(cleanedFen, config.selfElo, config.oppoElo);
-
-      const uciPromise: Promise<UciAnalysisResult | null> = needStockfish
-        ? this.uciEngine.analyze(cleanedFen, {
-            movetimeMs,
-            multiPv,
-            signal: jobAbort.signal,
-          })
-        : Promise.resolve(null);
 
       const [policy, uci] = await Promise.all([policyPromise, uciPromise]);
 
@@ -500,6 +501,27 @@ export class RyanEngineController {
                 return null;
               }
             }
+          }
+        }
+      }
+
+      // The top MultiPV lines may all ignore an attacked queen, particularly
+      // when Stockfish sees a forced loss. Score safe escapes before selecting.
+      if (outcome === 'close-loss' && finalUci?.lines.length) {
+        const legal = new Map(legalMoves.map(m => [m.from + m.to + (m.promotion ?? ''), m]));
+        const scored = [...finalUci.lines, ...(extraBlunderLines ?? [])];
+        const safe = (uci: string) => {
+          const move = legal.get(uci);
+          return move && !allowsCleanQueenHangIn1Ply(cleanedFen, move);
+        };
+        if (!scored.some(line => safe(line.uci))) {
+          const searchMoves = [...legal.keys()].filter(safe);
+          if (searchMoves.length) {
+            const probe = await this.uciEngine.analyze(cleanedFen, {
+              movetimeMs: 150, multiPv: Math.min(8, searchMoves.length), searchMoves, signal: jobAbort.signal,
+            });
+            if (jobAbort.signal.aborted) return null;
+            extraBlunderLines = [...(extraBlunderLines ?? []), ...probe.lines];
           }
         }
       }

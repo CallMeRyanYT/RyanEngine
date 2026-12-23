@@ -533,6 +533,7 @@ async function main() {
   await opponent.init();
 
   const safeBlunderOnly = process.argv.includes('--safe-blunder-only');
+  const benchmarkOnly = process.argv.includes('--benchmark-only');
   const closeLossOnly = process.argv.includes('--close-loss-only');
   let allPassed = true;
 
@@ -580,6 +581,10 @@ async function main() {
     console.log(`  Average Low-Time Latency: ${avgLowMs} ms ${latencyOk ? 'PASS' : 'FAIL'}`);
     }
 
+    if (benchmarkOnly) {
+      if (!allPassed) process.exitCode = 1;
+      return;
+    }
     if (!safeBlunderOnly && !closeLossOnly) {
       // 3. 16-Game Self-Play Gauntlet with 2-Mode Low-Suspicion Tuning (Safe Blunders OFF)
       console.log('\n[3/6] Running 16-Game Gauntlet (2-Mode Low-Suspicion Human-Weighted)...\n');
