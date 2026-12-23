@@ -31,7 +31,11 @@ export interface FloatingOverlayPayload {
   safeBlundersMade: number;
   safeBlunderBudget: 1 | 2;
   armedBlunder: boolean;
-  closeLossMode: boolean;
+  blunderLabel: string;
+  blunderHint: string;
+  matchOutcome: 'normal' | 'close-loss' | 'full-loss';
+  outcomeEnabled: boolean;
+  resignCue: boolean;
   closeLossPhase: string;
   statusText: string;
 }

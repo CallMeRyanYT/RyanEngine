@@ -26,7 +26,8 @@ import {
   sanitizeFenForMaia,
   STARTING_FEN,
   type Color,
-  type CloseLossPhase,
+  activeOutcome, fullLossPhase, mateHorizon, nextOutcome, outcomeAfterReset, phaseLabels,
+  readMatchPreferences, type MatchPhase, type MatchOutcome,
   type EloBracketId,
   type EngineConfig,
   type EngineSuggestion,
@@ -62,7 +63,7 @@ import {
   previewReply,
   positionRandom,
   processRelayBoardUpdate,
-  resolveCloseLossAfterSyncTransition,
+  reconcileSyncedHistory,
   shouldAutoApplyMyMove,
   type RelayBoardMessage,
 } from './services/syncStateMachine';
@@ -79,6 +80,7 @@ const TUTORIAL_SEEN_KEY = 'ryanengine_tutorial_seen_v1';
 const RELAY_URL_STORAGE_KEY = 'ryanengine_relay_url_v1';
 const BOARD_THEME_STORAGE_KEY = 'ryanengine_board_theme_v1';
 const ELO_MODE_STORAGE_KEY = 'ryanengine_elo_mode_v1';
+const MATCH_STORAGE_KEY = 'ryanengine_match_preferences_v1';
 const SAFE_BLUNDERS_STORAGE_KEY = 'ryanengine_safe_blunders_v1';
 const AUTO_RESET_CLOSE_LOSS_STORAGE_KEY = 'ryanengine_close_loss_autoreset_v1';
 const SHOW_OPP_ARROW_STORAGE_KEY = 'ryanengine_show_opp_arrow_v1';
@@ -109,12 +111,20 @@ export const App: React.FC = () => {
         base.safeBlundersEnabled = Boolean(parsed.enabled);
         base.safeBlunderBudget = parsed.budget === 2 ? 2 : 1;
       }
-      return base;
+      return { ...base, ...readMatchPreferences(localStorage.getItem(MATCH_STORAGE_KEY)) };
     } catch {
       return createDefaultEngineConfig('1000-plus');
     }
   });
+  useEffect(() => {
+    const { matchOutcome, humanMateVision, mateHorizon } = config;
+    try {
+      localStorage.setItem(MATCH_STORAGE_KEY, JSON.stringify({matchOutcome, humanMateVision, mateHorizon}));
+    } catch { /* Session-only preferences when storage is unavailable. */ }
+  }, [config.matchOutcome, config.humanMateVision, config.mateHorizon]);
   const [safeBlundersMade, setSafeBlundersMade] = useState(0);
+  const [armRevision, setArmRevision] = useState(0);
+  const [confirmRearm, setConfirmRearm] = useState(false);
   const [armedBlunder, setArmedBlunder] = useState(false);
   const [autoResetCloseLoss, setAutoResetCloseLoss] = useState<boolean>(() => {
     try {
@@ -124,12 +134,14 @@ export const App: React.FC = () => {
       return true;
     }
   });
-  const [latestCloseLossPhase, setLatestCloseLossPhase] = useState<CloseLossPhase>('off');
+  const [lastVision, setLastVision] = useState<string>();
   const [suggestion, setSuggestion] = useState<EngineSuggestion | null>(null);
   const [opponentThreat, setOpponentThreat] = useState<SecondaryMoveArrow | null>(null);
   const [thinking, setThinking] = useState(false);
   const [evalWhiteCp, setEvalWhiteCp] = useState<number>(15);
   const [evalWhiteMate, setEvalWhiteMate] = useState<number | null>(null);
+  // Clearing the log must not erase Undo's snapshots of the active batch.
+  const [logStart, setLogStart] = useState(0);
   const [telemetry, setTelemetry] = useState<TelemetryEntry[]>([]);
 
   // Input / Blitz UX preferences
@@ -248,6 +260,8 @@ export const App: React.FC = () => {
   const engineRef = useRef<RyanEngineController | null>(null);
   const maiaWorkerRef = useRef<WorkerMaiaPolicyModel | null>(null);
   const relayRef = useRef<RelayClient | null>(null);
+  const historyRef = useRef(fenHistory);
+  historyRef.current = fenHistory;
   const fenRef = useRef(fen);
   const myColorRef = useRef(myColor);
   const configRef = useRef(config);
@@ -329,6 +343,22 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  // Only the committed board consumes a slot. Searches, previews and ignored moves do not.
+  const recordPlayedMove = useCallback((played: EngineSuggestion | null, myMove: boolean) => {
+    const controller = engineRef.current;
+    if (!controller) return;
+    const { safeBlundersMade, armedBlunder } = controller.getGameImperfectionState();
+    if (played) {
+      controller.commitPlayedSuggestion(played, configRef.current.safeBlunderBudget);
+      const after = controller.getGameImperfectionState();
+      setSafeBlundersMade(after.safeBlundersMade);
+      setArmedBlunder(after.armedBlunder);
+    } else if (myMove) {
+      controller.recordExternalMove();
+    }
+    return { safeBlundersMade, armedBlunder };
+  }, []);
+
   // Commit a move locally (used by user taps/drags, suggestion pill click, or Standalone Auto-Apply)
   const commitLocalMove = useCallback(
     (
@@ -363,11 +393,9 @@ export const App: React.FC = () => {
 
       const uci = applied.from + applied.to + (applied.promotion ?? '');
       const fenAfter = fenRef.current;
-      const activeSug =
-        (matchedSuggestion?.fen === fenBefore ? matchedSuggestion : null) ??
-        (suggestionRef.current && suggestionRef.current.uci === uci
-          ? suggestionRef.current
-          : null);
+      const candidate = matchedSuggestion ?? suggestionRef.current;
+      const activeSug = candidate?.fen === fenBefore && candidate.uci === uci ? candidate : null;
+      const blunderStateBefore = recordPlayedMove(activeSug, side === myColorRef.current);
 
       suggestionRef.current = null;
       engineRef.current?.cancelActiveSearch();
@@ -384,6 +412,7 @@ export const App: React.FC = () => {
       setLastMove({ from: applied.from, to: applied.to });
 
       const entry: TelemetryEntry = {
+        blunderStateBefore,
         id: createEntryId(),
         moveNumber,
         ply: plyBefore + 1,
@@ -401,6 +430,7 @@ export const App: React.FC = () => {
         cpl: activeSug ? activeSug.cpl : null,
         isSafeBlunder: activeSug ? activeSug.isSafeBlunder : false,
         blunderGateStatus: activeSug ? activeSug.blunderGateStatus : undefined,
+        mateVision: activeSug?.mateVision,
         closeLossPhase: activeSug ? activeSug.closeLossPhase : 'off',
         isCriticalPosition: activeSug ? activeSug.isCriticalPosition : false,
         matchedSfTop1: activeSug ? activeSug.matchedSfTop1 : undefined,
@@ -413,7 +443,7 @@ export const App: React.FC = () => {
       setTelemetry((prev) => [...prev, entry]);
       return true;
     },
-    [clearAutoApplyTimer]
+    [clearAutoApplyTimer, recordPlayedMove]
   );
 
   // Trigger 4-Stage RyanEngine move suggestion for the current committed board FEN
@@ -450,7 +480,8 @@ export const App: React.FC = () => {
         const result = await controller.suggestMove(targetFen, targetConfig, {
           lastMoveToSquare: lastMoveRef.current?.to ?? null,
           plyOverride: isLiveSyncActive ? syncedPlyCountRef.current : undefined,
-          deferStateCommit: isLiveSyncActive,
+          deferStateCommit: true,
+          positionHistory: historyRef.current,
           rng: isLiveSyncActive ? positionRandom(targetFen) : undefined,
         });
 
@@ -465,13 +496,12 @@ export const App: React.FC = () => {
           return;
         }
 
+        suggestionRef.current = result;
         setSuggestion(result);
         setEvalWhiteCp(result.evalWhiteCp);
         setEvalWhiteMate(result.evalWhiteMate);
         setLatestBlunderGate(result.blunderGateStatus ?? null);
-        if (result.closeLossPhase) {
-          setLatestCloseLossPhase(result.closeLossPhase);
-        }
+        setLastVision(result.mateVision);
         const gs = controller.getGameImperfectionState();
         setSafeBlundersMade(gs.safeBlundersMade);
         setArmedBlunder(gs.armedBlunder);
@@ -535,10 +565,13 @@ export const App: React.FC = () => {
     maiaWorkerRef.current = maiaWorker;
 
     const stockfishController = createBrowserStockfishController();
-    const controller = new RyanEngineController({
+    // Swapping Normal/Rapid workers must not start a new game or lose an armed batch.
+    const controller = engineRef.current ?? new RyanEngineController({
       policyModel: maiaWorker,
       uciEngine: stockfishController,
     });
+    controller.setPolicyModel(maiaWorker);
+    controller.setUciEngine(stockfishController);
     engineRef.current = controller;
 
     // Warm both workers in parallel right on launch
@@ -599,7 +632,7 @@ export const App: React.FC = () => {
       maiaWorker.dispose();
       stockfishController.dispose();
       maiaWorkerRef.current = null;
-      engineRef.current = null;
+      searchSeqRef.current++;
     };
   }, [clearAutoApplyTimer, maiaVariant, reloadId]);
 
@@ -665,24 +698,19 @@ export const App: React.FC = () => {
         lastMoveRef.current = null;
         syncedPlyCountRef.current = 0;
         engineRef.current?.resetGame();
+        setConfirmRearm(false);
         setSafeBlundersMade(0);
         setArmedBlunder(false);
         setLatestBlunderGate(null);
-        const keepCloseLoss = resolveCloseLossAfterSyncTransition(
-          Boolean(configRef.current.closeLossMode),
-          autoResetCloseLossRef.current,
-          transition
-        );
-        if (!keepCloseLoss && configRef.current.closeLossMode) {
-          setConfig((prev) => ({ ...prev, closeLossMode: false }));
-          setLatestCloseLossPhase('off');
-        } else if (keepCloseLoss) {
-          setLatestCloseLossPhase('opening');
-        }
+        setLastVision(undefined);
+        setConfig(prev => ({ ...prev,
+          matchOutcome: outcomeAfterReset(prev.matchOutcome, autoResetCloseLossRef.current, transition.shouldResetGame),
+        }));
         setFen(transition.nextFen);
         setFenHistory([transition.nextFen]);
         setLastMove(null);
         setTelemetry([]);
+        setLogStart(0);
         setEvalWhiteCp(15);
         setEvalWhiteMate(null);
         setDeviationBanner(null);
@@ -715,19 +743,8 @@ export const App: React.FC = () => {
               ? prevSug
               : null;
 
-          // Commit Live Sync game-imperfection / Safe Blunder state ONLY once the board reflects the played move
-          if (followedSug) {
-            engineRef.current?.commitPlayedSuggestion(followedSug);
-            const gs = engineRef.current?.getGameImperfectionState();
-            if (gs) {
-              setSafeBlundersMade(gs.safeBlundersMade);
-              setArmedBlunder(gs.armedBlunder);
-            }
-          } else if (side === transition.nextMyColor) {
-            engineRef.current?.recordExternalMove();
-          }
-
           newEntries.push({
+            blunderStateBefore: recordPlayedMove(followedSug, side === transition.nextMyColor),
             id: createEntryId(),
             moveNumber: Math.floor(plyBefore / 2) + 1,
             ply: plyBefore + 1,
@@ -745,6 +762,7 @@ export const App: React.FC = () => {
             cpl: followedSug ? followedSug.cpl : null,
             isSafeBlunder: followedSug ? followedSug.isSafeBlunder : false,
             blunderGateStatus: followedSug ? followedSug.blunderGateStatus : undefined,
+            mateVision: followedSug?.mateVision,
             closeLossPhase: followedSug ? followedSug.closeLossPhase : 'off',
             isCriticalPosition: followedSug ? followedSug.isCriticalPosition : false,
             matchedSfTop1: followedSug ? followedSug.matchedSfTop1 : undefined,
@@ -777,14 +795,16 @@ export const App: React.FC = () => {
       if (transition.kind === 'fen-reset') {
         // Non-new-game FEN recovery / turn correction: NEVER wipe Safe Blunder counters,
         // armed state, syncedPlyCount, or telemetry! Only adopt the synced board position.
-        lastMoveRef.current = null;
         setFen(transition.nextFen);
-        setFenHistory((prev) => [...prev, transition.nextFen]);
-        setLastMove(null);
+        setFenHistory(prev => reconcileSyncedHistory(prev, transition.nextFen));
+        if (placementOnlyFromFen(previousFen) !== placementOnlyFromFen(transition.nextFen)) {
+          lastMoveRef.current = null;
+          setLastMove(null);
+        }
         setDeviationBanner(null);
       }
     },
-    [clearAutoApplyTimer]
+    [clearAutoApplyTimer, recordPlayedMove]
   );
 
   useEffect(() => {
@@ -863,6 +883,7 @@ export const App: React.FC = () => {
     waitingForBoard,
     gameOverLabel,
     showOpponentArrow,
+    armRevision,
     clearAutoApplyTimer,
     syncActive,
     gameId,
@@ -930,6 +951,39 @@ export const App: React.FC = () => {
     boardOrientation,
   ]);
 
+  const blunderLimit = config.safeBlunderBudget;
+  const batchDone = safeBlundersMade >= blunderLimit;
+  const blunderCount = `${safeBlundersMade}/${blunderLimit}`;
+  const outcome = activeOutcome(config);
+  const lossActive = outcome !== 'normal';
+  const fullLoss = outcome === 'full-loss';
+  const effectivePly = Math.max(getPlyFromFen(fen), syncedPlyCountRef.current);
+  const ourCp = (evalWhiteCp ?? 0) * (myColor === 'w' ? 1 : -1);
+  const displayPhase: MatchPhase = !lossActive ? 'off' : fullLoss
+    ? fullLossPhase(effectivePly, ourCp)
+    : suggestion?.closeLossPhase && ['opening', 'drifting', 'fighting-down'].includes(suggestion.closeLossPhase)
+      ? suggestion.closeLossPhase : effectivePly <= 20 ? 'opening'
+      : ourCp <= -120 || ourCp >= 60 ? 'fighting-down' : 'drifting';
+  const phaseLabel = phaseLabels[displayPhase];
+  const resignCue = fullLoss && effectivePly >= 40 && ourCp < -600 && !gameOverLabel;
+  const outcomeLabel = fullLoss ? 'Full Loss' : lossActive ? 'Close Loss' : 'Normal';
+  const horizon = mateHorizon(config, effectivePly);
+  const visionLabel = fullLoss || config.mode !== 'human-weighted' ? 'Inactive'
+    : !config.humanMateVision ? 'Off · Full engine defense'
+    : lastVision?.startsWith(`Vision: ${horizon}m`) ? lastVision : `Vision: ${horizon}m`;
+  const pauseReason = fullLoss ? 'Full Loss' : lossActive ? 'Close Loss' : config.lowTimeMode ? 'Low Time' : '';
+  const blunderLabel = confirmRearm ? 'Again?' : batchDone ? 'Done'
+    : armedBlunder && pauseReason ? 'Paused' : suggestion?.isSafeBlunder ? 'Ready'
+    : armedBlunder ? 'Armed' : 'Blunders';
+  const blunderHint = confirmRearm ? `Tap again to arm ${blunderLimit} more`
+    : batchDone ? 'Batch complete · Tap twice to rearm'
+    : armedBlunder && pauseReason ? `Armed · Turn off ${pauseReason} to resume`
+    : suggestion?.isSafeBlunder ? `Play ${suggestion.san} to count ${safeBlundersMade + 1}/${blunderLimit}`
+    : !armedBlunder ? 'Tap to arm the remaining safe blunders'
+    : !isMyTurn ? 'Armed · Waiting for your turn'
+    : thinking ? 'Armed · Checking safe moves'
+    : 'Armed · Waiting for a safe opportunity';
+
   // Build live Floating Overlay payload synced to Android native FloatingWindowService
   const floatingPayload = useMemo<FloatingOverlayPayload>(() => {
     const statusText = gameOverLabel
@@ -970,15 +1024,12 @@ export const App: React.FC = () => {
       safeBlundersMade,
       safeBlunderBudget: config.safeBlunderBudget,
       armedBlunder,
-      closeLossMode: Boolean(config.closeLossMode && config.mode === 'human-weighted'),
-      closeLossPhase:
-        config.closeLossMode && config.mode === 'human-weighted'
-          ? latestCloseLossPhase === 'off'
-            ? syncedPlyCountRef.current <= 20 && getPlyFromFen(fen) <= 20
-              ? 'opening'
-              : 'drifting'
-            : latestCloseLossPhase
-          : 'off',
+      blunderLabel,
+      blunderHint,
+      matchOutcome: outcome,
+      outcomeEnabled: config.mode === 'human-weighted',
+      closeLossPhase: displayPhase,
+      resignCue,
       statusText,
     };
   }, [
@@ -999,12 +1050,14 @@ export const App: React.FC = () => {
     config.mode,
     config.safeBlundersEnabled,
     config.safeBlunderBudget,
-    config.closeLossMode,
+    outcome,
     syncActive,
     autoMoveArmed,
     safeBlundersMade,
     armedBlunder,
-    latestCloseLossPhase,
+    blunderLabel,
+    blunderHint,
+    displayPhase, resignCue,
     gameOverLabel,
     waitingForBoard,
     isMyTurn,
@@ -1015,6 +1068,47 @@ export const App: React.FC = () => {
     if (!floatingActive || !isAndroidApp()) return;
     void updateFloatingState(floatingPayload).catch(() => undefined);
   }, [floatingActive, floatingPayload]);
+
+  const handleToggleArmBlunder = useCallback(() => {
+    const controller = engineRef.current;
+    const cfg = configRef.current;
+    if (!controller || !cfg.safeBlundersEnabled || cfg.mode !== 'human-weighted') return;
+    const action = controller.toggleBlunderBatch(cfg.safeBlunderBudget);
+    setConfirmRearm(action === 'confirm');
+    if (action === 'confirm') return;
+
+    // Invalidate the old position's queued move before the shared search effect reruns.
+    clearAutoApplyTimer();
+    searchSeqRef.current++;
+    controller.cancelActiveSearch();
+    suggestionRef.current = null;
+    setSuggestion(null);
+    setLatestBlunderGate(null);
+    if (mobileAutoMoveRef.current.enabled) {
+      relayRef.current?.sendCancelMove();
+      void cancelAccessibilityMove();
+      lastDispatchedAutoMoveKeyRef.current = '';
+    }
+    setSafeBlundersMade(controller.getGameImperfectionState().safeBlundersMade);
+    setArmedBlunder(action === 'armed');
+    setArmRevision(revision => revision + 1);
+  }, [clearAutoApplyTimer]);
+
+  const changeOutcome = useCallback((requested?: MatchOutcome) => {
+    if (configRef.current.mode !== 'human-weighted') return;
+    clearAutoApplyTimer();
+    searchSeqRef.current++;
+    engineRef.current?.cancelActiveSearch();
+    suggestionRef.current = null;
+    setSuggestion(null);
+    setLastVision(undefined);
+    if (mobileAutoMoveRef.current.enabled) {
+      relayRef.current?.sendCancelMove();
+      void cancelAccessibilityMove();
+      lastDispatchedAutoMoveKeyRef.current = '';
+    }
+    setConfig(prev => ({ ...prev, matchOutcome: requested ?? nextOutcome(prev.matchOutcome) }));
+  }, [clearAutoApplyTimer]);
 
   // Listen for interactive events coming back from Android native FloatingWindowService
   useEffect(() => {
@@ -1032,16 +1126,9 @@ export const App: React.FC = () => {
           return applyPresetToConfig(prev, next);
         });
       } else if (ev.type === 'toggle_arm_blunder') {
-        const nextArmed = !engineRef.current?.isArmedBlunder();
-        engineRef.current?.setArmedBlunder(nextArmed);
-        setArmedBlunder(nextArmed);
+        handleToggleArmBlunder();
       } else if (ev.type === 'toggle_close_loss') {
-        setConfig((prev) => {
-          if (prev.mode === 'max-stockfish') return prev;
-          const nextOn = !prev.closeLossMode;
-          setLatestCloseLossPhase(nextOn ? (getPlyFromFen(fenRef.current) <= 20 ? 'opening' : 'drifting') : 'off');
-          return { ...prev, closeLossMode: nextOn };
-        });
+        changeOutcome();
       } else if (ev.type === 'toggle_auto_move_kill') {
         setMobileAutoMoveEnabled(false);
         relayRef.current?.sendCancelMove();
@@ -1095,7 +1182,7 @@ export const App: React.FC = () => {
         }
       }
     });
-  }, [commitLocalMove]);
+  }, [commitLocalMove, handleToggleArmBlunder, changeOutcome]);
 
   // --- UI Action Handlers ---
   const handleToggleMyColor = () => {
@@ -1123,21 +1210,6 @@ export const App: React.FC = () => {
       // ignore
     }
     setConfig((prev) => applyPresetToConfig(prev, nextBracket));
-  };
-
-  const handleToggleArmBlunder = () => {
-    const nextArmed = !armedBlunder;
-    engineRef.current?.setArmedBlunder(nextArmed);
-    setArmedBlunder(nextArmed);
-    if (
-      nextArmed &&
-      !editModeRef.current &&
-      !waitingForBoard &&
-      !gameOverLabel &&
-      getTurnFromFen(fenRef.current) === myColorRef.current
-    ) {
-      void runEngineSuggestion(fenRef.current, configRef.current, myColorRef.current);
-    }
   };
 
   const handleKillAutoMove = () => {
@@ -1184,12 +1256,19 @@ export const App: React.FC = () => {
     setFloatingActive(true);
   };
 
-  const resetPosition = (history: string[], entries: TelemetryEntry[]) => {
+  const resetPosition = (history: string[], entries: TelemetryEntry[], undone?: TelemetryEntry) => {
     clearAutoApplyTimer();
     searchSeqRef.current++;
-    engineRef.current?.resetGame(entries);
+    const before = undone?.blunderStateBefore;
+    engineRef.current?.resetGame(entries, before && {
+      safeBlundersMade: Math.min(before.safeBlundersMade, config.safeBlunderBudget),
+      armedBlunder: config.safeBlundersEnabled && before.armedBlunder &&
+        before.safeBlundersMade < config.safeBlunderBudget,
+    });
+    setConfirmRearm(false);
+    setLatestBlunderGate(null);
     setSafeBlundersMade(engineRef.current?.getGameImperfectionState().safeBlundersMade ?? 0);
-    setArmedBlunder(false);
+    setArmedBlunder(engineRef.current?.isArmedBlunder() ?? false);
     const previous = entries.at(-1);
     const restored = history[history.length - 1];
     const move = previous && previous.fenAfter === restored
@@ -1206,11 +1285,12 @@ export const App: React.FC = () => {
     setEvalWhiteCp(previous?.postMoveWhiteCp ?? previous?.evalWhiteCp ?? 0);
     setEvalWhiteMate(previous?.postMoveWhiteMate ?? null);
     setTelemetry(entries);
+    setLogStart(start => Math.min(start, entries.length));
   };
 
   const handleUndo = () => {
     if (syncActive || fenHistory.length <= 1) return;
-    resetPosition(fenHistory.slice(0, -1), telemetry.slice(0, -1));
+    resetPosition(fenHistory.slice(0, -1), telemetry.slice(0, -1), telemetry.at(-1));
   };
 
   const handleNewGame = () => {
@@ -1220,14 +1300,13 @@ export const App: React.FC = () => {
     relayRef.current?.sendCancelMove();
     void cancelAccessibilityMove();
     engineRef.current?.resetGame();
+    setConfirmRearm(false);
     syncedPlyCountRef.current = 0;
     setSafeBlundersMade(0);
     setArmedBlunder(false);
     setLatestBlunderGate(null);
-    if (autoResetCloseLossRef.current && configRef.current.closeLossMode) {
-      setConfig((prev) => ({ ...prev, closeLossMode: false }));
-      setLatestCloseLossPhase('off');
-    }
+    setLastVision(undefined);
+    setConfig(prev => ({ ...prev, matchOutcome: outcomeAfterReset(prev.matchOutcome, autoResetCloseLossRef.current) }));
     if (syncActive) {
       if (!ignoredPlacement.current && fenRef.current !== STARTING_FEN) {
         ignoredPlacement.current = placementOnlyFromFen(fenRef.current);
@@ -1248,6 +1327,7 @@ export const App: React.FC = () => {
     setEvalWhiteCp(15);
     setEvalWhiteMate(null);
     setTelemetry([]);
+    setLogStart(0);
     setDeviationBanner(null);
   };
 
@@ -1387,25 +1467,14 @@ export const App: React.FC = () => {
       } catch {
         // ignore
       }
-      if (!next.safeBlundersEnabled) {
+      setConfirmRearm(false);
+      if (confirmRearm || !next.safeBlundersEnabled || safeBlundersMade >= next.safeBlunderBudget) {
         engineRef.current?.setArmedBlunder(false);
         setArmedBlunder(false);
       }
     }
-    let normalizedNext = next;
-    if (normalizedNext.mode === 'max-stockfish' && normalizedNext.closeLossMode) {
-      normalizedNext = { ...normalizedNext, closeLossMode: false };
-      setLatestCloseLossPhase('off');
-    }
-    setConfig(normalizedNext);
-  };
-
-  const handleToggleCloseLoss = () => {
-    if (config.mode === 'max-stockfish') return;
-    const nextOn = !config.closeLossMode;
-    const effectivePly = Math.max(getPlyFromFen(fenRef.current), syncedPlyCountRef.current);
-    setLatestCloseLossPhase(nextOn ? (effectivePly <= 20 ? 'opening' : 'drifting') : 'off');
-    setConfig((prev) => ({ ...prev, closeLossMode: nextOn }));
+    setLastVision(undefined);
+    setConfig({ ...next, matchOutcome: activeOutcome(next) });
   };
 
   const handleLoadLocalOnnxFile = (file: File) => {
@@ -1448,22 +1517,6 @@ export const App: React.FC = () => {
   };
 
   const activePreset = ELO_PRESETS[config.bracket];
-  const closeLossActive = Boolean(config.closeLossMode && config.mode === 'human-weighted');
-  const displayCloseLossPhase: CloseLossPhase = closeLossActive
-    ? latestCloseLossPhase === 'off'
-      ? Math.max(getPlyFromFen(fen), syncedPlyCountRef.current) <= 20
-        ? 'opening'
-        : 'drifting'
-      : latestCloseLossPhase
-    : 'off';
-  const closeLossPhaseLabel =
-    displayCloseLossPhase === 'opening'
-      ? 'Opening'
-      : displayCloseLossPhase === 'drifting'
-      ? 'Drifting'
-      : displayCloseLossPhase === 'fighting-down'
-      ? 'Fighting Down'
-      : 'Off';
   const currentMoves = useMemo(() =>
     fenHistory.length > 1 ? telemetry.slice(1 - fenHistory.length) : [],
     [telemetry, fenHistory.length]
@@ -1535,18 +1588,11 @@ export const App: React.FC = () => {
               type="button"
               className={`top-chip top-chip--blunder ${armedBlunder ? 'is-armed' : ''}`}
               onClick={handleToggleArmBlunder}
-              title={
-                armedBlunder
-                  ? 'Safe Blunder Armed — fires at next safe opportunity (tap to disarm)'
-                  : 'Safe Blunders ON — tap to arm next safe blunder immediately'
-              }
+              title={blunderHint + (armedBlunder ? ' · Tap to disarm' : '')}
+              aria-live="polite"
               aria-pressed={armedBlunder}
             >
-              <span>
-                {armedBlunder
-                  ? `Armed ${safeBlundersMade}/${config.safeBlunderBudget}`
-                  : `Blunders ${safeBlundersMade}/${config.safeBlunderBudget}`}
-              </span>
+              <span>{blunderLabel} {blunderCount}</span>
             </button>
           )}
 
@@ -1586,6 +1632,7 @@ export const App: React.FC = () => {
               type="button"
               className="top-chip"
               onClick={handleToggleMyColor}
+              aria-label={myColor === 'w' ? 'White' : 'Black'}
               title="Switch your side (White / Black)"
             >
               <span className={`color-swatch ${myColor === 'w' ? 'is-white' : 'is-black'}`} />
@@ -1609,25 +1656,21 @@ export const App: React.FC = () => {
 
           <button
             type="button"
-            className={`top-chip top-chip--close-loss ${closeLossActive ? 'is-active' : ''}`}
-            onClick={handleToggleCloseLoss}
-            disabled={config.mode === 'max-stockfish'}
-            aria-pressed={closeLossActive}
-            aria-label={closeLossActive ? 'Close Loss ON' : 'Close Loss'}
-            title={
-              config.mode === 'max-stockfish'
-                ? 'Close Loss Mode is disabled in Max Stockfish mode'
-                : closeLossActive
-                ? 'Close Loss Mode ACTIVE — tap to turn OFF'
-                : 'Enable Close Loss Mode (realistic competitive slip, auto-resets after 1 game)'
-            }
+            className={`top-chip top-chip--close-loss ${lossActive ? 'is-active' : ''}`}
+            data-outcome={outcome}
+            onClick={() => changeOutcome()}
+            disabled={config.mode !== 'human-weighted'}
+            aria-label={`Match outcome · ${outcomeLabel}`}
+            title={config.mode !== 'human-weighted' ? 'Choose Human-Weighted to change match outcome'
+              : `${outcomeLabel}${lossActive ? ' · ' + phaseLabel : ''} · Tap for ${fullLoss ? 'Normal' : lossActive ? 'Full Loss' : 'Close Loss'}`}
           >
-            {closeLossActive ? (
-              <span className="close-loss-dot" aria-hidden="true" />
-            ) : (
-              <TrendingDown size={14} />
-            )}
-            <span>{closeLossActive ? (desktopFloatMode ? 'CL ON' : 'CLOSE LOSS ON') : desktopFloatMode ? 'CL' : 'Close Loss'}</span>
+            {lossActive ? <span className="close-loss-dot" aria-hidden="true" /> : <TrendingDown size={14} />}
+            {lossActive ? (
+              <>
+                <span className="close-loss-full">{fullLoss ? 'FULL LOSS' : 'CLOSE LOSS ON'}</span>
+                <span className="close-loss-compact">{fullLoss ? 'FL ON' : `CL · ${displayPhase === 'fighting-down' ? 'Fighting' : phaseLabel}`}</span>
+              </>
+            ) : <span>Normal</span>}
           </button>
 
           <button
@@ -1717,26 +1760,27 @@ export const App: React.FC = () => {
       <main className="main-workspace">
         {/* LEFT / CENTER: EVAL BAR + LARGE INTERACTIVE CHESSBOARD */}
         <section className="board-stage" aria-label="Interactive Chessboard">
-          {closeLossActive && (
-            <div className="close-loss-banner" role="status" aria-live="polite">
+          {lossActive && (
+            <div className="close-loss-banner" data-outcome={outcome} role="status" aria-live="polite">
               <div className="close-loss-banner__left">
                 <span className="close-loss-dot" aria-hidden="true" />
                 <span className="close-loss-banner__text">
-                  <strong>CLOSE LOSS ACTIVE</strong> — Plays competitively &amp; slips naturally
+                  <strong>{fullLoss ? 'FULL LOSS' : 'CLOSE LOSS'}<span className="close-loss-active-word"> ACTIVE</span></strong>
+                  <span className="close-loss-description"> — {fullLoss ? 'Plays naturally to a clean loss' : 'Plays competitively & slips naturally'}</span>
                 </span>
-                <span className="close-loss-phase-pill">{closeLossPhaseLabel}</span>
+                <span className="close-loss-phase-pill">{phaseLabel}</span>
               </div>
               <button
                 type="button"
                 className="close-loss-banner__off"
-                onClick={handleToggleCloseLoss}
+                onClick={() => changeOutcome('normal')}
               >
                 Turn Off
               </button>
             </div>
           )}
           {player(boardOrientation === 'w' ? 'b' : 'w')}
-          <div className="board-frame" data-close-loss={closeLossActive ? 'true' : 'false'}>
+          <div className="board-frame" data-outcome={outcome}>
             <EvalBar
               result={winner ?? (gameOverLabel ? 'draw' : undefined)}
               evalWhiteCp={evalWhiteCp}
@@ -1783,6 +1827,9 @@ export const App: React.FC = () => {
             inCheck={inCheck}
             gameOverLabel={gameOverLabel}
             lowTimeMode={config.lowTimeMode}
+            outcomeHint={fullLoss && !gameOverLabel ? (resignCue ? 'Safe to Resign' : phaseLabel) : undefined}
+            blunderHint={config.safeBlundersEnabled && config.mode === 'human-weighted' &&
+              (armedBlunder || confirmRearm || suggestion?.isSafeBlunder) ? blunderHint : undefined}
             onApplySuggestion={handleApplySuggestionPill}
           />
 
@@ -1869,9 +1916,12 @@ export const App: React.FC = () => {
         }
         safeBlundersMade={safeBlundersMade}
         armedBlunder={armedBlunder}
+        blunderHint={blunderHint}
+        confirmRearm={confirmRearm}
         onToggleArmBlunder={handleToggleArmBlunder}
         latestBlunderGate={latestBlunderGate}
-        latestCloseLossPhase={displayCloseLossPhase}
+        latestCloseLossPhase={displayPhase}
+        visionLabel={visionLabel}
         autoResetCloseLoss={autoResetCloseLoss}
         onAutoResetCloseLossChange={(enabled) => {
           setAutoResetCloseLoss(enabled);
@@ -1994,8 +2044,8 @@ export const App: React.FC = () => {
         onResetStartPosition={handleNewGame}
         onKingsOnlyPosition={() => handleSetCustomFen(KINGS_ONLY_FEN)}
         onRotateBoard={handleFlipBoard}
-        telemetry={telemetry}
-        onClearTelemetry={() => setTelemetry([])}
+        telemetry={telemetry.slice(logStart)}
+        onClearTelemetry={() => setLogStart(telemetry.length)}
       />
 
       {/* Camera QR Scanner Modal */}

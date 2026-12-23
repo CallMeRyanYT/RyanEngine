@@ -81,6 +81,7 @@ class FloatingWindowService : Service() {
   private var bracketBtn: TextView? = null
   private var blunderBtn: TextView? = null
   private var closeLossBtn: TextView? = null
+  private var outcomePulse: ValueAnimator? = null
   private var boardRowContainer: LinearLayout? = null
   private var autoKillBtn: TextView? = null
 
@@ -123,6 +124,10 @@ class FloatingWindowService : Service() {
   }
 
   override fun onBind(intent: Intent?): IBinder? = null
+
+  // Subtract the card and row padding, eval strip and its margin at device density.
+  private fun boardSidePx(cardWidth: Int): Int =
+    cardWidth - 2 * (dp(8) + dp(2)) - dp(10) - dp(5)
 
   private fun dp(value: Int): Int =
     TypedValue.applyDimension(
@@ -245,10 +250,10 @@ class FloatingWindowService : Service() {
       LinearLayout.LayoutParams.WRAP_CONTENT
     ).apply { marginEnd = dp(4) })
 
-    // Compact Close Loss Mode toggle mirrored in Floating Window header
+    // Compact match outcome control mirrored in the floating header
     val clBtn = TextView(this).apply {
-      text = "CL"
-      contentDescription = "Toggle Close Loss Mode"
+      text = "Normal"
+      contentDescription = "Cycle match outcome"
       setTextColor(Color.parseColor("#94A3B8"))
       setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
       setTypeface(null, Typeface.BOLD)
@@ -319,7 +324,7 @@ class FloatingWindowService : Service() {
       }
     }
     boardView = board
-    val boardPixelSide = max(dp(150), currentCardWidthPx - dp(32))
+    val boardPixelSide = boardSidePx(currentCardWidthPx)
     boardRow.addView(evalBar, LinearLayout.LayoutParams(dp(10), boardPixelSide).apply { marginEnd = dp(5) })
     boardRow.addView(board, LinearLayout.LayoutParams(boardPixelSide, boardPixelSide))
     card.addView(boardRow)
@@ -563,7 +568,7 @@ class FloatingWindowService : Service() {
           val newW = (initialW + (event.rawX - startRawX).roundToInt()).coerceIn(minW, maxW)
           currentCardWidthPx = newW
           card.layoutParams = (card.layoutParams as FrameLayout.LayoutParams).apply { width = newW }
-          val boardSide = max(dp(135), newW - dp(32))
+          val boardSide = boardSidePx(newW)
           board.layoutParams = (board.layoutParams as LinearLayout.LayoutParams).apply {
             width = boardSide
             height = boardSide
@@ -609,7 +614,10 @@ class FloatingWindowService : Service() {
     val safeBlundersMade = json.optInt("safeBlundersMade", 0)
     val safeBlunderBudget = json.optInt("safeBlunderBudget", 1)
     val armedBlunder = json.optBoolean("armedBlunder", false)
-    val closeLossMode = json.optBoolean("closeLossMode", false)
+    val outcome = json.optString("matchOutcome", "normal")
+    val fullLoss = outcome == "full-loss"
+    val lossActive = fullLoss || outcome == "close-loss"
+    val glow = if (fullLoss) "#EF4444" else "#F97316"
     val closeLossPhase = json.optString("closeLossPhase", "off")
     val statusText = json.optString("statusText", "")
 
@@ -636,16 +644,19 @@ class FloatingWindowService : Service() {
       else -> "Waiting..."
     }
     val phaseTag = when (closeLossPhase) {
-      "opening" -> "CL: Opening"
+      "opening" -> if (fullLoss) "FL · Opening" else "CL · Opening"
+      "giving-edge" -> "FL · Giving Edge"
+      "trading-down" -> "FL · Trading Down"
       "drifting" -> "CL: Drifting"
       "fighting-down" -> "CL: Fighting"
       else -> "CL ON"
     }
     moveTextView?.text = displayMove
     subTextView?.text = when {
-      thinking -> if (lowTimeMode) "Scramble <120ms" else if (closeLossMode) "$phaseTag…" else "Analyzing..."
+      fullLoss && json.optBoolean("resignCue", false) -> "Safe to Resign"
+      thinking -> if (lowTimeMode) "Scramble <120ms" else if (lossActive) "$phaseTag…" else "Analyzing..."
       bestSan.isNotBlank() -> buildString {
-        if (closeLossMode) {
+        if (lossActive) {
           append(phaseTag)
           append(" · ")
         }
@@ -656,7 +667,7 @@ class FloatingWindowService : Service() {
         }
         if (isEmpty()) append("RyanEngine")
       }
-      closeLossMode -> phaseTag
+      lossActive -> phaseTag
       syncActive -> "Live Sync"
       else -> "Tap board to move"
     }
@@ -667,37 +678,60 @@ class FloatingWindowService : Service() {
       else -> "♘"
     }
     bubbleAutoDot?.background = roundedBg(
-      if (autoMoveArmed || closeLossMode) "#EF4444" else if (bestSan.isNotBlank()) "#10B981" else "#64748B",
+      if (autoMoveArmed) "#EF4444" else if (lossActive) glow else if (bestSan.isNotBlank()) "#10B981" else "#64748B",
       null,
       99
     )
 
-    // High-visibility 2dp crimson-amber border on floating card + mini-board when Close Loss is ON
+    // Paint inside the reserved two-pixel rail without changing the board bounds.
     cardContainer?.background = GradientDrawable().apply {
       setColor(Color.parseColor("#F0111C2C"))
       cornerRadius = dp(14).toFloat()
       setStroke(
-        if (closeLossMode) dp(2) else dp(1),
-        Color.parseColor(if (closeLossMode) "#EF4444" else "#64748B")
+        if (lossActive) dp(2) else dp(1),
+        Color.parseColor(if (lossActive) glow else "#64748B")
       )
     }
-    boardRowContainer?.background = if (closeLossMode) {
+    boardRowContainer?.background = if (lossActive) {
       GradientDrawable().apply {
         setColor(Color.TRANSPARENT)
         cornerRadius = dp(6).toFloat()
-        setStroke(dp(2), Color.parseColor("#F59E0B"))
+        setStroke(dp(2), Color.parseColor(glow))
       }
     } else null
+    boardRowContainer?.apply {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        elevation = if (lossActive) dp(5).toFloat() else 0f
+        outlineAmbientShadowColor = Color.parseColor(glow)
+        outlineSpotShadowColor = Color.parseColor(glow)
+      }
+    }
     closeLossBtn?.apply {
-      text = if (closeLossMode) "CL ON" else "CL"
-      setTextColor(Color.parseColor(if (closeLossMode) "#FFFBEB" else "#94A3B8"))
-      background = if (closeLossMode) {
+      isEnabled = json.optBoolean("outcomeEnabled", true)
+      text = if (fullLoss) "FL ON" else if (lossActive) "CL ON" else "Normal"
+      contentDescription = "Match outcome $text. " + if (fullLoss) "Turn off" else if (lossActive) "Switch to Full Loss" else "Switch to Close Loss"
+      if (fullLoss && outcomePulse == null) {
+        outcomePulse = ValueAnimator.ofFloat(1f, 0.74f).apply {
+          duration = 950
+          repeatMode = ValueAnimator.REVERSE
+          repeatCount = ValueAnimator.INFINITE
+          addUpdateListener { closeLossBtn?.alpha = it.animatedValue as Float }
+          start()
+        }
+      } else if (!fullLoss) {
+        outcomePulse?.cancel()
+        outcomePulse = null
+        alpha = if (isEnabled) 1f else 0.5f
+      }
+      setTextColor(Color.parseColor(if (lossActive) "#FFFBEB" else "#94A3B8"))
+      background = if (lossActive) {
         GradientDrawable(
           GradientDrawable.Orientation.LEFT_RIGHT,
-          intArrayOf(Color.parseColor("#DC2626"), Color.parseColor("#F59E0B"))
+          if (fullLoss) intArrayOf(Color.parseColor("#9F1239"), Color.parseColor("#DC2626"))
+          else intArrayOf(Color.parseColor("#DC2626"), Color.parseColor("#F59E0B"))
         ).apply {
           cornerRadius = dp(99).toFloat()
-          setStroke(dp(1), Color.parseColor("#FED7AA"))
+          setStroke(dp(1), Color.parseColor(if (fullLoss) "#FF8181" else "#FED7AA"))
         }
       } else {
         roundedBg("#0F172A", "#475569", 99)
@@ -722,7 +756,15 @@ class FloatingWindowService : Service() {
     bracketBtn?.text = if (bracket == "under-1000") "<1000 Elo" else "1000+ Elo"
     blunderBtn?.apply {
       visibility = if (safeBlundersEnabled) View.VISIBLE else View.GONE
-      text = if (armedBlunder) "ARM $safeBlundersMade/$safeBlunderBudget" else "B $safeBlundersMade/$safeBlunderBudget"
+      val label = when (json.optString("blunderLabel")) {
+        "Again?" -> "AGAIN?"
+        "Done" -> "DONE"
+        "Paused" -> "PAUSE"
+        "Ready" -> "READY"
+        else -> if (armedBlunder) "ARM" else "B"
+      }
+      text = "$label $safeBlundersMade/$safeBlunderBudget"
+      contentDescription = "$text. " + json.optString("blunderHint")
       background = if (armedBlunder) roundedBg("#B45309", "#FDE68A", 8) else roundedBg("#2B2112", "#92400E", 8)
       setTextColor(Color.parseColor(if (armedBlunder) "#FFFBEB" else "#FCD34D"))
     }
@@ -730,6 +772,8 @@ class FloatingWindowService : Service() {
   }
 
   private fun removeOverlay() {
+    outcomePulse?.cancel()
+    outcomePulse = null
     val root = overlayRoot ?: return
     overlayRoot = null
     overlayParams = null

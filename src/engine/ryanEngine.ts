@@ -1,3 +1,4 @@
+import { activeOutcome } from './outcomes';
 import { Chess } from 'chess.js';
 import { getPlyFromFen, getTurnFromFen, sanitizeFenForMaia, uciToParts } from './fen';
 import { lookupOpeningBook } from './openingBook';
@@ -13,6 +14,7 @@ import type {
   IHumanPolicyModel,
   IUciEngine,
   SelectionReason,
+  SafeBlunderBudget,
   UciAnalysisResult,
   UciCandidateLine,
 } from './types';
@@ -29,10 +31,11 @@ export interface SuggestOptions {
   /** Real per-game ply count tracked by Live Sync (overrides FEN fullmove=1 from DOM scrapers) */
   plyOverride?: number;
   /**
-   * When true (Live Sync mode), do NOT increment `safeBlundersMade` / clear `armedBlunder`
-   * until the synced board confirms the suggested move was actually played via `commitPlayedSuggestion`.
+   * When true (interactive boards), do NOT increment `safeBlundersMade` / clear `armedBlunder`
+   * until the board confirms the suggested move was actually played via `commitPlayedSuggestion`.
    */
   deferStateCommit?: boolean;
+  positionHistory?: readonly string[];
 }
 
 /**
@@ -68,6 +71,7 @@ export class RyanEngineController {
   private uciEngine: IUciEngine;
   public readonly timer: CognitiveTimer;
   private activeAbort: AbortController | null = null;
+  private rearmPending = false;
   private gameState: GameImperfectionState = createInitialGameState();
 
   constructor(options: {
@@ -115,7 +119,8 @@ export class RyanEngineController {
     this.uciEngine.stop();
   }
 
-  public resetGame(history: readonly TelemetryEntry[] = []): void {
+  public resetGame(history: readonly TelemetryEntry[] = [], beforeUndo?: TelemetryEntry['blunderStateBefore']): void {
+    this.rearmPending = false;
     this.cancelActiveSearch();
     this.timer.reset();
     this.gameState = createInitialGameState();
@@ -126,6 +131,8 @@ export class RyanEngineController {
         Boolean(entry.matchedSfTop3), Boolean(entry.isSafeBlunder), entry.reason
       );
     }
+    // A fresh batch can start mid-game, so lifetime telemetry totals alone cannot restore it.
+    if (beforeUndo) Object.assign(this.gameState, beforeUndo);
   }
 
   public getGameImperfectionState(): GameImperfectionState {
@@ -133,7 +140,23 @@ export class RyanEngineController {
   }
 
   public setArmedBlunder(armed: boolean): void {
+    this.rearmPending = false;
     this.gameState.armedBlunder = armed;
+  }
+
+  /** The first press at the limit asks for confirmation. Only a second press refills. */
+  public toggleBlunderBatch(budget: SafeBlunderBudget): 'confirm' | 'armed' | 'disarmed' {
+    if (this.gameState.safeBlundersMade >= budget) {
+      if (!this.rearmPending) {
+        this.rearmPending = true;
+        return 'confirm';
+      }
+      this.gameState.safeBlundersMade = 0;
+      this.setArmedBlunder(true);
+    } else {
+      this.setArmedBlunder(!this.gameState.armedBlunder);
+    }
+    return this.gameState.armedBlunder ? 'armed' : 'disarmed';
   }
 
   public isArmedBlunder(): boolean {
@@ -156,7 +179,8 @@ export class RyanEngineController {
       | 'evalMoverCp'
       | 'postMoveWhiteCp'
       | 'fen'
-    >
+    >,
+    budget: SafeBlunderBudget = 1
   ): void {
     if (sug.reason === 'book') return;
     const turn = getTurnFromFen(sug.fen);
@@ -170,7 +194,8 @@ export class RyanEngineController {
       sug.matchedSfTop3,
       sug.isSafeBlunder,
       sug.reason,
-      isCloseLossSlip
+      isCloseLossSlip,
+      budget
     );
   }
 
@@ -193,7 +218,8 @@ export class RyanEngineController {
     matchedSfTop3: boolean,
     isSafeBlunder: boolean,
     reason: SelectionReason,
-    isCloseLossSlip = false
+    isCloseLossSlip = false,
+    budget: SafeBlunderBudget = 1
   ): void {
     this.gameState.engineMovesPlayed += 1;
     this.gameState.totalCpl += cpl;
@@ -209,7 +235,7 @@ export class RyanEngineController {
     if (isSafeBlunder) {
       this.gameState.safeBlundersMade += 1;
       this.gameState.movesSinceLastBlunder = 0;
-      this.gameState.armedBlunder = false;
+      if (this.gameState.safeBlundersMade >= budget) this.setArmedBlunder(false);
       this.gameState.minorMistakesMade += 1;
       this.gameState.movesSinceLastMistake = 0;
     } else {
@@ -298,8 +324,14 @@ export class RyanEngineController {
 
     try {
       // --- STAGE 1: Human Opening Book (Plies 1–10) ---
-      // Skipped when user selects Max Stockfish (Debug)
-      if (config.mode !== 'max-stockfish') {
+      // An explicit arm should evaluate this position even when a book move exists.
+      const outcome = activeOutcome(config);
+      const fullLoss = outcome === 'full-loss';
+      const canBlunder = config.mode === 'human-weighted' && config.safeBlundersEnabled &&
+        outcome === 'normal' && !config.lowTimeMode &&
+        this.gameState.safeBlundersMade < config.safeBlunderBudget;
+      const armed = canBlunder && this.gameState.armedBlunder;
+      if (config.mode !== 'max-stockfish' && !armed && (!fullLoss || ply < 12)) {
         const bookHit = lookupOpeningBook(
           cleanedFen,
           config.persona,
@@ -316,6 +348,7 @@ export class RyanEngineController {
             ),
             topMaiaProb: bookHit.probability,
             isBookMove: true,
+            fullLoss,
             isRecapture: false,
             isForcedMateIn1: false,
             lowTimeMode: config.lowTimeMode,
@@ -346,7 +379,7 @@ export class RyanEngineController {
               ? 'Skipped: opening book'
               : 'Off (enable in Settings)',
             closeLossPhase:
-              config.mode === 'human-weighted' && config.closeLossMode ? 'opening' : 'off',
+              outcome !== 'normal' ? 'opening' : 'off',
             isCriticalPosition: false,
             matchedSfTop1: true,
             matchedSfTop3: true,
@@ -420,23 +453,14 @@ export class RyanEngineController {
       let extraBlunderLines: UciCandidateLine[] | undefined;
       const canProbeCloseLoss =
         config.mode === 'human-weighted' &&
-        Boolean(config.closeLossMode) &&
+        outcome === 'close-loss' &&
         !policy.isFallback &&
         finalUci &&
         finalUci.lines.length > 0 &&
         ply >= 13;
       const canProbeSafeBlunder =
-        !config.closeLossMode &&
-        config.mode === 'human-weighted' &&
-        config.safeBlundersEnabled &&
-        !config.lowTimeMode &&
-        !policy.isFallback &&
-        finalUci &&
-        finalUci.lines.length > 0 &&
-        ((ply >= 20 &&
-          this.gameState.movesSinceLastBlunder >= 8 &&
-          this.gameState.safeBlundersMade < config.safeBlunderBudget) ||
-          this.gameState.armedBlunder);
+        canBlunder && !policy.isFallback && finalUci && finalUci.lines.length > 0 &&
+        (armed || (ply >= 20 && this.gameState.movesSinceLastBlunder >= 8));
 
       if ((canProbeCloseLoss || canProbeSafeBlunder) && finalUci) {
         const topLine = finalUci.lines[0];
@@ -448,8 +472,8 @@ export class RyanEngineController {
         const isNotTrivialMate = canProbeCloseLoss
           ? true
           : !(topLine.mate !== null && topLine.mate > 0 && topLine.mate <= 3);
-        const minMaiaProbe = canProbeCloseLoss ? 0.025 : 0.04;
-        const maxProbeCount = canProbeCloseLoss ? 10 : 6;
+        const minMaiaProbe = canProbeCloseLoss || armed ? 0.025 : 0.04;
+        const maxProbeCount = canProbeCloseLoss || armed ? 10 : 6;
         if (meetsPositionFloor && isNotTrivialMate) {
           const alreadyScored = new Set(finalUci.lines.map((l) => l.uci));
           const missingMaiaTop6 = policy.moves
@@ -480,6 +504,30 @@ export class RyanEngineController {
         }
       }
 
+      if (fullLoss && finalUci?.lines.length && ply >= 12) {
+        // Score Maia's likely moves separately. Probe the remaining legal set too:
+        // MultiPV alone often omits every move satisfying the anti-comeback cap.
+        const scored = new Set(finalUci.lines.map(l => l.uci));
+        const legal = legalMoves.map(m => m.from + m.to + (m.promotion ?? ''));
+        const likely = policy.moves.filter(m => m.probability >= 0.06 && legal.includes(m.uci))
+          .sort((a, b) => b.probability - a.probability).slice(0, 8).map(m => m.uci);
+        extraBlunderLines = [];
+        for (const choices of [likely, legal]) {
+          const searchMoves = choices.filter(m => !scored.has(m));
+          if (!searchMoves.length) continue;
+          const probe = await this.uciEngine.analyze(cleanedFen, {
+            movetimeMs: Math.max(100, Math.min(320, searchMoves.length * 9)),
+            multiPv: searchMoves.length, searchMoves, signal: jobAbort.signal,
+          });
+          if (jobAbort.signal.aborted) return null;
+          for (const line of probe.lines) {
+            if (!searchMoves.includes(line.uci)) continue;
+            extraBlunderLines.push(line);
+            scored.add(line.uci);
+          }
+        }
+      }
+
       // --- STAGE 3: Stockfish-First Safe Pool + Controlled Human Imperfection + Safe Blunder Switch ---
       const selected = selectMove({
         fen: cleanedFen,
@@ -489,6 +537,7 @@ export class RyanEngineController {
         extraBlunderLines,
         lastMoveToSquare: options.lastMoveToSquare ?? null,
         gameState: this.gameState,
+        positionHistory: options.positionHistory,
         plyOverride: ply,
         rng: options.rng,
       });
@@ -577,7 +626,8 @@ export class RyanEngineController {
           selected.matchedSfTop3,
           selected.isSafeBlunder,
           selected.reason,
-          isCloseLossSlip
+          isCloseLossSlip,
+          config.safeBlunderBudget
         );
       }
 
@@ -607,6 +657,7 @@ export class RyanEngineController {
         maiaEntropyBits: entropyBits,
         topMaiaProb,
         isBookMove: false,
+        fullLoss,
         isRecapture,
         isForcedMateIn1,
         lowTimeMode: config.lowTimeMode,
@@ -645,6 +696,7 @@ export class RyanEngineController {
         isSafeBlunder: selected.isSafeBlunder,
         blunderGateStatus: selected.blunderGateStatus,
         closeLossPhase: selected.closeLossPhase,
+        mateVision: selected.mateVision,
         isCriticalPosition: selected.isCriticalPosition,
         matchedSfTop1: selected.matchedSfTop1,
         matchedSfTop3: selected.matchedSfTop3,

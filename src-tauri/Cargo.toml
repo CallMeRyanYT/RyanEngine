@@ -1,6 +1,6 @@
 [package]
 name = "ryanengine"
-version = "1.4.6"
+version = "1.5.0"
 description = "RyanEngine — 100% offline cross-platform blitz chess companion"
 authors = ["RyanEngine"]
 edition = "2021"
@@ -28,6 +28,7 @@ sha2 = "0.11"
 tauri = { version = "2", features = ["tray-icon"] }
 
 [target.'cfg(windows)'.dependencies]
+tauri-plugin-single-instance = "2"
 tokio = { version = "1", features = ["process"] }
 if-addrs = "0.16"
 rand = "0.10"

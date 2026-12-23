@@ -226,7 +226,7 @@ interface TierSpec {
   minScorePct: number;
   safeBlundersEnabled?: boolean;
   safeBlunderBudget?: 1 | 2;
-  closeLossMode?: boolean;
+  outcome?: 'close-loss' | 'full-loss';
 }
 
 const MATCH_MATRIX: TierSpec[] = [
@@ -269,14 +269,14 @@ const CLOSE_LOSS_MATRIX: TierSpec[] = [
     opponentElo: 900,
     games: 4,
     minScorePct: 0,
-    closeLossMode: true,
+    outcome: 'close-loss',
   },
   {
     bracket: '1000-plus',
     opponentElo: 1350,
     games: 4,
     minScorePct: 0,
-    closeLossMode: true,
+    outcome: 'close-loss',
   },
 ];
 
@@ -292,7 +292,8 @@ async function playSingleGame(
   config.persona = gameIndex % 2 === 0 ? 'solid' : 'aggressive';
   config.safeBlundersEnabled = Boolean(tier.safeBlundersEnabled);
   config.safeBlunderBudget = tier.safeBlunderBudget ?? 1;
-  config.closeLossMode = Boolean(tier.closeLossMode);
+  config.matchOutcome = tier.outcome ?? 'normal';
+  const positionHistory = [chess.fen()];
 
   ryan.resetGame();
   await opponent.configureElo(tier.opponentElo);
@@ -339,13 +340,14 @@ async function playSingleGame(
 
     if (turn === ryanColor) {
       const sug = await ryan.suggestMove(fen, config, {
+        positionHistory,
         lastMoveToSquare: lastMoveTo,
         remainingSeconds,
       });
       if (!sug) break;
 
       const isInCheckBefore = chess.inCheck();
-      if (tier.closeLossMode) {
+      if (tier.outcome === 'close-loss') {
         const legalMoves = chess.moves({ verbose: true });
         const preMoveObj = legalMoves.find(
           (m) => m.from === sug.from && m.to === sug.to && (m.promotion ?? undefined) === sug.promotion
@@ -461,6 +463,7 @@ async function playSingleGame(
       lastMoveTo = mv.to;
     }
 
+    positionHistory.push(chess.fen());
     stats.plies += 1;
   }
 
@@ -537,9 +540,11 @@ async function main() {
     let move13Pass = true;
     let avgLowMs = 0;
 
+    const fullLossOnly = process.argv.includes('--full-loss-only');
+    if (!fullLossOnly) {
     if (!closeLossOnly) {
     // 1. Dedicated Move-13 Regression Check
-    console.log('\n[1/5] Move-13 Regression Check (13... Qxd5?? FEN):');
+    console.log('\n[1/6] Move-13 Regression Check (13... Qxd5?? FEN):');
     for (const bracket of BRACKET_ORDER) {
       const cfg = createDefaultEngineConfig(bracket, 'natural');
       const sug = await ryan.suggestMove(MOVE_13_FEN, cfg);
@@ -557,7 +562,7 @@ async function main() {
     if (!move13Pass) allPassed = false;
 
     // 2. Low-Time Scramble Latency Benchmark
-    console.log('\n[2/5] Low-Time Scramble Latency Benchmark (6 middlegame FENs):');
+    console.log('\n[2/6] Low-Time Scramble Latency Benchmark (6 middlegame FENs):');
     const lowCfg = { ...createDefaultEngineConfig('1000-plus', 'natural'), lowTimeMode: true };
     const lowTimes: number[] = [];
     for (const fen of LOW_TIME_BENCH_FENS) {
@@ -570,12 +575,14 @@ async function main() {
       );
     }
     avgLowMs = Math.round(lowTimes.reduce((a, b) => a + b, 0) / lowTimes.length);
-    console.log(`  Average Low-Time Latency: ${avgLowMs} ms`);
+    const latencyOk = avgLowMs <= 120;
+    if (!latencyOk) allPassed = false;
+    console.log(`  Average Low-Time Latency: ${avgLowMs} ms ${latencyOk ? 'PASS' : 'FAIL'}`);
     }
 
     if (!safeBlunderOnly && !closeLossOnly) {
       // 3. 16-Game Self-Play Gauntlet with 2-Mode Low-Suspicion Tuning (Safe Blunders OFF)
-      console.log('\n[3/5] Running 16-Game Gauntlet (2-Mode Low-Suspicion Human-Weighted)...\n');
+      console.log('\n[3/6] Running 16-Game Gauntlet (2-Mode Low-Suspicion Human-Weighted)...\n');
 
     const tierSummaries: Array<{
       bracket: EloBracketId;
@@ -798,7 +805,7 @@ async function main() {
 
     if (!closeLossOnly) {
     // 4. Dedicated Safe Blunder Switch Verification Batch (Safe Blunders: ON, Budget 1–2)
-    console.log('\n[4/5] Running Safe Blunder Switch Batch (Safe Blunders: ON, Budget 1–2)...\n');
+    console.log('\n[4/6] Running Safe Blunder Switch Batch (Safe Blunders: ON, Budget 1–2)...\n');
     const sbSummaries: Array<{
       bracket: EloBracketId;
       opponentElo: number;
@@ -895,7 +902,7 @@ async function main() {
     }
 
     // 5. Close Loss Verification Batch (4 games <1000 vs 900, 4 games 1000+ vs 1350)
-    console.log('\n[5/5] Running Close Loss Verification Batch (8 games: <1000 vs 900, 1000+ vs 1350)...\n');
+    console.log('\n[5/6] Running Close Loss Verification Batch (8 games: <1000 vs 900, 1000+ vs 1350)...\n');
     let clGames = 0;
     let clWins = 0;
     let clDraws = 0;
@@ -966,6 +973,29 @@ async function main() {
     console.log(`Avg Maia Commonality    : ${clMaiaPct.toFixed(1)}% [target >= 18%] -> ${clMaiaOk ? 'PASS' : 'NEEDS TUNE'}`);
     console.log(`Engine Top-1 / Top-3    : ${clTop1Pct.toFixed(1)}% / ${clTop3Pct.toFixed(1)}% [target <= 36% / <= 62%] -> ${clTop1Ok && clTop3Ok ? 'PASS' : 'NEEDS TUNE'}`);
     console.log('=========================================================================================================');
+    }
+    if (!safeBlunderOnly && !closeLossOnly) {
+      console.log('\n[6/6] Full Loss Verification Batch');
+      const games: GameStats[] = [];
+      for (const tier of CLOSE_LOSS_MATRIX) {
+        for (let g = 0; g < 4; g++) {
+          const color = g % 2 === 0 ? 'w' : 'b';
+          const result = await playSingleGame(ryan, opponent, { ...tier, outcome: 'full-loss' }, color, g);
+          games.push(result);
+          console.log(`  ${tier.bracket} vs ${tier.opponentElo} (${color}) ${result.result} ${result.termination} | ${result.plies / 2} moves | Top-1 ${result.sfTop1Matches}/${result.engineMoves} | Maia ${(100 * result.totalMaiaProb / result.engineMoves).toFixed(1)}%`);
+        }
+      }
+      const wins = games.filter(g => g.result === 'win').length;
+      const natural = games.filter(g => g.result === 'loss' && g.termination === 'checkmate').length;
+      const moves = games.reduce((s, g) => s + g.plies, 0) / (2 * games.length);
+      const count = games.reduce((s, g) => s + g.engineMoves, 0);
+      const top1 = 100 * games.reduce((s, g) => s + g.sfTop1Matches, 0) / count;
+      const maia = 100 * games.reduce((s, g) => s + g.totalMaiaProb, 0) / count;
+      const passed = games.length === 8 && wins === 0 && natural >= 7 && moves >= 18 &&
+        moves <= 45 && top1 <= 30 && maia >= 18;
+      if (!passed) allPassed = false;
+      console.log(`Full Loss: ${wins} wins | Natural losses ${natural}/8 (${natural * 12.5}%) | Avg moves ${moves.toFixed(1)} | Top-1 ${top1.toFixed(1)}% | Maia ${maia.toFixed(1)}% | ${passed ? 'PASS' : 'FAIL'}`);
+    }
     console.log(`OVERALL GAUNTLET        : ${allPassed ? 'PASS' : 'NEEDS TUNE'}`);
 
     if (!allPassed) {

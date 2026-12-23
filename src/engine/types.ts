@@ -38,7 +38,9 @@ export interface EloPreset {
 
 export type SafeBlunderBudget = 1 | 2;
 
-export type CloseLossPhase = 'off' | 'opening' | 'drifting' | 'fighting-down';
+export type MatchOutcome = 'normal' | 'close-loss' | 'full-loss';
+export type MateHorizon = 'auto' | 2 | 3;
+export type MatchPhase = 'off' | 'opening' | 'drifting' | 'fighting-down' | 'giving-edge' | 'trading-down';
 
 export interface EngineConfig {
   bracket: EloBracketId;
@@ -48,10 +50,11 @@ export interface EngineConfig {
   imperfectionLevel: HumanImperfectionLevel;
   /** Toggleable Safe Blunder Switch (Human-Weighted mode ONLY; OFF by default) */
   safeBlundersEnabled: boolean;
-  /** Max intentional non-game-losing blunders per game (1 or 2) */
+  /** Max intentional non-game-losing blunders per batch (1 or 2) */
   safeBlunderBudget: SafeBlunderBudget;
-  /** Close Loss Mode: 3-phase competitive slide to barely lose naturally (Human-Weighted ONLY; OFF by default) */
-  closeLossMode?: boolean;
+  matchOutcome: MatchOutcome;
+  humanMateVision: boolean;
+  mateHorizon: MateHorizon;
   selfElo: number;
   oppoElo: number;
   minP: number;
@@ -175,6 +178,7 @@ export interface TimingContext {
   tacticalTension?: number;
   /** True when the chosen move is a Phase 2 Close Loss realistic slip (pauses naturally 6-12s) */
   isCloseLossSlip?: boolean;
+  fullLoss?: boolean;
 }
 
 export interface TimingEstimate {
@@ -197,6 +201,7 @@ export type SelectionReason =
   | 'budgeted-mistake'
   | 'safe-blunder-cushion'
   | 'safe-blunder-oversight'
+  | 'full-loss'
   | 'close-loss-drift'
   | 'close-loss-resistance'
   | 'low-time-practical'
@@ -244,7 +249,8 @@ export interface EngineSuggestion {
   /** Human-readable diagnostic describing why Safe Blunder fired or was skipped on this move */
   blunderGateStatus?: string;
   /** Active Close Loss Mode phase for this suggestion (`off` when inactive) */
-  closeLossPhase?: CloseLossPhase;
+  closeLossPhase?: MatchPhase;
+  mateVision?: string;
   /** True when Stockfish Move #1 was 50-165cp better than Move #2 (non-forced critical position) */
   isCriticalPosition: boolean;
   /** True when the chosen move matched Stockfish's #1 move (cpl === 0) */
@@ -287,9 +293,11 @@ export interface TelemetryEntry {
   postMoveWhiteCp?: number | null;
   postMoveWhiteMate?: number | null;
   cpl: number | null;
+  blunderStateBefore?: Pick<GameImperfectionState, 'safeBlundersMade' | 'armedBlunder'>;
   isSafeBlunder?: boolean;
   blunderGateStatus?: string;
-  closeLossPhase?: CloseLossPhase;
+  closeLossPhase?: MatchPhase;
+  mateVision?: string;
   isCriticalPosition?: boolean;
   matchedSfTop1?: boolean;
   matchedSfTop3?: boolean;

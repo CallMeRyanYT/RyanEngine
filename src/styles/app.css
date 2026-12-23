@@ -215,7 +215,9 @@ textarea {
   display: flex;
   align-items: center;
   gap: 6px;
-  flex-shrink: 0;
+  max-width: 100%;
+  flex-wrap: wrap;
+  justify-content: flex-end;
 }
 
 .top-chip {
@@ -349,15 +351,29 @@ textarea {
 .board-stage {
   --rail: 31px;
   --players: 88px;
-  --board: min(calc(100cqw - var(--rail)), calc(100cqh - var(--players)), 770px);
+  --banner-height: 38px;
+  --banner-gap: 6px;
+  --banner-space: 0px;
   flex: 1;
   min-height: 0;
   width: 100%;
-  container-type: size;
+  container: stage / size;
   display: flex;
   flex-direction: column;
   align-items: center;
   justify-content: center;
+}
+
+/* Measure the actual stage after the toolbar and dock have wrapped. Use the
+   same square for the board and its frame, even in a short floating window. */
+.board-stage > :is(.board-frame, .player-row, .close-loss-banner) {
+  --board: max(0px, min(100cqw - var(--rail), 100cqh - var(--players) - var(--banner-space), 770px));
+  flex: none;
+}
+
+@container stage (max-height: 375px) or (max-width: 280px) {
+  .board-stage > .player-row { display: none; }
+  .board-frame, .close-loss-banner { --players: 0px; }
 }
 
 .board-frame {
@@ -1814,10 +1830,16 @@ textarea {
 .app-shell[data-float-mode='true'] .board-stage {
   --players: 0px;
   --rail: 29px;
+  flex: 1;
+  height: auto;
 }
 
 .app-shell[data-float-mode='true'] .control-dock {
-  max-width: 100%;
+  width: min(100%, 560px);
+  padding: 0;
+  border: 0;
+  box-shadow: none;
+  background: none;
   gap: 6px;
 }
 
@@ -1979,9 +2001,12 @@ textarea {
 [data-float-mode='true'] .control-dock { animation: mini var(--motion, .2s) ease-out; }
 [data-float-mode='false'] .control-dock { animation: rise var(--motion, .2s) ease-out; }
 [data-fast='true'] { --motion: 70ms; }
-[data-fast='true'] * { transition-duration: 70ms; }
+/* Setting a duration on every element also animates layout during a resize. */
+[data-fast='true'] :is(.top-chip, .icon-btn, .suggestion-pill, .dock-btn) {
+  transition-duration: var(--motion);
+}
 [data-fast='true'] .board-sq.is-check::before { animation: none; }
-@media (max-width: 540px) {
+@media (max-width: 620px) {
   .top-chip--float span, .top-chip--blitz span { display: none; }
   .top-chip--float, .top-chip--blitz { width: 36px; justify-content: center; padding: 0; }
   .top-bar .maia-pill { display: none; }
@@ -1997,6 +2022,22 @@ textarea {
   .board-stage { --rail: 29px; }
   .suggestion-pill__sub { font-size: 11px; }
 }
+@media (max-width: 465px) {
+  [data-float-mode='false'] .top-bar__actions { display: contents; }
+  [data-float-mode='false'] .top-bar__brand { flex: 1; }
+  [data-float-mode='false'] .top-chip--close-loss {
+    order: 1;
+    flex: 1 0 36%;
+    justify-content: center;
+  }
+  .top-chip--blunder, .top-chip--kill { flex-basis: auto; }
+}
+@media (max-width: 579px) and (max-height: 600px) {
+  .move-history { display: none; }
+  .main-workspace { padding: 6px 8px 8px; gap: 6px; }
+  .control-dock { padding: 0; gap: 6px; }
+  .top-bar { padding-block: 6px; gap: 4px; }
+}
 @media (max-width: 385px) {
   .top-bar .brand-mark { display: none; }
   .top-bar { padding-inline: 8px; }
@@ -2005,6 +2046,8 @@ textarea {
   .brand-name { font-size: 13px; }
   .top-bar__actions { gap: 3px; }
   .top-bar .top-chip, .top-bar .icon-btn { padding-inline: 4px; min-width: 30px; }
+  .top-chip:has(.color-swatch) { width: 35px; justify-content: center; }
+  .top-chip .color-swatch + span { display: none; }
 }
 
 @container (max-height: 345px) {
@@ -2184,7 +2227,7 @@ textarea {
   background: rgba(15, 23, 42, 0.85);
   border: 1px solid rgba(100, 116, 139, 0.32);
   color: #94a3b8;
-  transition: all 160ms ease;
+  transition: background-color 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
 }
 
 .top-chip--close-loss:hover:not(:disabled) {
@@ -2222,19 +2265,31 @@ textarea {
 }
 
 .close-loss-banner {
-  width: calc(var(--board) + var(--rail));
-  max-width: 100%;
-  margin-bottom: 6px;
-  padding: 6px 10px;
+  container: loss / inline-size;
+  width: min(100%, max(284px, var(--board) + var(--rail)));
+  height: var(--banner-height);
+  margin-bottom: var(--banner-gap);
+  padding: 4px 8px;
   border-radius: 10px;
   background: linear-gradient(90deg, rgba(185, 28, 28, 0.34), rgba(217, 119, 6, 0.28));
   border: 1px solid rgba(251, 146, 60, 0.62);
   box-shadow: 0 0 14px rgba(220, 38, 38, 0.25);
-  display: flex;
+  display: none;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  flex-wrap: wrap;
+}
+
+/* Keep the phase and off switch in the toolbar whenever board space is tight. */
+.close-loss-full { display: none; }
+.close-loss-compact { white-space: nowrap; }
+@media (min-width: 681px) and (min-height: 651px) {
+  [data-float-mode='false'] .board-stage:has(> .close-loss-banner) {
+    --banner-space: calc(var(--banner-height) + var(--banner-gap));
+  }
+  [data-float-mode='false'] .close-loss-banner { display: flex; }
+  [data-float-mode='false'] .close-loss-full { display: inline; }
+  [data-float-mode='false'] .close-loss-compact { display: none; }
 }
 
 .close-loss-banner__left {
@@ -2242,7 +2297,7 @@ textarea {
   align-items: center;
   gap: 7px;
   min-width: 0;
-  flex-wrap: wrap;
+  white-space: nowrap;
 }
 
 .close-loss-banner__text {
@@ -2278,14 +2333,53 @@ textarea {
   background: #dc2626;
 }
 
-.board-frame[data-close-loss='true'] {
+.board-frame[data-outcome='close-loss'] {
   border-radius: 10px;
-  padding: 2px;
-  background: linear-gradient(135deg, #ef4444, #f59e0b);
-  box-shadow: 0 0 18px rgba(239, 68, 68, 0.55), 0 0 6px rgba(245, 158, 11, 0.6);
-  height: calc(var(--board) + 4px);
-  width: calc(var(--board) + var(--rail) + 4px);
+  box-shadow: 0 0 0 2px #f97316, 0 0 18px rgba(239, 68, 68, 0.55), 0 0 6px rgba(245, 158, 11, 0.6);
 }
+
+@container loss (max-width: 520px) {
+  .close-loss-description { display: none; }
+}
+
+@container loss (max-width: 305px) {
+  .close-loss-active-word { display: none; }
+  .close-loss-banner__off { padding-inline: 6px; }
+  .close-loss-banner__left { gap: 5px; }
+}
+
+.top-chip--close-loss[data-outcome='normal'] {
+  background: #0b171d;
+  border-color: #215548;
+  color: #8cf2c9;
+}
+
+.top-chip--close-loss[data-outcome='full-loss'] {
+  color: #fff;
+  border-color: #ff8181;
+  background: linear-gradient(135deg, #9f1239, #dc2626);
+  animation: crimsonPulse 1.9s ease-in-out infinite;
+}
+
+@keyframes crimsonPulse {
+  0%, 100% { box-shadow: 0 0 6px #ef444470; }
+  50% { box-shadow: 0 0 15px #ef4444cd, inset 0 0 5px #fecaca50; }
+}
+
+.board-frame[data-outcome='full-loss'] {
+  border-radius: 10px;
+  box-shadow: 0 0 0 2px #EF4444, 0 0 18px #ef44449c;
+}
+
+.close-loss-banner[data-outcome='full-loss'] {
+  background: linear-gradient(105deg, #71152b, #411420);
+  border-color: #EF4444;
+}
+[data-outcome='full-loss'] .close-loss-phase-pill {
+  color: #fecaca;
+  border-color: #ef4444;
+}
+[data-outcome='full-loss'] .close-loss-banner__text { color: white; }
 
 .badge-close-loss {
   display: inline-flex;

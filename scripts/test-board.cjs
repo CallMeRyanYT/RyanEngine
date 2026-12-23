@@ -14,6 +14,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     headless: true,
   });
   const p = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true });
+  // Keep the board test offline and free of startup update banners.
+  await p.addInitScript(() => localStorage.setItem('ryanengine_update_autocheck_v1', '0'));
   const c = await p.context().newCDPSession(p);
   p.setDefaultTimeout(5000);
   const errors = [];
@@ -35,6 +37,33 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       touchPoints: x ? [{ x, y, id: 4 }] : [],
     });
   const snap = (name) => p.screenshot({ path: artifacts + '/' + name + '.png' });
+  const checkResize = async (width, height) => {
+    await p.setViewportSize({ width, height });
+    // Read one layout snapshot so a toolbar transition cannot mix two different frames.
+    const [board, frame, stage, banner, dock, phase] = await p.evaluate(() =>
+      ['.chess-board', '.board-frame', '.board-stage', '.close-loss-banner', '.control-dock', '.close-loss-compact']
+        .map(selector => document.querySelector(selector).getBoundingClientRect().toJSON()),
+    );
+    const size = `${width}x${height}`;
+    const mode = p.locator('.top-chip--close-loss');
+    const full = (await mode.getAttribute('data-outcome')) === 'full-loss';
+    const shadow = await p.locator('.board-frame').evaluate(e => getComputedStyle(e).boxShadow);
+    assert(shadow.includes(full ? '239, 68, 68' : '249, 115, 22'), `Outcome glow at ${size}`);
+    assert.equal(frame.y, board.y);
+    assert(Math.abs(frame.height - board.height) < 1);
+    const chip = await mode.boundingBox();
+    assert(chip.x >= 0 && chip.x + chip.width <= width && chip.y + chip.height <= stage.y, `Toolbar at ${size}`);
+    assert(board.width > 110 && Math.abs(board.width - board.height) < 1, `Square board at ${size}`);
+    assert(Math.abs(frame.x + frame.width - board.x - board.width) < 1, `No empty strip at ${size}`);
+    if (width <= 680 || height <= 650 || await btn('Restore').isVisible()) {
+      if (full) assert.equal(await mode.innerText(), 'FL ON');
+      assert(banner.height === 0 && phase.width > 0, `Phase belongs in the toolbar at ${size}`);
+    } else {
+      assert(banner.height > 0 && banner.y >= stage.y - 1 && banner.bottom <= board.y, `Banner fits at ${size}`);
+    }
+    assert(frame.y + frame.height <= stage.y + stage.height + 1, `Frame fits at ${size}`);
+    assert(dock.y + dock.height <= height + 1, `Dock fits at ${size}`);
+  };
   const drag = async (a, b) => {
     await p.mouse.move(...(await center(a)));
     await p.mouse.down();
@@ -110,6 +139,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     await click('New game');
     await click('Flip');
     console.log('pointer, cancel, legal taps, smart, invalid, capture, flip, undo passed');
+    for (let i = 0; i < 3; i++) await sq('g1').click();
+    await piece('g1');
+    assert.equal(await p.locator('[data-state=draw]').count(), 0);
+    await sq('g1').click();
     for (let i = 0; i < 2; i++) {
       for (const move of ['g1f3', 'g8f6', 'f3g1', 'f6g8']) {
         await drag(move.slice(0, 2), move.slice(2));
@@ -141,13 +174,37 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     await piece('a8');
     assert.equal(await p.locator('.promotion-picker').count(), 0);
     await click('New game');
+    await click('Settings and Tools');
+    await p.getByRole('tab', { name: 'Engine & Sync' }).click();
+    await p.locator('.safe-blunder-panel input[type=checkbox]').check();
+    await click('Close drawer');
+    await click('Match outcome · Normal');
     await click('Float');
-    await p.setViewportSize({ width: 360, height: 520 });
     await sleep(270);
+    await checkResize(352, 520);
+    await checkResize(320, 420);
+    await checkResize(900, 640);
+    await checkResize(360, 520);
     await snap('mini14');
+    await click('Match outcome · Close Loss');
+    await checkResize(320, 420);
+    await checkResize(352, 520);
+    await checkResize(900, 660);
+    await snap('mini-full-loss');
     await click('Restore');
     await p.emulateMedia({ reducedMotion: 'reduce' });
-    await p.setViewportSize({ width: 1280, height: 800 });
+    await checkResize(360, 520);
+    await checkResize(580, 420);
+    await checkResize(1280, 800);
+    await snap('desktop-full-loss');
+    await click('Turn Off');
+    await btn('Match outcome · Normal').waitFor();
+    assert.equal(await p.locator('.board-frame').evaluate(e => getComputedStyle(e).boxShadow), 'none');
+    await click('Match outcome · Normal');
+    await checkResize(1280, 800);
+    await click('Match outcome · Close Loss');
+    await click('New game');
+    await btn('Match outcome · Normal').waitFor();
     await sleep(250);
     await sq('e2').click();
     await sq('e4').click();
@@ -170,6 +227,79 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     await p.reload();
     await p.locator('.app-shell[data-fast=true] [data-board-theme=tournament-wood]').waitFor();
     console.log('theme, promotion, reduced motion, float, persistence passed');
+    const settings = async () => {
+      await click('Settings and Tools');
+      await p.getByRole('tab', { name: 'Engine & Sync' }).click();
+    };
+    const vision = p.getByRole('checkbox', { name: /^Human Mate Vision/ });
+    const reset = p.getByRole('checkbox', { name: /^Auto-reset after each game/ });
+    await settings();
+    assert.ok(await vision.isChecked() && await reset.isChecked());
+    assert.equal(await btn('Auto (2/3)').getAttribute('aria-pressed'), 'true');
+    await click('2 Moves');
+    await click('3 Moves');
+    await vision.uncheck();
+    assert.ok(await btn('2 Moves').isDisabled());
+    await p.reload();
+    await settings();
+    assert.ok(!(await vision.isChecked()));
+    await vision.check();
+    assert.equal(await btn('3 Moves').getAttribute('aria-pressed'), 'true');
+    await reset.uncheck();
+    await p.getByRole('tab', { name: /Telemetry/ }).click();
+    await p.getByText('Mate Vision', { exact: true }).waitFor();
+    await click('Close drawer');
+    await click('Match outcome · Normal');
+    await click('Match outcome · Close Loss');
+    await click('New game');
+    await btn('Match outcome · Full Loss').waitFor();
+    await p.reload();
+    await btn('Match outcome · Full Loss').waitFor();
+    await settings();
+    assert.ok(await vision.isDisabled());
+    await click('Max Stockfish');
+    assert.ok(await btn('Match outcome · Normal').isDisabled());
+    await click('Human-Weighted');
+    await btn('Auto (2/3)').click();
+    await reset.check();
+    await click('Close drawer');
+    await btn('Match outcome · Normal').waitFor();
+    console.log('match preferences, vision, telemetry, reset opt-out and Max override passed');
+    await loadFen('4k3/8/8/8/8/8/7q/4K3 w - - 0 22');
+    await click('Match outcome · Normal');
+    await click('Match outcome · Close Loss');
+    await p.getByText('Full Loss · Safe to Resign', { exact: true }).waitFor({ timeout: 12000 });
+    await p.getByText('Trading Down', { exact: true }).waitFor();
+    await click('Turn Off');
+    await click('New game');
+    // Exercise real sync dispatch, with no external board or network required.
+    const { Chess } = require('chess.js');
+    const live = new Chess();
+    let relay;
+    await p.routeWebSocket('ws://127.0.0.1:8765/**', ws => { relay = ws; });
+    await settings();
+    await p.getByRole('tab', { name: 'PC Sync' }).click();
+    await p.getByLabel('PC relay URL').fill('ws://127.0.0.1:8765/');
+    await click('Connect to PC');
+    await btn('Disconnect').waitFor();
+    await click('Close drawer');
+    const sendBoard = () => relay.send(JSON.stringify({
+      type: 'board_state', fen: live.fen(), orientation: 'white',
+    }));
+    sendBoard();
+    await sq('e2').locator('.board-sq__piece').waitFor();
+    await click('Match outcome · Normal');
+    await click('Match outcome · Close Loss');
+    live.move('e4');
+    sendBoard();
+    await sq('e4').locator('.board-sq__piece').waitFor();
+    sendBoard();
+    await btn('Match outcome · Full Loss').waitFor();
+    live.reset();
+    sendBoard();
+    await btn('Match outcome · Normal').waitFor();
+    await sq('e2').locator('.board-sq__piece').waitFor();
+    console.log('Live Sync keeps the mode mid-game and resets at a fresh start position');
     assert.deepEqual(errors, []);
   } catch (e) {
     await snap('failed14');

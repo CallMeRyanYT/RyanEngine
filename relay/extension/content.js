@@ -228,6 +228,7 @@
     let pieceCount = 0;
 
     const pieces = board.querySelectorAll('piece');
+    if (board.querySelector('piece.dragging')) return { transientCollision: true };
     for (const p of pieces) {
       if (p.classList.contains('ghost') || p.classList.contains('dragging')) continue;
       const isWhite = p.classList.contains('white');
@@ -305,6 +306,9 @@
     const orientation = isFlipped ? 'black' : 'white';
     const pieces = board.querySelectorAll('.piece');
     if (pieces.length < 2) return null;
+    // The dragged piece can temporarily disappear from its original square.
+    // Wait for the drop/cancel instead of publishing a board missing that piece.
+    if (board.querySelector('.piece.dragging')) return { transientCollision: true };
 
     const grid = Array.from({ length: 8 }, () => new Array(8).fill(null));
     let pieceCount = 0;
@@ -334,9 +338,11 @@
     if (pieceCount < 2) return null;
     const placement = matrixToPlacement(grid);
 
-    let turn = placement === STARTING_PLACEMENT ? 'w' : null;
+    // A selection can add highlighted squares without a move. Prefer the clock
+    // and move list, falling back to highlights when neither is available.
+    let turn = placement === STARTING_PLACEMENT ? 'w'
+      : readChessComClockTurn(orientation) || readChessComMoveListTurn();
     if (!turn) {
-      // Signal 1: Filtered last-move highlights (handles regular moves AND castling!)
       const marks = Array.from(board.querySelectorAll('.highlight')).filter(
         (m) => !isUserAnnotationHighlight(m)
       );
@@ -350,14 +356,6 @@
       if (marks.length === 2 || marks.length === 3) {
         turn = inferTurnFromOccupiedPieces(occupied);
       }
-    }
-    if (!turn) {
-      // Signal 2: Active player clock turn
-      turn = readChessComClockTurn(orientation);
-    }
-    if (!turn) {
-      // Signal 3: Move list latest ply parity
-      turn = readChessComMoveListTurn();
     }
 
     return {

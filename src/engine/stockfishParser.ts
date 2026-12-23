@@ -231,7 +231,7 @@ export class StockfishUciController implements IUciEngine {
       throw createAbortError('Search superseded during sync barrier');
     }
 
-    const multiPv = Math.max(1, Math.min(10, Math.round(options.multiPv)));
+    const multiPv = Math.max(1, Math.min(options.searchMoves?.length || 10, Math.round(options.multiPv)));
     if (multiPv !== this.currentMultiPv) {
       this.transport.send(`setoption name MultiPV value ${multiPv}`);
       this.currentMultiPv = multiPv;

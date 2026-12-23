@@ -18,10 +18,13 @@ interface SuggestionPillProps {
   winner?: Color;
   inCheck: boolean;
   lowTimeMode: boolean;
+  outcomeHint?: string;
+  blunderHint?: string;
   onApplySuggestion: () => void;
 }
 
 const labels: Record<SelectionReason, string> = {
+  'full-loss': 'Full Loss',
   book: 'Opening book',
   'punisher-mate': 'Forced mate',
   'punisher-blunder': 'Tactical opportunity',
@@ -43,7 +46,7 @@ const labels: Record<SelectionReason, string> = {
 
 export const SuggestionPill: React.FC<SuggestionPillProps> = ({
   suggestion, thinking, engineMode, isMyTurn, isLiveSynced, previewing,
-  waitingForBoard, waitingForNewGame, gameOverLabel, winner, inCheck, lowTimeMode, onApplySuggestion,
+  waitingForBoard, waitingForNewGame, gameOverLabel, winner, inCheck, lowTimeMode, outcomeHint, blunderHint, onApplySuggestion,
 }) => {
   const canPlay = Boolean(suggestion && !isLiveSynced && !gameOverLabel && !thinking);
   let state = 'idle';
@@ -93,6 +96,10 @@ export const SuggestionPill: React.FC<SuggestionPillProps> = ({
     title = isLiveSynced ? 'Opponent to move' : 'Tap opponent move';
     detail = isLiveSynced ? 'Following the PC board' : 'Your suggestion follows their move';
   }
+
+  if (blunderHint && !waitingForBoard && !gameOverLabel) detail = blunderHint;
+
+  if (outcomeHint && !waitingForBoard) detail = `Full Loss · ${outcomeHint}`;
 
   return (
     <button type="button" className="suggestion-pill" data-state={state}

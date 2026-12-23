@@ -6,13 +6,13 @@ import {
   createDefaultEngineConfig,
   RyanEngineController,
   selectMove,
+  outcomeAfterReset,
   STARTING_FEN,
   type IHumanPolicyModel,
   type IUciEngine,
 } from '../index';
 import {
   processRelayBoardUpdate,
-  resolveCloseLossAfterSyncTransition,
 } from '../../services/syncStateMachine';
 
 const MOVE_13_BLACK_FEN = 'r2q1r2/ppp2p1k/7p/2bPnb1Q/8/1BN5/PP3PPP/R4RK1 b - - 1 13';
@@ -30,7 +30,7 @@ describe('Close Loss Mode', () => {
     );
     expect(midTransition.shouldResetGame).toBe(false);
     // Must stay ON mid-game
-    expect(resolveCloseLossAfterSyncTransition(true, true, midTransition)).toBe(true);
+    expect(outcomeAfterReset('close-loss', true, midTransition.shouldResetGame)).toBe('close-loss');
 
     const startTransition = processRelayBoardUpdate(
       { currentFen: nextMove.fen(), myColor: 'w', activeSuggestionUci: null },
@@ -38,11 +38,11 @@ describe('Close Loss Mode', () => {
     );
     expect(startTransition.shouldResetGame).toBe(true);
     // Auto-reset ON -> turns Close Loss OFF when a new game starts!
-    expect(resolveCloseLossAfterSyncTransition(true, true, startTransition)).toBe(false);
+    expect(outcomeAfterReset('close-loss', true, startTransition.shouldResetGame)).toBe('normal');
     // Auto-reset OFF -> leaves Close Loss ON if user explicitly disabled auto-reset
-    expect(resolveCloseLossAfterSyncTransition(true, false, startTransition)).toBe(true);
+    expect(outcomeAfterReset('close-loss', false, startTransition.shouldResetGame)).toBe('close-loss');
     // Already OFF -> stays OFF
-    expect(resolveCloseLossAfterSyncTransition(false, true, startTransition)).toBe(false);
+    expect(outcomeAfterReset('normal', true, startTransition.shouldResetGame)).toBe('normal');
   });
 
   it('anti-sandbagging veto blocks clean 1-move Queen hangs and mate-in-1/2 while permitting equal QxQ trades', () => {
@@ -62,7 +62,7 @@ describe('Close Loss Mode', () => {
     // NEVER pick Qxd5?? or a mate-in-1 blunder!
     const cfg = {
       ...createDefaultEngineConfig('under-1000', 'natural'),
-      closeLossMode: true,
+      matchOutcome: 'close-loss' as const,
     };
 
     const poisonedPolicy = {
@@ -110,7 +110,7 @@ describe('Close Loss Mode', () => {
     const fen = 'rn2kbnr/ppp2ppp/8/3qp3/8/2N2b2/PPPPQPPP/R1B1KB1R w KQkq - 0 6';
     const out = selectMove({
       fen,
-      config: { ...createDefaultEngineConfig('under-1000', 'natural'), closeLossMode: true },
+      config: { ...createDefaultEngineConfig('under-1000', 'natural'), matchOutcome: 'close-loss' as const },
       policy: {
         moves: [
           { uci: 'c3d5', san: 'Nxd5', probability: 0.99 },
@@ -134,7 +134,7 @@ describe('Close Loss Mode', () => {
   it('avoids mate in two when a defense exists and never selects immediate mate to shorten a forced loss', () => {
     const choose = (defenseMate: number | null) => selectMove({
       fen: MOVE_13_BLACK_FEN,
-      config: { ...createDefaultEngineConfig('1000-plus', 'natural'), closeLossMode: true },
+      config: { ...createDefaultEngineConfig('1000-plus', 'natural'), matchOutcome: 'close-loss' as const },
       policy: {
         moves: [
           { uci: 'd8g5', san: 'Qg5', probability: 0.10 },
@@ -161,7 +161,7 @@ describe('Close Loss Mode', () => {
     const fen = 'r1bq1rk1/ppp2ppp/2np1n2/2b1p3/2B1P3/2NP1N2/PPP2PPP/R1BQ1RK1 w - - 0 12';
     const cfg = {
       ...createDefaultEngineConfig('1000-plus', 'natural'),
-      closeLossMode: true,
+      matchOutcome: 'close-loss' as const,
     };
     const policy = {
       moves: [

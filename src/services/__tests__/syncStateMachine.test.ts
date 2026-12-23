@@ -10,10 +10,34 @@ import {
 } from '../../engine';
 import {
   processRelayBoardUpdate,
+  reconcileSyncedHistory,
   shouldAutoApplyMyMove,
 } from '../syncStateMachine';
 
 describe('Zero-Touch PC-to-Phone Live Sync State Machine', () => {
+  it('replaces turn corrections from repeated selections without recording more moves', () => {
+    const board = new Chess();
+    board.move('e4');
+    const confirmed = board.fen();
+    let history = [STARTING_FEN, confirmed];
+    for (const turn of ['w', 'b', 'w', 'b', 'w', 'b']) {
+      const transition = processRelayBoardUpdate(
+        { currentFen: history.at(-1)!, myColor: 'b', activeSuggestionUci: null },
+        { type: 'board_state', fen: confirmed.replace(' b ', ` ${turn} `) },
+      );
+      expect(transition.appliedMoves).toHaveLength(0);
+      history = reconcileSyncedHistory(history, transition.nextFen);
+      expect(history).toHaveLength(2);
+    }
+    expect(history).toEqual([STARTING_FEN, confirmed]);
+
+    // A disconnected jump cannot prove that intermediate positions repeated.
+    board.move('e5');
+    board.move('Nf3');
+    board.move('Nc6');
+    expect(reconcileSyncedHistory(history, board.fen())).toEqual([board.fen()]);
+  });
+
   it('NEVER auto-applies suggestions during Live PC Sync', () => {
     expect(shouldAutoApplyMyMove(true, true)).toBe(false);
     expect(shouldAutoApplyMyMove(true, false)).toBe(false);

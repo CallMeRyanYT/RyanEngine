@@ -60,18 +60,12 @@ export function shouldAutoApplyMyMove(
   return autoApplySetting;
 }
 
-/**
- * Pure safety helper ensuring Close Loss Mode auto-resets to OFF whenever a
- * genuine New Game starts via Live Sync (unless user explicitly disabled auto-reset).
- */
-export function resolveCloseLossAfterSyncTransition(
-  closeLossMode: boolean,
-  autoResetCloseLoss: boolean,
-  transition: Pick<SyncTransition, 'shouldResetGame'>
-): boolean {
-  if (!closeLossMode) return false;
-  if (autoResetCloseLoss && transition.shouldResetGame) return false;
-  return true;
+// Only legal moves extend the repetition history. Selection highlights can change
+// the reported turn without moving a piece. A jump has no verified move chain.
+export function reconcileSyncedHistory(history: readonly string[], nextFen: string): string[] {
+  const last = history.at(-1);
+  if (!last || placementOnlyFromFen(last) !== placementOnlyFromFen(nextFen)) return [nextFen];
+  return [...history.slice(0, -1), nextFen];
 }
 
 // Project one legal move for display only. Every relay diff still starts at

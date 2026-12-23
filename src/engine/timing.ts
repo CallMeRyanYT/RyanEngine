@@ -229,9 +229,11 @@ export class CognitiveTimer {
     );
     const floorMs = isHealthyCloseLossSlip ? 6000 : ctx.lowTimeMode ? 280 : 450;
     const ceilingMs = isHealthyCloseLossSlip ? 12000 : ctx.lowTimeMode ? 3200 : 16500;
-    const targetMs = Math.round(Math.max(floorMs, Math.min(ceilingMs, rawLogNormal)));
-    const minMs = Math.round(Math.max(floorMs, medianMs * Math.exp(-sigma)));
-    const maxMs = Math.round(Math.min(ceilingMs, medianMs * Math.exp(sigma)));
+    const targetMs = ctx.fullLoss
+      ? Math.round(3000 + 6000 * (this.rng() + this.rng()) / 2)
+      : Math.round(Math.max(floorMs, Math.min(ceilingMs, rawLogNormal)));
+    const minMs = ctx.fullLoss ? 3000 : Math.round(Math.max(floorMs, medianMs * Math.exp(-sigma)));
+    const maxMs = ctx.fullLoss ? 9000 : Math.round(Math.min(ceilingMs, medianMs * Math.exp(sigma)));
 
     return {
       targetMs,

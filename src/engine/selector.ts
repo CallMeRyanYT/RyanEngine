@@ -1,9 +1,12 @@
+import { activeOutcome, fullLossPhase } from './outcomes';
+import { fullLossPool } from './fullLoss';
+import { chooseMateDefense } from './mateVision';
 import { Chess, type Move, type Square } from 'chess.js';
 import { getPlyFromFen, sanitizeFenForMaia } from './fen';
 import { IMPERFECTION_LEVEL_SCALES } from './presets';
 import type {
   CandidateSummary,
-  CloseLossPhase,
+  MatchPhase,
   EngineConfig,
   GameImperfectionState,
   HumanPolicyResult,
@@ -25,6 +28,7 @@ export interface SelectionInput {
   gameState?: GameImperfectionState;
   /** Real per-game ply count tracked by Live Sync (overrides FEN fullmove=1 from DOM scrapers) */
   plyOverride?: number;
+  positionHistory?: readonly string[];
   rng?: () => number;
 }
 
@@ -45,7 +49,8 @@ export interface SelectionOutput {
   /** Exact diagnostic of the Safe Blunder gate for Telemetry */
   blunderGateStatus: string;
   /** Active Close Loss Mode phase for this move (`off` when disabled or non-Human-Weighted) */
-  closeLossPhase: CloseLossPhase;
+  closeLossPhase: MatchPhase;
+  mateVision?: string;
   /** True when Stockfish Move #1 was 50-165cp better than Move #2 in a non-obvious critical position */
   isCriticalPosition: boolean;
   /** True when chosen move matched Stockfish #1 (cpl === 0) */
@@ -413,6 +418,7 @@ function passesHardBlunderVeto(
  *    a win or dropping an equal game below -140 cp).
  */
 export function selectMove(input: SelectionInput): SelectionOutput {
+  const outcome = activeOutcome(input.config);
   const rng = input.rng ?? Math.random;
   const cleanedFen = sanitizeFenForMaia(input.fen);
   const chess = new Chess(cleanedFen);
@@ -475,7 +481,9 @@ export function selectMove(input: SelectionInput): SelectionOutput {
       isSafeBlunder: false,
       blunderGateStatus: 'Skipped: forced single legal move',
       closeLossPhase:
-        input.config.mode === 'human-weighted' && input.config.closeLossMode
+        outcome === 'full-loss'
+          ? fullLossPhase(Math.max(getPlyFromFen(cleanedFen), input.plyOverride ?? 0), moverCp)
+          : outcome === 'close-loss'
           ? getPlyFromFen(cleanedFen) <= 20
             ? 'opening'
             : 'fighting-down'
@@ -707,7 +715,8 @@ export function selectMove(input: SelectionInput): SelectionOutput {
   let blunderGateStatus = input.config.safeBlundersEnabled
     ? 'Skipped: not evaluated'
     : 'Off (enable in Settings)';
-  let activeCloseLossPhase: CloseLossPhase = 'off';
+  let mateVision: string | undefined;
+  let activeMatchPhase: MatchPhase = 'off';
 
   const makeFinalOutput = (
     chosenLine: UciCandidateLine,
@@ -715,7 +724,7 @@ export function selectMove(input: SelectionInput): SelectionOutput {
     weightedCandidates: Array<{ line: UciCandidateLine; weight: number }>,
     isSafeBlunder = false,
     gateOverride?: string,
-    phaseOverride?: CloseLossPhase
+    phaseOverride?: MatchPhase
   ): SelectionOutput => {
     // Cap mate sentinel arithmetic so ACPL reflects real chess centipawns instead of 100000-scale spikes
     let rawDrop: number;
@@ -742,7 +751,8 @@ export function selectMove(input: SelectionInput): SelectionOutput {
       cpl,
       isSafeBlunder,
       blunderGateStatus: gateOverride ?? blunderGateStatus,
-      closeLossPhase: phaseOverride ?? activeCloseLossPhase,
+      mateVision,
+      closeLossPhase: phaseOverride ?? activeMatchPhase,
       isCriticalPosition,
       matchedSfTop1: !isSafeBlunder && (chosenLine.uci === bestLine.uci || cpl === 0),
       matchedSfTop3: top3UciSet.has(chosenLine.uci),
@@ -757,8 +767,44 @@ export function selectMove(input: SelectionInput): SelectionOutput {
   // Plays realistic human chess and naturally barely loses while strictly
   // blocking 1-move Queen hangs, mate-in-1/2 blunders, and bizarre 0% moves.
   // ============================================================================
-  const closeLossEnabled =
-    input.config.mode === 'human-weighted' && Boolean(input.config.closeLossMode);
+  const closeLossEnabled = outcome === 'close-loss';
+  if (outcome === 'full-loss') {
+    const candidates = new Map(sfByUci);
+    for (const extra of input.extraBlunderLines ?? []) {
+      if (moveByUci.has(extra.uci) && !candidates.has(extra.uci)) candidates.set(extra.uci, extra);
+    }
+    // MultiPV can end early in a winning position. Never force our own mate
+    // just because it was the only move Stockfish finished evaluating.
+    if ([...candidates.values()].every(l => (l.mate ?? 0) > 0 || moveByUci.get(l.uci)!.san.endsWith('#'))) {
+      for (const [uci, move] of moveByUci) {
+        if (!candidates.has(uci) && !move.san.endsWith('#')) {
+          candidates.set(uci, { uci, moverCp: 0, mate: null, depth: 0, multipv: 0, pv: [uci] });
+        }
+      }
+    }
+    const pool = fullLossPool(chess, ply, bestMoverCp,
+      [bestLine, ...[...candidates.values()].filter(l => l !== bestLine)],
+      moveByUci, maiaProbByUci, input.positionHistory ?? []);
+    const chosen = weightedSample(pool.weighted, rng);
+    return makeFinalOutput(chosen.line, pool.phase === 'opening' ? 'human-weighted' : 'full-loss',
+      pool.weighted, false, 'Paused during Full Loss', pool.phase);
+  }
+
+  if (input.config.mode === 'human-weighted') {
+    // Safe Blunder probes have their own unconditional mate veto. A losing
+    // probe outside the regular pool must not cancel an unrelated safe move.
+    const combined = !closeLossEnabled && input.config.safeBlundersEnabled ? evaluatedLines : [...evaluatedLines, ...(input.extraBlunderLines ?? [])
+      .filter(l => !sfByUci.has(l.uci) && moveByUci.has(l.uci))];
+    const vision = chooseMateDefense(input.config, ply, combined, moveByUci,
+      maiaProbByUci, rng, move => !allowsCleanQueenHangIn1Ply(cleanedFen, move));
+    mateVision = vision.status;
+    if (vision.line) {
+      const phase = !closeLossEnabled ? 'off' : ply <= 20 ? 'opening'
+        : bestMoverCp <= -120 || bestMoverCp >= 60 ? 'fighting-down' : 'drifting';
+      return makeFinalOutput(vision.line, input.config.lowTimeMode ? 'low-time-practical' : 'human-weighted', [{line: vision.line, weight: 1}],
+        false, 'Mate defense', phase);
+    }
+  }
 
   if (closeLossEnabled) {
     const closeLossSlipsMade = input.gameState?.closeLossSlipsMade ?? 0;
@@ -796,7 +842,7 @@ export function selectMove(input: SelectionInput): SelectionOutput {
 
     const pickByMaia = (
       pool: UciCandidateLine[],
-      phase: CloseLossPhase,
+      phase: MatchPhase,
       reason: SelectionReason,
       gateLabel: string
     ): SelectionOutput => {
@@ -815,7 +861,7 @@ export function selectMove(input: SelectionInput): SelectionOutput {
 
     // --- PHASE 1: Normal Competitive Opening (Plies 1–20 / Moves 1–10) ---
     if (ply <= 20) {
-      activeCloseLossPhase = 'opening';
+      activeMatchPhase = 'opening';
       // Keep an early advantage near equal before it grows into a forced win.
       const openingLead = input.config.bracket === 'under-1000' ? 30 : 45;
       if (ply >= 13 && (bestMoverCp >= openingLead || (bestMate !== null && bestMate > 0))) {
@@ -855,7 +901,7 @@ export function selectMove(input: SelectionInput): SelectionOutput {
       (ply > 20 && bestMoverCp >= 60)
     ) {
       // --- PHASE 3: Fighting Resistance (Down >= 1.2 pawns OR Prevent Comebacks / Crushing past Move 10) ---
-      activeCloseLossPhase = 'fighting-down';
+      activeMatchPhase = 'fighting-down';
 
       // Prevent Accidental Crushing / Comebacks any time past move 10 (bestMoverCp >= +60)
       if (bestMoverCp >= 60 || (bestMate !== null && bestMate > 0)) {
@@ -995,7 +1041,7 @@ export function selectMove(input: SelectionInput): SelectionOutput {
       );
     } else {
       // --- PHASE 2: Controlled Realistic Drift (Moves 11–26+, bestMoverCp > -120) ---
-      activeCloseLossPhase = 'drifting';
+      activeMatchPhase = 'drifting';
 
       // 2A. Never Crush Opponent if bestMoverCp >= +60 (or forced mate)
       if (bestMoverCp >= 60 || (bestMate !== null && bestMate > 0)) {
@@ -1143,12 +1189,13 @@ export function selectMove(input: SelectionInput): SelectionOutput {
     input.config.mode === 'human-weighted' &&
     input.config.safeBlundersEnabled &&
     !input.config.lowTimeMode &&
-    ((ply >= 20 && movesSinceLastBlunder >= 8 && safeBlundersMade < blunderBudget) || armedBlunder);
+    safeBlundersMade < blunderBudget &&
+    (armedBlunder || (ply >= 20 && movesSinceLastBlunder >= 8));
 
   if (input.config.mode === 'human-weighted' && input.config.safeBlundersEnabled) {
     if (input.config.lowTimeMode) {
       blunderGateStatus = 'Skipped: Low Time active';
-    } else if (!armedBlunder && safeBlundersMade >= blunderBudget) {
+    } else if (safeBlundersMade >= blunderBudget) {
       blunderGateStatus = `Budget reached (${safeBlundersMade}/${blunderBudget})`;
     } else if (!armedBlunder && ply < 20) {
       blunderGateStatus = `Skipped: ply ${ply} < 20`;
@@ -1225,7 +1272,7 @@ export function selectMove(input: SelectionInput): SelectionOutput {
         });
 
       const primaryT1 = filterTier1(0.08);
-      const tier1Cands = primaryT1.length > 0 ? primaryT1 : filterTier1(0.04);
+      const tier1Cands = primaryT1.length > 0 ? primaryT1 : filterTier1(armedBlunder ? 0.025 : 0.04);
       const tier1Chance = safeBlundersMade === 0 ? 0.68 : 0.48;
 
       if (tier1Cands.length > 0) {
@@ -1283,7 +1330,7 @@ export function selectMove(input: SelectionInput): SelectionOutput {
 
       const primaryT2 = filterTier2(armedBlunder ? 0.08 : 0.14);
       const tier2Cands =
-        primaryT2.length > 0 ? primaryT2 : ply >= 36 || armedBlunder ? filterTier2(0.08) : [];
+        primaryT2.length > 0 ? primaryT2 : armedBlunder ? filterTier2(0.025) : ply >= 36 ? filterTier2(0.08) : [];
       const tier2Chance = ply >= 40 ? 0.38 : 0.28;
 
       if (tier2Cands.length > 0) {

@@ -131,7 +131,15 @@ fn open_releases(app: tauri::AppHandle) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    let builder = tauri::Builder::default()
+    let builder = tauri::Builder::default();
+
+    // Handle repeat launches before starting another window, tray icon or relay.
+    #[cfg(windows)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| {
+        restore_main_window(app);
+    }));
+
+    let builder = builder
         .plugin(tauri_plugin_websocket::init())
         .plugin(tauri_plugin_opener::init())
         .manage(relay::Host::default())

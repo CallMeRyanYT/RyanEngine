@@ -21,6 +21,8 @@ import {
   type EloBracketId,
   type EngineConfig,
   type EngineMode,
+  type MatchPhase,
+  phaseLabels,
   type HumanImperfectionLevel,
   type OpeningPersona,
   type SafeBlunderBudget,
@@ -58,9 +60,12 @@ interface SettingsDrawerProps extends SyncProps {
   onResetSlidersToBracket: () => void;
   safeBlundersMade: number;
   armedBlunder: boolean;
+  confirmRearm: boolean;
+  blunderHint: string;
   onToggleArmBlunder: () => void;
   latestBlunderGate?: string | null;
-  latestCloseLossPhase?: 'off' | 'opening' | 'drifting' | 'fighting-down';
+  latestCloseLossPhase?: MatchPhase;
+  visionLabel: string;
   autoResetCloseLoss: boolean;
   onAutoResetCloseLossChange: (v: boolean) => void;
   syncedPlyCount?: number;
@@ -114,9 +119,12 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   onResetSlidersToBracket,
   safeBlundersMade,
   armedBlunder,
+  confirmRearm,
+  blunderHint,
   onToggleArmBlunder,
   latestBlunderGate,
   latestCloseLossPhase = 'off',
+  visionLabel,
   autoResetCloseLoss,
   onAutoResetCloseLossChange,
   syncedPlyCount,
@@ -395,28 +403,48 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                   minor inaccuracies (100–{config.maxMinorMistakeCp} cp) while blocking blunders.
                 </p>
 
+                <label className="toggle-row mt-12">
+                  <div>
+                    <strong>Human Mate Vision</strong>
+                    <span>Auto sees 2 moves below 1000 Elo and 3 at 1000+. Close Loss caps vision at 2 after move 10. Turn off for full engine defense.</span>
+                  </div>
+                  <input type="checkbox" checked={config.humanMateVision}
+                    disabled={config.mode !== 'human-weighted' || config.matchOutcome === 'full-loss'}
+                    onChange={e => onConfigChange({ ...config, humanMateVision: e.target.checked })} />
+                </label>
+                <div className="segmented-control" role="group" aria-label="Mate horizon">
+                  {(['auto', 2, 3] as const).map(h => (
+                    <button key={h} type="button" aria-pressed={config.mateHorizon === h}
+                      disabled={!config.humanMateVision || config.mode !== 'human-weighted' || config.matchOutcome === 'full-loss'}
+                      className={`seg-btn ${config.mateHorizon === h ? 'is-active' : ''}`}
+                      onClick={() => onConfigChange({ ...config, mateHorizon: h })}>
+                      {h === 'auto' ? 'Auto (2/3)' : `${h} Moves`}
+                    </button>
+                  ))}
+                </div>
+
                 {/* Safe Blunder Switch (Human-Weighted ONLY; Max Stockfish unaffected) */}
                 <div className="safe-blunder-panel mt-12">
-                  <label className={`toggle-row ${config.mode === 'max-stockfish' ? 'is-muted' : ''}`}>
+                  <label className={`toggle-row ${config.mode !== 'human-weighted' ? 'is-muted' : ''}`}>
                     <div>
                       <strong>Safe Blunders (Human-Weighted)</strong>
                       <span>
-                        {config.mode === 'max-stockfish'
-                          ? 'Inactive in Max Stockfish mode'
-                          : 'Intentionally injects 1–2 non-game-losing blunders (≥200 cp) per game while never throwing a Q/R or allowing mate'}
+                        {config.mode !== 'human-weighted'
+                          ? 'Switch to Human-Weighted to use Safe Blunders.'
+                          : 'Arm at any time. Only played safe blunders count. Tap twice at the limit to start another batch.'}
                       </span>
                     </div>
                     <input
                       type="checkbox"
                       checked={config.safeBlundersEnabled}
-                      disabled={config.mode === 'max-stockfish'}
+                      disabled={config.mode !== 'human-weighted'}
                       onChange={(e) =>
                         onConfigChange({ ...config, safeBlundersEnabled: e.target.checked })
                       }
                     />
                   </label>
 
-                  {config.safeBlundersEnabled && config.mode !== 'max-stockfish' && (
+                  {config.safeBlundersEnabled && config.mode === 'human-weighted' && (
                     <div className="safe-blunder-controls mt-8">
                       <div className="segmented-control">
                         {([1, 2] as SafeBlunderBudget[]).map((budget) => (
@@ -426,11 +454,12 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                             className={`seg-btn ${
                               config.safeBlunderBudget === budget ? 'is-active' : ''
                             }`}
+                            disabled={budget < safeBlundersMade}
                             onClick={() =>
                               onConfigChange({ ...config, safeBlunderBudget: budget })
                             }
                           >
-                            {budget} per game
+                            {budget} per batch
                           </button>
                         ))}
                       </div>
@@ -440,20 +469,21 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                           className={`flex-1 ${armedBlunder ? 'btn-amber-armed' : 'btn-secondary'}`}
                           onClick={onToggleArmBlunder}
                         >
-                          {armedBlunder
-                            ? `Armed · Fires Next Safe Spot (${safeBlundersMade}/${config.safeBlunderBudget})`
-                            : `Arm Next Safe Blunder (${safeBlundersMade}/${config.safeBlunderBudget})`}
+                          {confirmRearm ? 'Confirm rearm' : safeBlundersMade >= config.safeBlunderBudget
+                            ? 'Start another batch' : armedBlunder ? 'Armed · Tap to disarm' : 'Arm safe blunders'}
+                          {' '}({safeBlundersMade}/{config.safeBlunderBudget})
                         </button>
                       </div>
+                      <p className="field-hint" aria-live="polite">{blunderHint}</p>
                     </div>
                   )}
                 </div>
 
                 <label className={`toggle-row mt-12 ${config.mode === 'max-stockfish' ? 'is-muted' : ''}`}>
                   <div>
-                    <strong>Auto-reset Close Loss after each game</strong>
+                    <strong>Auto-reset after each game</strong>
                     <span>
-                      Turns Close Loss Mode back OFF on New Game or Live Sync startpos (overridden by Max Stockfish)
+                      Return to Normal on New Game or a fresh synced board. Max Stockfish always uses Normal.
                     </span>
                   </div>
                   <input
@@ -934,16 +964,12 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                 </div>
                 <div className="health-list mt-12">
                   <div className="health-row">
-                    <span>Close Loss Phase</span>
-                    <strong className={latestCloseLossPhase !== 'off' ? 'text-amber' : ''}>
-                      {latestCloseLossPhase === 'opening'
-                        ? 'Phase 1: Normal'
-                        : latestCloseLossPhase === 'drifting'
-                        ? 'Phase 2: Drift Slip'
-                        : latestCloseLossPhase === 'fighting-down'
-                        ? 'Phase 3: Fighting Down'
-                        : 'Off'}
-                    </strong>
+                    <span>Match phase</span>
+                    <strong>{phaseLabels[latestCloseLossPhase]}</strong>
+                  </div>
+                  <div className="health-row">
+                    <span>Mate Vision</span>
+                    <strong>{visionLabel}</strong>
                   </div>
                   <div className="health-row">
                     <span>Blunder Gate</span>
@@ -1080,11 +1106,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                             )}
                             {entry.closeLossPhase && entry.closeLossPhase !== 'off' && (
                               <span className="badge-close-loss">
-                                {entry.closeLossPhase === 'opening'
-                                  ? 'Phase 1: Normal'
-                                  : entry.closeLossPhase === 'drifting'
-                                  ? 'Phase 2: Drift Slip'
-                                  : 'Phase 3: Fighting Down'}{' '}
+                                {phaseLabels[entry.closeLossPhase]}{' '}
                                 · Maia{' '}
                                 {entry.maiaProb !== null
                                   ? `${Math.round(entry.maiaProb * 100)}%`
@@ -1092,6 +1114,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                                 · Post {postEvalStr}
                               </span>
                             )}
+                            {entry.mateVision && <span className="telemetry-metrics">{entry.mateVision}</span>}
                             <span className="telemetry-metrics">
                               {entry.maiaProb !== null && entry.reason !== 'sf-human-fallback' && (
                                 <span>Human {Math.round(entry.maiaProb * 100)}%</span>

@@ -5,6 +5,7 @@
  * Ready to drop directly into a standalone Node.js Lichess / Chess.com official bot.
  */
 export * from './types';
+export * from './outcomes';
 export * from './presets';
 export * from './fen';
 export * from './openingBook';
