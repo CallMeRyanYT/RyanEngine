@@ -1,8 +1,8 @@
 import { usePresence } from './usePresence';
 import React, { useEffect, useRef, useState } from 'react';
-import { invoke, isTauri } from '@tauri-apps/api/core';
+import { invoke } from '@tauri-apps/api/core';
 import { windowsApp } from '../services/updates';
-import { BookOpen, ChevronLeft, ChevronRight, ExternalLink, FolderOpen, KeyRound, Puzzle, Search, X } from 'lucide-react';
+import { BookOpen, ChevronLeft, ChevronRight, FolderOpen, Puzzle, Search, X } from 'lucide-react';
 import { HelpTopics } from './HelpTopics';
 
 interface TutorialModalProps {
@@ -93,8 +93,7 @@ const CARDS = [
 export const TutorialModal: React.FC<TutorialModalProps> = ({ open, onClose }) => {
   const [step, setStep] = useState(0);
 
-  const [tab, setTab] = useState<'play' | 'sync' | 'token' | 'help'>('play');
-  const [linkError, setLinkError] = useState(false);
+  const [tab, setTab] = useState<'play' | 'sync' | 'help'>('play');
   const [query, setQuery] = useState('');
   const panel = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -141,42 +140,21 @@ export const TutorialModal: React.FC<TutorialModalProps> = ({ open, onClose }) =
 
         <div className="guide-nav" role="group" aria-label="Guide sections">
           {([['play', 'How to play', BookOpen], ['sync', 'Connect extension', Puzzle],
-            ['token', 'GitHub token', KeyRound], ['help', 'Troubleshooting', Search]] as const)
+            ['help', 'Troubleshooting', Search]] as const)
             .map(([id, label, Icon]) => (
               <button key={id} type="button" aria-pressed={tab === id} onClick={() => { setQuery(''); setTab(id); }}>
                 <Icon size={15} /> {label}
               </button>
             ))}
         </div>
-        {tab === 'help' ? <HelpTopics key={query} initialQuery={query} onToken={() => setTab('token')} /> : tab === 'token' ? <>
-          <h3 className="tutorial-title">Get a fine-grained GitHub token</h3>
-          <p className="modal-hint">Only needed for private updates. Both Maia models work offline without a token.</p>
-          <button type="button" className="btn-primary guide-action" onClick={() => {
-            setLinkError(false);
-            if (isTauri()) void invoke('open_token_settings').catch(() => setLinkError(true));
-            else window.open('https://github.com/settings/personal-access-tokens/new', '_blank', 'noopener,noreferrer');
-          }}><ExternalLink size={16} /> Open GitHub token setup</button>
-          {linkError && <p role="alert">Open GitHub in your browser and follow step 1.</p>}
-          <ol className="setup-steps">
-            <li>Sign in to GitHub with an account that can open <strong>CallMeRyanYT/RyanEngine</strong>. The button opens the creation form. To find it manually, go to Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token.</li>
-            <li>Name it <strong>RyanEngine updates</strong> and set an expiration. Select <strong>CallMeRyanYT</strong> as Resource owner. If missing, see the access note below.</li>
-            <li>Under Repository access, choose <strong>Only select repositories</strong> and select <strong>RyanEngine</strong>.</li>
-            <li>Choose Add permissions → Repositories → <strong>Contents → Read-only</strong>. Leave the automatic Metadata access in place. No write access is needed.</li>
-            <li>Generate the token and copy it immediately. In RyanEngine open Settings → Engine &amp; Sync → App Updates. Paste just the token in <strong>Private GitHub Token</strong> and press <strong>Test</strong>. Look for Connected and a version.</li>
-          </ol>
-          <details className="guide-answer"><summary>Owner or repository missing?</summary>
-            <p>A fine-grained token cannot grant access you lack. A collaborator on another person's private repository may be unable to select its owner. Sign in with the correct account. If you can view Releases, download there manually. Otherwise ask the owner for access. Never use someone else's token.</p>
-          </details>
-          <p className="modal-hint">The app saves the token locally on this device. Clear the field to remove it here. If exposed, revoke it in GitHub immediately and create a replacement. Keep it out of screenshots, chat and the sync URL.</p>
-          <button type="button" className="btn-secondary guide-action" onClick={() => { setQuery('Updates'); setTab('help'); }}>Troubleshoot updates</button>
-        </> : tab === 'sync' ? <>
+        {tab === 'help' ? <HelpTopics key={query} initialQuery={query} /> : tab === 'sync' ? <>
           <ol className="setup-steps">
             <li><strong>Get the extension on Windows.</strong> Open RyanEngine → ? → Connect extension.
               Select <strong>Open extension folder</strong> and copy the path from File Explorer.
               {windowsApp && <div>
                 <button type="button" className="btn-secondary"
                   onClick={() => void invoke<string>('open_extension').then(setFolder).catch(() =>
-                    setFolder('Use the extension ZIP from the v1.4.5 release. Unzip it before loading.'))}>
+                    setFolder('Use the RyanEngine-Extension.zip from the latest GitHub Release. Unzip it before loading.'))}>
                   <FolderOpen size={15} /> Open extension folder
                 </button>
                 {folder && <p><code>{folder}</code></p>}

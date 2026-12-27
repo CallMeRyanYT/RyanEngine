@@ -52,6 +52,41 @@ describe('relay lifecycle', () => {
     expect(FakeSocket.instances).toHaveLength(2);
     client.dispose();
   });
+
+  it('detects silent zombie sockets via ping/pong timeout and reconnects automatically', () => {
+    vi.useFakeTimers();
+    class FakeSocket {
+      static instances: FakeSocket[] = [];
+      readyState = 1;
+      onopen?: () => void;
+      onmessage?: (ev: { data: string }) => void;
+      onclose?: () => void;
+      close = vi.fn();
+      send = vi.fn();
+      constructor() { FakeSocket.instances.push(this); }
+    }
+    vi.stubGlobal('WebSocket', Object.assign(FakeSocket, { OPEN: 1 }));
+    const client = new RelayClient({ onStatusChange: vi.fn(), onBoardUpdate: vi.fn() });
+    client.connect('ws://127.0.0.1:8765');
+    const first = FakeSocket.instances[0];
+    first.onopen!();
+
+    // Healthy cycle: pong clears deadline -> socket stays alive
+    vi.advanceTimersByTime(6000);
+    expect(first.send).toHaveBeenCalledWith(expect.stringContaining('"type":"ping"'));
+    first.onmessage!({ data: JSON.stringify({ type: 'pong', t: 1 }) });
+    vi.advanceTimersByTime(5000);
+    expect(FakeSocket.instances).toHaveLength(1);
+    expect(client.getStatus()).toBe('connected');
+
+    // Zombie cycle: no pong arrives after next ping -> tears down and reconnects automatically
+    vi.advanceTimersByTime(6000);
+    expect(first.close).toHaveBeenCalledOnce();
+    expect(client.getStatus()).toBe('reconnecting');
+    vi.advanceTimersByTime(400);
+    expect(FakeSocket.instances).toHaveLength(2);
+    client.dispose();
+  });
 });
 
 describe('engine shutdown', () => {

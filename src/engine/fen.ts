@@ -175,6 +175,11 @@ export function uciToParts(uci: string): { from: Square; to: Square; promotion?:
  * Compare a previous committed FEN with an incoming FEN (e.g. from PC relay)
  * and find the exact 1-ply (or 2-ply if two fast moves elapsed between polls)
  * legal move sequence that produces the target board placement.
+ *
+ * Resilient to lagging browser DOM clocks: a legal 1-ply chess move always changes
+ * the placement of the side to move and can never equal a 2-ply placement, so if
+ * a 1-ply legal move uniquely produces `targetPlacement` even while the browser's
+ * DOM clock briefly reports the previous turn, we match it immediately in O(30).
  */
 export function diffFenMove(prevFen: string, nextFen: string): MoveDiffResult {
   const targetPlacement = placementOnlyFromFen(nextFen);
@@ -192,68 +197,78 @@ export function diffFenMove(prevFen: string, nextFen: string): MoveDiffResult {
   }
 
   const legal1 = base.moves({ verbose: true });
+  let laggingClockFallback1Ply: MoveDiffResult | null = null;
   // 1-ply search
   for (const m of legal1) {
     base.move(m);
     const matchesPlacement = placementOnlyFromFen(base.fen()) === targetPlacement;
-    const matchesTurn = !targetTurn || targetTurn === '?' || base.turn() === targetTurn;
-    if (matchesPlacement && matchesTurn) {
-      return {
-        matched: true,
-        moves: [
-          {
-            uci: m.from + m.to + (m.promotion ?? ''),
-            san: m.san,
-            from: m.from,
-            to: m.to,
-            promotion: m.promotion,
-          },
-        ],
+    if (matchesPlacement) {
+      const matchesTurn = !targetTurn || targetTurn === '?' || base.turn() === targetTurn;
+      const moveRecord = {
+        uci: m.from + m.to + (m.promotion ?? ''),
+        san: m.san,
+        from: m.from,
+        to: m.to,
+        promotion: m.promotion,
       };
+      if (matchesTurn) {
+        return { matched: true, moves: [moveRecord] };
+      }
+      if (!laggingClockFallback1Ply) {
+        laggingClockFallback1Ply = { matched: true, moves: [moveRecord] };
+      }
     }
     base.undo();
   }
 
+  if (laggingClockFallback1Ply) {
+    return laggingClockFallback1Ply;
+  }
+
   // 2-ply search (handles premoves or rapid blitz move + reply within a single observer tick)
+  let laggingClockFallback2Ply: MoveDiffResult | null = null;
   for (const m1 of legal1) {
     base.move(m1);
     const legal2 = base.moves({ verbose: true });
     for (const m2 of legal2) {
       base.move(m2);
       const matchesPlacement = placementOnlyFromFen(base.fen()) === targetPlacement;
-      const matchesTurn = !targetTurn || targetTurn === '?' || base.turn() === targetTurn;
-      if (matchesPlacement && matchesTurn) {
-        return {
-          matched: true,
-          moves: [
-            {
-              uci: m1.from + m1.to + (m1.promotion ?? ''),
-              san: m1.san,
-              from: m1.from,
-              to: m1.to,
-              promotion: m1.promotion,
-            },
-            {
-              uci: m2.from + m2.to + (m2.promotion ?? ''),
-              san: m2.san,
-              from: m2.from,
-              to: m2.to,
-              promotion: m2.promotion,
-            },
-          ],
-        };
+      if (matchesPlacement) {
+        const matchesTurn = !targetTurn || targetTurn === '?' || base.turn() === targetTurn;
+        const pair = [
+          {
+            uci: m1.from + m1.to + (m1.promotion ?? ''),
+            san: m1.san,
+            from: m1.from,
+            to: m1.to,
+            promotion: m1.promotion,
+          },
+          {
+            uci: m2.from + m2.to + (m2.promotion ?? ''),
+            san: m2.san,
+            from: m2.from,
+            to: m2.to,
+            promotion: m2.promotion,
+          },
+        ];
+        if (matchesTurn) {
+          return { matched: true, moves: pair };
+        }
+        if (!laggingClockFallback2Ply) {
+          laggingClockFallback2Ply = { matched: true, moves: pair };
+        }
       }
       base.undo();
     }
     base.undo();
   }
 
-  return { matched: false, moves: [] };
+  return laggingClockFallback2Ply ?? { matched: false, moves: [] };
 }
 
 /**
  * Symmetric turn-resilient move diffing for Live Sync:
- * 1. Tries standard 1-ply and 2-ply legal diffing from `prevFen`.
+ * 1. Tries standard 1-ply and 2-ply legal diffing from `prevFen` (including lagging DOM turn recovery).
  * 2. If `prevFen` had an inferred/stale side-to-move (e.g., joined mid-game when the
  *    observer couldn't determine turn), also tests a 1-ply legal move from the opposite
  *    turn (with cleaned `KQkq` castling) so White and Black moves self-heal cleanly.
@@ -283,12 +298,13 @@ export function diffFenMoveWithTurnRecovery(
 
   const targetPlacement = placementOnlyFromFen(nextFen);
   const targetTurn = nextFen.trim().split(/\s+/)[1];
+  let fallback: (MoveDiffResult & { recoveredTurn?: Color }) | null = null;
   for (const m of base.moves({ verbose: true })) {
     base.move(m);
     const matchesPlacement = placementOnlyFromFen(base.fen()) === targetPlacement;
-    const matchesTurn = !targetTurn || targetTurn === '?' || base.turn() === targetTurn;
-    if (matchesPlacement && matchesTurn) {
-      return {
+    if (matchesPlacement) {
+      const matchesTurn = !targetTurn || targetTurn === '?' || base.turn() === targetTurn;
+      const result = {
         matched: true,
         recoveredTurn: flippedTurn,
         moves: [
@@ -301,9 +317,13 @@ export function diffFenMoveWithTurnRecovery(
           },
         ],
       };
+      if (matchesTurn) {
+        return result;
+      }
+      if (!fallback) fallback = result;
     }
     base.undo();
   }
 
-  return { matched: false, moves: [] };
+  return fallback ?? { matched: false, moves: [] };
 }

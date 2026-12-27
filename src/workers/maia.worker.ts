@@ -39,6 +39,7 @@ let policyModel: IHumanPolicyModel | null = null;
 let activeSession: ort.InferenceSession | undefined;
 let initPromise: Promise<void> | null = null;
 let cachedWasmBytes: ArrayBuffer | null = null;
+let latestPredictId = 0;
 let lastDiagnostics: ModelLoadDiagnostics = {
   status: 'loading',
   modelName: 'Loading Maia-2...',
@@ -240,10 +241,27 @@ async function processRequest(event: MessageEvent<WorkerRequest>) {
   }
 
   if (msg.type === 'predict') {
+    if (msg.id < latestPredictId) {
+      // Drop superseded inference queued during rapid blitz moves without blocking WASM!
+      ctx.postMessage({
+        type: 'error',
+        id: msg.id,
+        message: 'Superseded',
+      } satisfies WorkerResponse);
+      return;
+    }
     try {
       if (!policyModel) {
         if (!initPromise) initPromise = initializeModel();
         await initPromise;
+      }
+      if (msg.id < latestPredictId) {
+        ctx.postMessage({
+          type: 'error',
+          id: msg.id,
+          message: 'Superseded',
+        } satisfies WorkerResponse);
+        return;
       }
       const result = await policyModel!.predict(msg.fen, msg.selfElo, msg.oppoElo);
       ctx.postMessage({
@@ -273,6 +291,9 @@ async function processRequest(event: MessageEvent<WorkerRequest>) {
 // Inference and model replacement must never overlap on the same WASM session.
 let work = Promise.resolve();
 ctx.onmessage = (event: MessageEvent<WorkerRequest>) => {
+  if (event.data?.type === 'predict' && event.data.id > latestPredictId) {
+    latestPredictId = event.data.id;
+  }
   work = work.then(() => processRequest(event)).catch(error => {
     ctx.postMessage({ type: 'error', message: String(error) } satisfies WorkerResponse);
   });

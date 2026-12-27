@@ -1,10 +1,9 @@
 //! Unified Cross-Platform GitHub Releases Auto-Updater (Windows `.exe` + Android `.apk`).
 //!
 //! - Uses `reqwest` with `rustls-tls` so it compiles identically on Windows and Android NDK.
-//! - Supports private GitHub repositories via user-provided read-only token OR optional
-//!   gitignored build-time env var `RYANENGINE_UPDATE_TOKEN`.
-//! - Strips `Authorization` on cross-host redirects to GitHub's signed S3 download URLs
-//!   so private release downloads never return HTTP 400/403.
+//! - Connects directly to the public `CallMeRyanYT/RyanEngine` GitHub Releases with ZERO tokens.
+//! - Falls back to GitHub's web `/releases/latest` redirect if `api.github.com` hits the
+//!   unauthenticated 60/hr IP rate limit, and downloads assets directly from `browser_download_url`.
 //! - Streams bytes to disk with throttled `update-download-progress` events and mandatory
 //!   SHA-256 verification whenever GitHub provides an asset `digest`.
 
@@ -20,6 +19,10 @@ use tokio::io::AsyncWriteExt;
 const REPO_OWNER: &str = "CallMeRyanYT";
 const REPO_NAME: &str = "RyanEngine";
 const USER_AGENT: &str = "RyanEngine-Updater";
+const PUBLIC_DOWNLOAD_PREFIX: &str =
+    "https://github.com/CallMeRyanYT/RyanEngine/releases/download/";
+const PUBLIC_RELEASES_LATEST_WEB: &str =
+    "https://github.com/CallMeRyanYT/RyanEngine/releases/latest";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct GitHubReleaseAsset {
@@ -27,6 +30,7 @@ pub struct GitHubReleaseAsset {
     pub name: String,
     pub size: u64,
     pub digest: Option<String>,
+    pub browser_download_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -54,6 +58,7 @@ pub struct UpdateCheckResult {
     pub asset_name: Option<String>,
     pub asset_size: Option<u64>,
     pub expected_sha256: Option<String>,
+    pub download_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -65,20 +70,24 @@ pub struct UpdateProgressEvent {
     pub phase: String,
 }
 
-fn resolve_token(user_token: Option<String>) -> Option<String> {
-    if let Some(tok) = user_token {
-        let trimmed = tok.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_owned());
-        }
+pub fn parse_tag_from_release_location(location: &str) -> Option<String> {
+    let trimmed = location.trim();
+    let idx = trimmed.find("/releases/tag/")?;
+    let after = &trimmed[idx + "/releases/tag/".len()..];
+    let tag = after.split(['?', '#', '/']).next()?.trim();
+    if parse_semver(tag).is_ok() {
+        Some(tag.to_owned())
+    } else {
+        None
     }
-    if let Some(build_tok) = option_env!("RYANENGINE_UPDATE_TOKEN") {
-        let trimmed = build_tok.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_owned());
-        }
+}
+
+pub fn validate_public_download_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with(PUBLIC_DOWNLOAD_PREFIX) || trimmed.contains("..") {
+        return Err("Refusing untrusted update download URL.".into());
     }
-    None
+    Ok(trimmed.to_owned())
 }
 
 pub fn parse_semver(raw: &str) -> Result<(u64, u64, u64), String> {
@@ -207,18 +216,82 @@ async fn github_error(resp: reqwest::Response) -> String {
     )
 }
 
-async fn fetch_release(base: &str, token: Option<&str>) -> Result<GitHubReleaseResponse, String> {
+async fn fetch_release_via_web_redirect(
+    web_latest_url: &str,
+    android: bool,
+    arm64: bool,
+) -> Result<GitHubReleaseResponse, String> {
+    let no_redirect = build_api_client(false)?;
+    let resp = no_redirect
+        .get(web_latest_url)
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|_| "Could not reach GitHub. Check your internet connection.".to_owned())?;
+
+    let location = resp
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| "GitHub Releases did not return a latest release redirect.".to_owned())?;
+    let tag = parse_tag_from_release_location(location)
+        .ok_or_else(|| "Could not parse latest release version from GitHub.".to_owned())?;
+    let ver = tag.strip_prefix('v').unwrap_or(&tag);
+
+    let candidates: Vec<String> = if android {
+        if arm64 {
+            vec![
+                format!("RyanEngine-{ver}-arm64.apk"),
+                format!("RyanEngine-{ver}-universal.apk"),
+            ]
+        } else {
+            vec![format!("RyanEngine-{ver}-universal.apk")]
+        }
+    } else {
+        vec![format!("RyanEngine_{ver}_x64-setup.exe")]
+    };
+
+    let head_client = build_api_client(true)?;
+    let mut assets = Vec::new();
+    for name in candidates {
+        let url = format!("{PUBLIC_DOWNLOAD_PREFIX}{tag}/{name}");
+        if let Ok(head) = head_client
+            .head(&url)
+            .timeout(Duration::from_secs(15))
+            .send()
+            .await
+        {
+            if head.status().is_success() {
+                assets.push(GitHubReleaseAsset {
+                    id: 0,
+                    name,
+                    size: head.content_length().unwrap_or(0),
+                    digest: None,
+                    browser_download_url: Some(url),
+                });
+                break;
+            }
+        }
+    }
+
+    Ok(GitHubReleaseResponse {
+        tag_name: tag,
+        body: Some(String::new()),
+        assets,
+        draft: false,
+        published_at: None,
+    })
+}
+
+async fn fetch_release(base: &str) -> Result<GitHubReleaseResponse, String> {
     let client = build_api_client(true)?;
     let request = |suffix: &str| {
-        let mut req = client
+        client
             .get(format!("{base}{suffix}"))
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
-            .timeout(Duration::from_secs(20));
-        if let Some(tok) = token {
-            req = req.bearer_auth(tok);
-        }
-        req.send()
+            .timeout(Duration::from_secs(20))
+            .send()
     };
     let network_error = |_| "Could not reach GitHub. Check your internet connection.".to_owned();
     let parse_error = |e| format!("Failed to parse GitHub release metadata: {e}");
@@ -244,6 +317,22 @@ async fn fetch_release(base: &str, token: Option<&str>) -> Result<GitHubReleaseR
             github_error(latest).await
         ));
     }
+    if latest.status() == reqwest::StatusCode::FORBIDDEN
+        || latest.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
+    {
+        if base.starts_with("https://api.github.com/") {
+            if let Ok(fallback) = fetch_release_via_web_redirect(
+                PUBLIC_RELEASES_LATEST_WEB,
+                cfg!(target_os = "android"),
+                cfg!(target_arch = "aarch64"),
+            )
+            .await
+            {
+                return Ok(fallback);
+            }
+        }
+        return Err(github_error(latest).await);
+    }
     if !latest.status().is_success() {
         return Err(github_error(latest).await);
     }
@@ -252,9 +341,11 @@ async fn fetch_release(base: &str, token: Option<&str>) -> Result<GitHubReleaseR
 
 #[tauri::command]
 pub async fn check_app_update(github_token: Option<String>) -> Result<UpdateCheckResult, String> {
-    let token = resolve_token(github_token);
+    // Public repository: intentionally ignore any legacy token so stale/expired tokens
+    // from earlier versions can never cause HTTP 401 failures.
+    let _ = github_token;
     let base = format!("https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/releases");
-    let release = fetch_release(&base, token.as_deref()).await?;
+    let release = fetch_release(&base).await?;
 
     let current_version = env!("CARGO_PKG_VERSION").to_owned();
     let cmp = compare_semver(&release.tag_name, &current_version)?;
@@ -266,15 +357,25 @@ pub async fn check_app_update(github_token: Option<String>) -> Result<UpdateChec
         cfg!(target_arch = "aarch64"),
     );
 
+    let download_url = selected.and_then(|a| {
+        a.browser_download_url.clone().or_else(|| {
+            Some(format!(
+                "{PUBLIC_DOWNLOAD_PREFIX}{}/{}",
+                release.tag_name, a.name
+            ))
+        })
+    });
+
     Ok(UpdateCheckResult {
         has_update,
         current_version,
         latest_version: release.tag_name,
         release_notes: release.body.unwrap_or_default(),
-        asset_id: selected.map(|a| a.id),
+        asset_id: selected.filter(|a| a.id > 0).map(|a| a.id),
         asset_name: selected.map(|a| a.name.clone()),
         asset_size: selected.map(|a| a.size),
         expected_sha256: selected.and_then(|a| a.digest.clone()),
+        download_url,
     })
 }
 
@@ -346,43 +447,19 @@ fn update_destination_path(
 
 async fn download_verified_asset(
     app: &tauri::AppHandle,
-    asset_id: u64,
+    asset_id: Option<u64>,
+    download_url: Option<&str>,
     destination: &Path,
     expected_sha256: Option<&str>,
-    token: Option<String>,
 ) -> Result<(), String> {
-    // Request 1: GitHub API asset endpoint with redirect::Policy::none() so we can
-    // strip the Authorization header on the cross-host redirect to S3/Azure blob storage.
-    let no_redirect_client = build_api_client(false)?;
-    let api_url = format!(
-        "https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/releases/assets/{asset_id}"
-    );
-    let mut req = no_redirect_client
-        .get(&api_url)
-        .header("Accept", "application/octet-stream")
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .timeout(Duration::from_secs(30));
-    if let Some(ref tok) = token {
-        req = req.header("Authorization", format!("Bearer {tok}"));
-    }
-
-    let first_resp = req
-        .send()
-        .await
-        .map_err(|e| format!("Could not start update download: {e}"))?;
-
-    let status = first_resp.status();
-    let stream_resp = if status.is_redirection() {
-        let loc = first_resp
-            .headers()
-            .get(reqwest::header::LOCATION)
-            .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| "GitHub redirect missing Location header.".to_owned())?
-            .to_owned();
-        // Request 2: Plain client WITHOUT Authorization header for the signed blob URL
-        let blob_client = build_api_client(true)?;
-        let resp = blob_client
-            .get(&loc)
+    // Public releases download directly from github.com/releases/download/... (zero API rate limit,
+    // zero token required). Falls back to unauthenticated GitHub API asset endpoint if only asset_id
+    // was supplied.
+    let stream_resp = if let Some(raw_url) = download_url.filter(|s| !s.trim().is_empty()) {
+        let verified_url = validate_public_download_url(raw_url)?;
+        let client = build_api_client(true)?;
+        let resp = client
+            .get(&verified_url)
             .timeout(Duration::from_secs(600))
             .send()
             .await
@@ -394,10 +471,25 @@ async fn download_verified_asset(
             ));
         }
         resp
-    } else if status.is_success() {
-        first_resp
+    } else if let Some(id) = asset_id.filter(|id| *id > 0) {
+        let client = build_api_client(true)?;
+        let api_url = format!(
+            "https://api.github.com/repos/{REPO_OWNER}/{REPO_NAME}/releases/assets/{id}"
+        );
+        let resp = client
+            .get(&api_url)
+            .header("Accept", "application/octet-stream")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .timeout(Duration::from_secs(600))
+            .send()
+            .await
+            .map_err(|e| format!("Could not start update download: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(github_error(resp).await);
+        }
+        resp
     } else {
-        return Err(github_error(first_resp).await);
+        return Err("No downloadable update URL or asset ID was provided.".into());
     };
 
     let total = stream_resp.content_length().unwrap_or(0);
@@ -555,12 +647,14 @@ pub fn request_install_permission() -> Result<(), String> {
 pub async fn download_and_install_update(
     app: tauri::AppHandle,
     host: tauri::State<'_, crate::relay::Host>,
-    asset_id: u64,
+    asset_id: Option<u64>,
     asset_name: String,
+    download_url: Option<String>,
     expected_sha256: Option<String>,
     github_token: Option<String>,
     silent_install: Option<bool>,
 ) -> Result<String, String> {
+    let _ = github_token;
     static BUSY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = BUSY
         .try_lock()
@@ -569,14 +663,13 @@ pub async fn download_and_install_update(
     let is_android = cfg!(target_os = "android");
     let safe_name = sanitize_asset_name(&asset_name, is_android)?;
     let destination = update_destination_path(&app, &safe_name)?;
-    let token = resolve_token(github_token);
 
     download_verified_asset(
         &app,
         asset_id,
+        download_url.as_deref(),
         &destination,
         expected_sha256.as_deref(),
-        token,
     )
     .await?;
 
@@ -623,18 +716,15 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    #[ignore = "requires a GitHub token with read access to RyanEngine"]
+    #[ignore = "hits live public GitHub Releases without any token"]
     async fn live_release_check() {
-        let token = std::env::var("RYAN_LIVE_TEST_TOKEN").expect("missing test token");
-        let result = check_app_update(Some(format!("  {token}\r\n")))
-            .await
-            .unwrap();
-        assert!(result.asset_id.is_some() && result.expected_sha256.is_some());
+        let result = check_app_update(None).await.unwrap();
+        assert!(result.download_url.is_some());
         println!("{} {:?}", result.latest_version, result.asset_name);
     }
 
     #[tokio::test]
-    async fn release_fallback_preserves_headers_and_skips_drafts() {
+    async fn public_release_check_sends_no_auth_and_skips_drafts() {
         use tokio::io::AsyncBufReadExt;
         let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}/releases", server.local_addr().unwrap());
@@ -653,7 +743,7 @@ mod tests {
                 (
                     "/latest",
                     "403 Forbidden",
-                    r#"{"message":"Resource not accessible"}"#,
+                    r#"{"message":"API rate limit exceeded"}"#,
                 ),
             ] {
                 let (mut stream, _) = server.accept().await.unwrap();
@@ -667,8 +757,11 @@ mod tests {
                     }
                     headers.push(line.to_ascii_lowercase());
                 }
+                assert!(
+                    !headers.iter().any(|h| h.starts_with("authorization:")),
+                    "public checks must not send Authorization headers"
+                );
                 for expected in [
-                    "authorization: bearer sample",
                     "user-agent: ryanengine-updater",
                     "accept: application/vnd.github+json",
                     "x-github-api-version: 2022-11-28",
@@ -682,15 +775,38 @@ mod tests {
                 stream.write_all(response.as_bytes()).await.unwrap();
             }
         });
-        let token = resolve_token(Some("  sample\n".to_owned()));
-        let result = fetch_release(&base, token.as_deref()).await.unwrap();
+        let result = fetch_release(&base).await.unwrap();
         assert_eq!(result.tag_name, "v3.0");
-        let error = fetch_release(&base, token.as_deref()).await.unwrap_err();
+        let error = fetch_release(&base).await.unwrap_err();
         assert_eq!(
             error,
-            "GitHub HTTP 403 · CallMeRyanYT/RyanEngine · Resource not accessible"
+            "GitHub HTTP 403 · CallMeRyanYT/RyanEngine · API rate limit exceeded"
         );
         task.await.unwrap();
+    }
+
+    #[test]
+    fn parses_web_redirect_tags_and_validates_public_download_urls() {
+        assert_eq!(
+            parse_tag_from_release_location(
+                "https://github.com/CallMeRyanYT/RyanEngine/releases/tag/v1.5.1"
+            )
+            .as_deref(),
+            Some("v1.5.1")
+        );
+        assert!(parse_tag_from_release_location(
+            "https://github.com/CallMeRyanYT/RyanEngine/releases/tag/not-a-ver"
+        )
+        .is_none());
+        assert!(validate_public_download_url(
+            "https://github.com/CallMeRyanYT/RyanEngine/releases/download/v1.5.1/RyanEngine_1.5.1_x64-setup.exe"
+        )
+        .is_ok());
+        assert!(validate_public_download_url("https://evil.example/payload.exe").is_err());
+        assert!(validate_public_download_url(
+            "https://github.com/CallMeRyanYT/RyanEngine/releases/download/../evil.exe"
+        )
+        .is_err());
     }
 
     #[test]
@@ -710,24 +826,31 @@ mod tests {
                 name: "RyanEngine-Extension.zip".into(),
                 size: 8000,
                 digest: None,
+                browser_download_url: None,
             },
             GitHubReleaseAsset {
                 id: 2,
                 name: "RyanEngine_1.4.5_x64-setup.exe".into(),
                 size: 72_000_000,
                 digest: Some("sha256:aaaa".into()),
+                browser_download_url: Some(
+                    "https://github.com/CallMeRyanYT/RyanEngine/releases/download/v1.4.5/RyanEngine_1.4.5_x64-setup.exe"
+                        .into(),
+                ),
             },
             GitHubReleaseAsset {
                 id: 3,
                 name: "RyanEngine-1.4.5-arm64.apk".into(),
                 size: 82_000_000,
                 digest: Some("sha256:bbbb".into()),
+                browser_download_url: None,
             },
             GitHubReleaseAsset {
                 id: 4,
                 name: "RyanEngine-1.4.5-universal.apk".into(),
                 size: 320_000_000,
                 digest: Some("sha256:cccc".into()),
+                browser_download_url: None,
             },
         ];
 

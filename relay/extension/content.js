@@ -35,9 +35,44 @@
   let collisionRetryTimer = null;
   let collisionRetries = 0;
 
+  // Persistent MV3 Port to background service worker (keeps SW warm & eliminates 30s idle stalls)
+  let bgPort = null;
+  let portReconnectTimer = null;
+
   // Pending Mobile Browser Bridge move state (Phone Sync mode only)
   let pendingMoveTimer = null;
   let pendingSecondTapTimer = null;
+
+  function connectBackgroundPort() {
+    if (bgPort || !runtimeApi?.connect) return;
+    try {
+      const port = runtimeApi.connect({ name: 'ryanengine-board' });
+      bgPort = port;
+      port.onMessage.addListener((message) => {
+        if (!message || typeof message !== 'object') return;
+        if (message.type === 'cancel_move') {
+          cancelPendingAutoMove();
+        } else if (message.type === 'execute_move' && message.mode === 'phone-auto-move') {
+          schedulePhoneAutoMove(message.uci, message.delayMs, message.fen);
+        } else if (message.type === 'request_board') {
+          // Relay just connected or reconnected — push freshest position immediately!
+          scanAndRelay(true);
+        }
+      });
+      port.onDisconnect.addListener(() => {
+        if (bgPort === port) bgPort = null;
+        lastSentKey = '';
+        if (portReconnectTimer !== null) return;
+        portReconnectTimer = setTimeout(() => {
+          portReconnectTimer = null;
+          connectBackgroundPort();
+          scanAndRelay(true);
+        }, 150);
+      });
+    } catch {
+      bgPort = null;
+    }
+  }
 
   function cancelPendingAutoMove() {
     if (pendingMoveTimer !== null) {
@@ -228,7 +263,7 @@
     let pieceCount = 0;
 
     const pieces = board.querySelectorAll('piece');
-    if (board.querySelector('piece.dragging')) return { transientCollision: true };
+    if (board.querySelector('piece.dragging')) return { transientDrag: true };
     for (const p of pieces) {
       if (p.classList.contains('ghost') || p.classList.contains('dragging')) continue;
       const isWhite = p.classList.contains('white');
@@ -302,13 +337,14 @@
       pickLargestVisible('wc-chess-board, chess-board') || pickLargestVisible('.board');
     if (!board) return null;
 
+    const root = board.shadowRoot || board;
     const isFlipped = board.classList.contains('flipped');
     const orientation = isFlipped ? 'black' : 'white';
-    const pieces = board.querySelectorAll('.piece');
+    const pieces = root.querySelectorAll('.piece');
     if (pieces.length < 2) return null;
     // The dragged piece can temporarily disappear from its original square.
     // Wait for the drop/cancel instead of publishing a board missing that piece.
-    if (board.querySelector('.piece.dragging')) return { transientCollision: true };
+    if (root.querySelector('.piece.dragging')) return { transientDrag: true };
 
     const grid = Array.from({ length: 8 }, () => new Array(8).fill(null));
     let pieceCount = 0;
@@ -343,7 +379,7 @@
     let turn = placement === STARTING_PLACEMENT ? 'w'
       : readChessComClockTurn(orientation) || readChessComMoveListTurn();
     if (!turn) {
-      const marks = Array.from(board.querySelectorAll('.highlight')).filter(
+      const marks = Array.from(root.querySelectorAll('.highlight')).filter(
         (m) => !isUserAnnotationHighlight(m)
       );
       const occupied = [];
@@ -444,7 +480,7 @@
     pendingMoveTimer = setTimeout(() => {
       pendingMoveTimer = null;
       const reading = getActiveReading();
-      if (!reading || reading.transientCollision || !reading.element) return;
+      if (!reading || reading.transientCollision || reading.transientDrag || !reading.element) return;
       // Abort if the position on the board already moved/changed
       if (expectedFen) {
         const expectedPlacement = expectedFen.split(' ')[0];
@@ -461,7 +497,7 @@
       pendingSecondTapTimer = setTimeout(() => {
         pendingSecondTapTimer = null;
         const latest = getActiveReading();
-        if (!latest || latest.transientCollision || !latest.element) return;
+        if (!latest || latest.transientCollision || latest.transientDrag || !latest.element) return;
         dispatchSquareTap(latest.element, latest.orientation || 'white', toSq);
 
         if (promo) {
@@ -491,21 +527,52 @@
     });
   }
 
-  function scheduleCollisionRetry() {
-    if (collisionRetryTimer !== null || collisionRetries >= 8) return;
-    collisionRetries += 1;
+  function scheduleCollisionRetry(isDrag) {
+    if (collisionRetryTimer !== null) return;
+    // Active drag can last several seconds while thinking — NEVER exhaust retry budget on drag!
+    if (!isDrag && collisionRetries >= 24) return;
+    if (!isDrag) collisionRetries += 1;
     collisionRetryTimer = setTimeout(() => {
       collisionRetryTimer = null;
       scanAndRelay();
-    }, 65);
+    }, isDrag ? 45 : 25);
+  }
+
+  function postBoardPayload(payload) {
+    if (!bgPort && runtimeApi?.connect) {
+      connectBackgroundPort();
+    }
+    if (bgPort) {
+      try {
+        bgPort.postMessage(payload);
+        return;
+      } catch {
+        bgPort = null;
+        lastSentKey = '';
+      }
+    }
+    try {
+      const res = runtimeApi.sendMessage(payload);
+      if (res && typeof res.catch === 'function') {
+        res.catch(() => {
+          lastSentKey = '';
+        });
+      }
+    } catch {
+      lastSentKey = '';
+    }
   }
 
   function scanAndRelay(refresh = false) {
     const reading = getActiveReading();
     if (!reading) return;
+    if (reading.transientDrag) {
+      scheduleCollisionRetry(true);
+      return;
+    }
     if (reading.transientCollision) {
-      // Two pieces briefly overlapped on a square during capture/drag animation -> retry quickly!
-      scheduleCollisionRetry();
+      // Two pieces briefly overlapped on a square during capture animation -> retry fast (25ms)!
+      scheduleCollisionRetry(false);
       return;
     }
     collisionRetries = 0;
@@ -518,26 +585,57 @@
     if (!refresh && dedupeKey === lastSentKey) return;
     lastSentKey = dedupeKey;
 
-    try {
-      runtimeApi
-        .sendMessage({
-          type: 'board_state',
-          fen: reading.fen,
-          orientation: reading.orientation,
-          timestamp: Date.now(),
-          source: reading.source,
-        })
-        ?.catch(() => {
-          lastSentKey = '';
-        });
-    } catch {
-      // Extension context may be reloading; ignore silently
-    }
+    postBoardPayload({
+      type: 'board_state',
+      fen: reading.fen,
+      orientation: reading.orientation,
+      timestamp: Date.now(),
+      source: reading.source,
+      heartbeat: refresh,
+    });
   }
 
-  // Trailing debounce (35ms) + max-wait ceiling (110ms) so rapid White->Black move bursts
-  // NEVER lose the final settled board state!
-  function scheduleScan() {
+  function isBoardRelatedMutation(records) {
+    for (const rec of records) {
+      const t = rec.target;
+      if (!t || t.nodeType !== 1) continue;
+      const el = /** @type {Element} */ (t);
+      const tag = el.tagName;
+      if (
+        tag === 'WC-CHESS-BOARD' ||
+        tag === 'CHESS-BOARD' ||
+        tag === 'CG-BOARD' ||
+        tag === 'PIECE' ||
+        tag === 'SQUARE'
+      ) {
+        return true;
+      }
+      const cls = typeof el.className === 'string' ? el.className : '';
+      if (
+        cls.includes('piece') ||
+        cls.includes('board') ||
+        cls.includes('highlight') ||
+        cls.includes('last-move') ||
+        cls.includes('move-list') ||
+        cls.includes('node') ||
+        el.hasAttribute('data-fen')
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Fast trailing debounce (10ms) + tight max-wait ceiling (30ms) for piece/board mutations
+  // so moves reach RyanEngine in < 25ms and clock/UI mutations never starve board updates!
+  function scheduleScan(records) {
+    const fast = !records || isBoardRelatedMutation(records);
+    if (fast) {
+      collisionRetries = 0;
+    }
+    const debounceMs = fast ? 10 : 40;
+    const maxWaitMs = fast ? 30 : 95;
+
     if (debounceTimer !== null) {
       clearTimeout(debounceTimer);
     }
@@ -548,7 +646,7 @@
         maxWaitTimer = null;
       }
       scanAndRelay();
-    }, 35);
+    }, debounceMs);
 
     if (maxWaitTimer === null) {
       maxWaitTimer = setTimeout(() => {
@@ -558,7 +656,7 @@
           debounceTimer = null;
         }
         scanAndRelay();
-      }, 110);
+      }, maxWaitMs);
     }
   }
 
@@ -570,19 +668,27 @@
     attributeFilter: ['data-fen', 'data-orientation', 'class', 'style'],
   });
 
-  // Also trigger a quick settled scan right after releasing a drag/click on the board
+  // Trigger fast settled scans immediately after releasing a drag/click on the board
   const onInteractionSettled = () => {
-    setTimeout(() => scanAndRelay(), 55);
-    setTimeout(() => scanAndRelay(), 160);
+    collisionRetries = 0;
+    setTimeout(() => scanAndRelay(), 0);
+    setTimeout(() => scanAndRelay(), 28);
+    setTimeout(() => scanAndRelay(), 80);
+    setTimeout(() => scanAndRelay(), 180);
   };
   document.addEventListener('pointerup', onInteractionSettled, { capture: true, passive: true });
   document.addEventListener('touchend', onInteractionSettled, { capture: true, passive: true });
 
+  connectBackgroundPort();
   scanAndRelay();
+  // Lightweight 2.5s liveness heartbeat keeps MV3 service worker + relay synced without ever stalling
   setInterval(() => {
     if (!document.hidden) scanAndRelay(true);
-  }, 8000);
+  }, 2500);
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) scanAndRelay(true);
+    if (!document.hidden) {
+      connectBackgroundPort();
+      scanAndRelay(true);
+    }
   });
 })();

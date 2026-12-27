@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Chess, type PieceSymbol, type Square } from 'chess.js';
 import {
   AlertTriangle,
+  Download,
   HelpCircle,
   FlipVertical2,
   Maximize2,
@@ -39,6 +40,7 @@ import {
   type WorkerHealthStatus,
 } from './services/workerBridge';
 import { RelayClient, type RelayConnectionState } from './services/relayClient';
+import { installedVersion } from './services/updates';
 import { UpdateBanner, useUpdateStatus } from './components/UpdatesPanel';
 import { invoke } from '@tauri-apps/api/core';
 import {
@@ -854,22 +856,27 @@ export const App: React.FC = () => {
       if (!controller) return;
       const seq = ++searchSeqRef.current;
       setOpponentThreat(null);
-      void controller
-        .predictOpponentBestMove(fen, config)
-        .then((threat) => {
-          if (seq !== searchSeqRef.current || fenRef.current !== fen) return;
-          if (threat) {
-            setOpponentThreat({ from: threat.from, to: threat.to, san: threat.san });
-            setEvalWhiteCp(threat.evalWhiteCp);
-            setEvalWhiteMate(threat.evalWhiteMate);
-          } else {
-            setOpponentThreat(null);
-          }
-        })
-        .catch(() => {
-          if (seq === searchSeqRef.current) setOpponentThreat(null);
-        });
-      return;
+      // Brief 120ms settle window avoids clogging single-threaded Maia/Stockfish workers
+      // with throwaway opponent-turn searches when blitz moves / premoves arrive rapidly.
+      const threatTimer = setTimeout(() => {
+        if (seq !== searchSeqRef.current || fenRef.current !== fen) return;
+        void controller
+          .predictOpponentBestMove(fen, config)
+          .then((threat) => {
+            if (seq !== searchSeqRef.current || fenRef.current !== fen) return;
+            if (threat) {
+              setOpponentThreat({ from: threat.from, to: threat.to, san: threat.san });
+              setEvalWhiteCp(threat.evalWhiteCp);
+              setEvalWhiteMate(threat.evalWhiteMate);
+            } else {
+              setOpponentThreat(null);
+            }
+          })
+          .catch(() => {
+            if (seq === searchSeqRef.current) setOpponentThreat(null);
+          });
+      }, 120);
+      return () => clearTimeout(threatTimer);
     }
 
     setOpponentThreat(null);
@@ -1673,12 +1680,30 @@ export const App: React.FC = () => {
             ) : <span>Normal</span>}
           </button>
 
+          {update.state.info?.hasUpdate && update.state.bannerDismissed && (
+            <button
+              type="button"
+              className="top-chip top-chip--update"
+              onClick={update.showBanner}
+              title={`Update ready: ${update.state.info.latestVersion}`}
+            >
+              <Download size={13} />
+              <span>Update</span>
+            </button>
+          )}
+
           <button
             type="button"
-            className={`icon-btn ${settingsOpen ? 'is-active' : ''}`}
+            className={`icon-btn ${settingsOpen ? 'is-active' : ''} ${
+              update.state.info?.hasUpdate ? 'has-update-dot' : ''
+            }`}
             onClick={() => setSettingsOpen(true)}
             aria-label="Settings and Tools"
-            title="Settings & Tools"
+            title={
+              update.state.info?.hasUpdate
+                ? `Settings & Tools (${update.state.info.latestVersion} ready)`
+                : 'Settings & Tools'
+            }
           >
             <Settings size={18} />
           </button>
@@ -1901,6 +1926,35 @@ export const App: React.FC = () => {
               <span>Book</span>
               <strong>{config.persona === 'solid' ? 'Solid' : 'Tactical'}</strong>
             </div>
+            <button
+              type="button"
+              className="status-pair status-pair--action"
+              onClick={() => {
+                if (update.state.info?.hasUpdate) {
+                  update.showBanner();
+                } else if (update.state.phase !== 'checking') {
+                  void update.checkNow();
+                }
+              }}
+              title="Check public GitHub Releases for updates"
+            >
+              <span>v{installedVersion}</span>
+              <strong
+                className={
+                  update.state.info?.hasUpdate
+                    ? 'text-emerald'
+                    : update.state.phase === 'failed'
+                    ? 'text-amber'
+                    : undefined
+                }
+              >
+                {update.state.phase === 'checking'
+                  ? 'Checking…'
+                  : update.state.info?.hasUpdate
+                  ? `${update.state.info.latestVersion} Ready`
+                  : 'Check updates'}
+              </strong>
+            </button>
           </div>
         </section>
       </main>

@@ -9,7 +9,7 @@ export const androidDevice =
   typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent);
 
 const REPO = 'CallMeRyanYT/RyanEngine';
-export const UPDATE_TOKEN_KEY = 'ryanengine_update_token_v1';
+const LEGACY_UPDATE_TOKEN_KEY = 'ryanengine_update_token_v1';
 export const UPDATE_AUTOCHECK_KEY = 'ryanengine_update_autocheck_v1';
 export const UPDATE_SILENT_WIN_KEY = 'ryanengine_update_silent_win_v1';
 export const UPDATE_LAST_CHECKED_KEY = 'ryanengine_update_last_checked_v1';
@@ -19,6 +19,7 @@ export interface GitHubReleaseAssetMeta {
   name: string;
   size: number;
   digest?: string | null;
+  browser_download_url?: string | null;
 }
 
 export interface AppUpdateInfo {
@@ -30,6 +31,7 @@ export interface AppUpdateInfo {
   assetName: string | null;
   assetSize: number | null;
   expectedSha256: string | null;
+  downloadUrl?: string | null;
 }
 
 export interface UpdateProgressEvent {
@@ -39,8 +41,13 @@ export interface UpdateProgressEvent {
   phase: 'downloading' | 'verifying' | 'installing';
 }
 
-export const PRIVATE_REPO_HINT =
-  'Private repo detected — paste your read-only GitHub token in Settings -> App Updates.';
+export function clearLegacyUpdateToken(): void {
+  try {
+    localStorage.removeItem(LEGACY_UPDATE_TOKEN_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
 
 export async function openReleases() {
   if (isTauri()) await invoke('open_releases');
@@ -98,17 +105,10 @@ export function verifySha256Hex(actualHex: string, expectedDigest: string | null
   return cleanActual === cleanExpected;
 }
 
-export function formatUpdateError(err: unknown, hasToken: boolean): string {
+export function formatUpdateError(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err ?? 'Unknown update error');
-  if (raw.startsWith('GitHub HTTP ')) {
-    return !hasToken && /^GitHub HTTP (401|403|404)\b/.test(raw) && !raw.includes(PRIVATE_REPO_HINT)
-      ? `${raw} · ${PRIVATE_REPO_HINT}` : raw;
-  }
-  if (
-    raw.includes('PRIVATE_REPO_AUTH_REQUIRED') ||
-    (!hasToken && /\b(401|403|404)\b|Private/i.test(raw))
-  ) {
-    return PRIVATE_REPO_HINT;
+  if (/rate limit/i.test(raw) || /^GitHub HTTP 429\b/.test(raw)) {
+    return 'GitHub rate limit reached temporarily — please try again in a few minutes or open GitHub Releases.';
   }
   if (err instanceof TypeError || (err instanceof Error && err.name === 'AbortError')) {
     return 'Could not reach GitHub. Check your internet connection.';
@@ -118,24 +118,6 @@ export function formatUpdateError(err: unknown, hasToken: boolean): string {
 
 export function formatBytesMb(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-export function loadSavedUpdateToken(): string {
-  try {
-    return localStorage.getItem(UPDATE_TOKEN_KEY)?.trim() ?? '';
-  } catch {
-    return '';
-  }
-}
-
-export function saveUpdateToken(token: string): void {
-  try {
-    const trimmed = token.trim();
-    if (trimmed) localStorage.setItem(UPDATE_TOKEN_KEY, trimmed);
-    else localStorage.removeItem(UPDATE_TOKEN_KEY);
-  } catch {
-    // ignore storage errors
-  }
 }
 
 export function loadAutoCheckEnabled(): boolean {
@@ -192,38 +174,37 @@ export function saveLastCheckedAt(ts: number): void {
 }
 
 /**
- * Unified 1-Click Auto-Updater check:
+ * Unified 1-Click Auto-Updater check (Public GitHub Releases — zero tokens required):
  * - Inside Tauri (Windows `.exe` & Android `.apk`), calls native Rust `check_app_update`
- *   using `reqwest` (`rustls-tls`) + optional user/build-time token.
- * - Outside Tauri (browser preview / tests), queries GitHub REST API directly.
+ *   using `reqwest` (`rustls-tls`) with automatic web-redirect fallback if API rate-limited.
+ * - Outside Tauri (browser preview / tests), queries public GitHub Releases API directly.
  */
-export async function checkAppUpdate(githubToken?: string): Promise<AppUpdateInfo> {
-  const token = githubToken?.trim() || '';
-
+export async function checkAppUpdate(): Promise<AppUpdateInfo> {
   if (isTauri()) {
     return invoke<AppUpdateInfo>('check_app_update', {
-      githubToken: token || null,
+      githubToken: null,
     });
   }
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15000);
   try {
-    const request = (suffix: string) => fetch(`https://api.github.com/repos/${REPO}/releases${suffix}`, {
-      redirect: 'error',
-      cache: 'no-store',
-      signal: controller.signal,
-      headers: {
-        Accept: 'application/vnd.github+json',
-        'X-GitHub-Api-Version': '2022-11-28',
-        'User-Agent': 'RyanEngine-Updater',
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      },
-    });
+    const request = (suffix: string) =>
+      fetch(`https://api.github.com/repos/${REPO}/releases${suffix}`, {
+        redirect: 'error',
+        cache: 'no-store',
+        signal: controller.signal,
+        headers: {
+          Accept: 'application/vnd.github+json',
+          'X-GitHub-Api-Version': '2022-11-28',
+          'User-Agent': 'RyanEngine-Updater',
+        },
+      });
     const responseError = async (res: Response) => {
       const body = await res.json().catch(() => null);
-      const message = typeof body?.message === 'string' ? body.message : res.statusText || 'Request failed';
-      return new Error(formatUpdateError(`GitHub HTTP ${res.status} · ${REPO} · ${message}`, Boolean(token)));
+      const message =
+        typeof body?.message === 'string' ? body.message : res.statusText || 'Request failed';
+      return new Error(formatUpdateError(`GitHub HTTP ${res.status} · ${REPO} · ${message}`));
     };
     type Release = {
       tag_name?: string;
@@ -238,9 +219,12 @@ export async function checkAppUpdate(githubToken?: string): Promise<AppUpdateInf
       const list = await request('?per_page=5');
       if (!list.ok) throw await responseError(list);
       const releases: Release[] = await list.json();
-      const newest = releases.filter((release) => !release.draft)
+      const newest = releases
+        .filter((release) => !release.draft)
         .sort((a, b) => (b.published_at ?? '').localeCompare(a.published_at ?? ''))[0];
-      if (!newest) throw new Error(`${(await responseError(latest)).message} · No published release found.`);
+      if (!newest) {
+        throw new Error(`${(await responseError(latest)).message} · No published release found.`);
+      }
       data = newest;
     } else {
       if (!latest.ok) throw await responseError(latest);
@@ -252,6 +236,9 @@ export async function checkAppUpdate(githubToken?: string): Promise<AppUpdateInf
     const hasUpdate = compareVersions(data.tag_name, installedVersion) > 0;
     const isArm64 = /arm64|aarch64/i.test(navigator.userAgent);
     const asset = selectReleaseAsset(data.assets ?? [], androidDevice, isArm64);
+    const downloadUrl =
+      asset?.browser_download_url ??
+      (asset ? `https://github.com/${REPO}/releases/download/${data.tag_name}/${asset.name}` : null);
     return {
       hasUpdate,
       currentVersion: installedVersion,
@@ -261,6 +248,7 @@ export async function checkAppUpdate(githubToken?: string): Promise<AppUpdateInf
       assetName: asset?.name ?? null,
       assetSize: asset?.size ?? null,
       expectedSha256: asset?.digest ?? null,
+      downloadUrl,
     };
   } finally {
     clearTimeout(timer);
@@ -279,7 +267,6 @@ export async function listenUpdateProgress(
 export async function downloadAndInstallUpdate(
   info: AppUpdateInfo,
   options: {
-    githubToken?: string;
     silentInstall?: boolean;
     onProgress?: (ev: UpdateProgressEvent) => void;
   } = {}
@@ -289,12 +276,12 @@ export async function downloadAndInstallUpdate(
   }
 
   if (!isTauri()) {
-    const url = browserDownloadUrl(info.latestVersion, androidDevice);
+    const url = info.downloadUrl || browserDownloadUrl(info.latestVersion, androidDevice);
     window.open(url, '_blank', 'noopener,noreferrer');
     return 'BROWSER_FALLBACK';
   }
 
-  if (!info.assetId || !info.assetName) {
+  if (!info.assetName || (!info.downloadUrl && !info.assetId)) {
     throw new Error('No compatible installer asset found in this GitHub release.');
   }
 
@@ -303,8 +290,9 @@ export async function downloadAndInstallUpdate(
     return await invoke<string>('download_and_install_update', {
       assetId: info.assetId,
       assetName: info.assetName,
+      downloadUrl: info.downloadUrl ?? null,
       expectedSha256: info.expectedSha256,
-      githubToken: options.githubToken?.trim() || null,
+      githubToken: null,
       silentInstall: options.silentInstall ?? true,
     });
   } finally {
@@ -329,19 +317,7 @@ export function showInstaller(tag: string) {
   return invoke<void>('show_installer', { tag });
 }
 
-export async function checkLatest(
-  connected: boolean,
-  viaRelay: () => Promise<string | null>,
-  token: string
-): Promise<string> {
-  if (!token) {
-    if (windowsApp) return invoke<string>('latest_version');
-    if (connected) {
-      const tag = await viaRelay();
-      if (tag) return tag;
-      throw new Error('The PC could not check GitHub. Check GitHub CLI sign-in on Windows.');
-    }
-  }
-  const info = await checkAppUpdate(token);
+export async function checkLatest(): Promise<string> {
+  const info = await checkAppUpdate();
   return info.latestVersion;
 }

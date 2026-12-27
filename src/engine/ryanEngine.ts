@@ -566,11 +566,9 @@ export class RyanEngineController {
 
       const { from, to, promotion } = uciToParts(selected.uci);
 
-      // Compute opponent's expected reply:
-      // 1. In normal human modes with Maia-2 active, prefer Maia-2's top predicted opponent reply.
-      // 2. Always fall back cleanly to Stockfish PV[1] (and use PV[1] directly in Max Stockfish
-      //    or Low-Time Scramble for 0ms extra overhead) so the secondary arrow is reliably available.
-      let expectedReply: EngineSuggestion['expectedReply'] = null;
+      // Compute opponent's expected reply with 0ms extra latency whenever Stockfish PV[1]
+      // is already available (avoiding a blocking second sequential ONNX inference after
+      // every move!), falling back to Maia-2 only when Stockfish didn't run (e.g. Pure Maia).
       const extractSfPvReply = (): EngineSuggestion['expectedReply'] => {
         try {
           const chosenLine =
@@ -601,7 +599,9 @@ export class RyanEngineController {
         return null;
       };
 
-      if (!isMaxStockfish && !config.lowTimeMode && !policy.isFallback) {
+      let expectedReply: EngineSuggestion['expectedReply'] = extractSfPvReply();
+
+      if (!expectedReply && !isMaxStockfish && !config.lowTimeMode && !policy.isFallback) {
         try {
           const afterChess = new Chess(cleanedFen);
           const applied = afterChess.move({ from, to, promotion });
@@ -626,9 +626,6 @@ export class RyanEngineController {
         } catch {
           expectedReply = null;
         }
-      }
-      if (!expectedReply) {
-        expectedReply = extractSfPvReply();
       }
 
       if (jobAbort.signal.aborted) {

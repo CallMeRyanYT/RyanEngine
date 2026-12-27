@@ -45,8 +45,27 @@ let latestBoardPayload = null;
 let latestDedupeKey = '';
 
 wss.on('connection', (ws, req) => {
+  req.socket.setNoDelay(true);
   const remote = req.socket.remoteAddress ?? 'unknown';
   let role = 'companion';
+  let isAlive = true;
+  ws.on('pong', () => {
+    isAlive = true;
+  });
+  ws._isAliveCheck = () => {
+    if (!isAlive) {
+      companions.delete(ws);
+      ws.terminate();
+      return;
+    }
+    isAlive = false;
+    try {
+      ws.ping();
+    } catch {
+      companions.delete(ws);
+      ws.terminate();
+    }
+  };
   companions.add(ws);
 
   // Immediately push the latest known board FEN to newly connected / waking phone clients
@@ -59,11 +78,21 @@ wss.on('connection', (ws, req) => {
   }
 
   ws.on('message', (raw) => {
+    isAlive = true;
     const text = typeof raw === 'string' ? raw : raw.toString('utf8');
     let msg;
     try {
       msg = JSON.parse(text);
     } catch {
+      return;
+    }
+
+    if (msg.type === 'ping') {
+      try {
+        ws.send(JSON.stringify({ type: 'pong', t: msg.t ?? Date.now() }));
+      } catch {
+        // ignore
+      }
       return;
     }
 
@@ -131,6 +160,14 @@ wss.on('connection', (ws, req) => {
     companions.delete(ws);
   });
 });
+
+setInterval(() => {
+  for (const ws of wss.clients) {
+    if (typeof ws._isAliveCheck === 'function') {
+      ws._isAliveCheck();
+    }
+  }
+}, 15000);
 
 wss.on('listening', () => {
   const lanIp = detectLanIpv4();

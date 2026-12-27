@@ -113,13 +113,6 @@ fn open_extension(app: tauri::AppHandle) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn open_token_settings(app: tauri::AppHandle) -> Result<(), String> {
-    app.opener()
-        .open_url("https://github.com/settings/personal-access-tokens/new", None::<String>)
-        .map_err(|e| e.to_string())
-}
-
-#[tauri::command]
 fn open_releases(app: tauri::AppHandle) -> Result<(), String> {
     app.opener()
         .open_url(
@@ -233,7 +226,6 @@ pub fn run() {
     #[cfg(windows)]
     let builder = builder.invoke_handler(tauri::generate_handler![
         open_releases,
-        open_token_settings,
         updates::open_update,
         open_extension,
         updates::download_installer,
@@ -267,7 +259,6 @@ pub fn run() {
     #[cfg(not(windows))]
     let builder = builder.invoke_handler(tauri::generate_handler![
         open_releases,
-        open_token_settings,
         updates::open_update,
         updater::check_app_update,
         updater::download_and_install_update,

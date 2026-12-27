@@ -40,9 +40,13 @@ export class RelayClient {
   private generation = 0;
   private finishCheck?: (tag: string | null) => void;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  private backoffMs = 1000;
-  private readonly minBackoffMs = 1000;
-  private readonly maxBackoffMs = 3000;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private pongTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
+  private backoffMs = 300;
+  private readonly minBackoffMs = 300;
+  private readonly maxBackoffMs = 2000;
+  private readonly heartbeatIntervalMs = 6000;
+  private readonly pongDeadlineMs = 4000;
 
   constructor(callbacks: RelayClientCallbacks) {
     this.callbacks = callbacks;
@@ -168,7 +172,13 @@ export class RelayClient {
   }
 
   private handleNetworkWake = (): void => {
-    if (this.desiredConnected && this.reconnectTimer !== null) {
+    if (!this.desiredConnected) return;
+    if (this.status === 'connected') {
+      // Probe liveness immediately so silent zombie sockets on Wi-Fi handoff reconnect fast
+      this.sendHeartbeatPing(2000);
+      return;
+    }
+    if (this.reconnectTimer !== null) {
       this.backoffMs = this.minBackoffMs;
       this.clearReconnectTimer();
       void this.openSocket();
@@ -176,12 +186,14 @@ export class RelayClient {
   };
 
   private handleVisibilityWake = (): void => {
-    if (
-      typeof document !== 'undefined' &&
-      document.visibilityState === 'visible' &&
-      this.desiredConnected &&
-      this.reconnectTimer !== null
-    ) {
+    if (typeof document === 'undefined' || document.visibilityState !== 'visible') return;
+    if (!this.desiredConnected) return;
+    if (this.status === 'connected') {
+      // Immediately probe liveness on phone/tab wake so dead sockets don't freeze updates!
+      this.sendHeartbeatPing(2000);
+      return;
+    }
+    if (this.reconnectTimer !== null) {
       this.backoffMs = this.minBackoffMs;
       this.clearReconnectTimer();
       void this.openSocket();
@@ -195,10 +207,84 @@ export class RelayClient {
     }
   }
 
+  private clearHeartbeatTimers(): void {
+    if (this.heartbeatTimer !== null) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+    if (this.pongTimeoutTimer !== null) {
+      clearTimeout(this.pongTimeoutTimer);
+      this.pongTimeoutTimer = null;
+    }
+  }
+
+  private markActivity(): void {
+    if (this.pongTimeoutTimer !== null) {
+      clearTimeout(this.pongTimeoutTimer);
+      this.pongTimeoutTimer = null;
+    }
+  }
+
+  private startHeartbeat(): void {
+    this.clearHeartbeatTimers();
+    this.heartbeatTimer = setInterval(() => {
+      if (this.status === 'connected' && this.desiredConnected) {
+        this.sendHeartbeatPing(this.pongDeadlineMs);
+      }
+    }, this.heartbeatIntervalMs);
+  }
+
+  private sendHeartbeatPing(deadlineMs: number): void {
+    if (this.status !== 'connected' || !this.desiredConnected) return;
+    const gen = this.generation;
+    const ping = JSON.stringify({ type: 'ping', t: Date.now() });
+
+    const armDeadline = () => {
+      if (this.pongTimeoutTimer !== null) return;
+      this.pongTimeoutTimer = setTimeout(() => {
+        if (this.generation !== gen || !this.desiredConnected) return;
+        // No pong/traffic arrived in time — socket is a silent zombie; tear down & reconnect!
+        this.disconnectInternal();
+        this.backoffMs = this.minBackoffMs;
+        this.scheduleReconnect('Relay unresponsive — reconnecting');
+      }, deadlineMs);
+    };
+
+    try {
+      if (this.tauriWs) {
+        armDeadline();
+        void this.tauriWs.send(ping).catch(() => {
+          if (this.generation !== gen) return;
+          this.disconnectInternal();
+          this.backoffMs = this.minBackoffMs;
+          this.scheduleReconnect('Socket send failed');
+        });
+      } else if (this.browserWs) {
+        if (
+          typeof this.browserWs.readyState === 'number' &&
+          this.browserWs.readyState !== WebSocket.OPEN
+        ) {
+          this.disconnectInternal();
+          this.backoffMs = this.minBackoffMs;
+          this.scheduleReconnect('Socket not open');
+          return;
+        }
+        armDeadline();
+        this.browserWs.send(ping);
+      }
+    } catch {
+      if (this.generation !== gen) return;
+      this.disconnectInternal();
+      this.backoffMs = this.minBackoffMs;
+      this.scheduleReconnect('Socket send error');
+    }
+  }
+
   private disconnectInternal(): void {
     this.generation++;
     this.finishCheck?.(null);
     this.clearReconnectTimer();
+    this.clearHeartbeatTimers();
 
     if (this.browserWs) {
       const ws = this.browserWs;
@@ -248,8 +334,12 @@ export class RelayClient {
   }
 
   private handleIncomingText(rawText: string): void {
+    this.markActivity();
     try {
       const parsed = JSON.parse(rawText);
+      if (parsed?.type === 'pong') {
+        return;
+      }
       if (parsed?.type === 'release') {
         this.finishCheck?.(typeof parsed.tag === 'string' ? parsed.tag : null);
         return;
@@ -303,12 +393,17 @@ export class RelayClient {
         if (this.tauriWs !== ws) return;
         if (msg.type === 'Text' && typeof msg.data === 'string') {
           this.handleIncomingText(msg.data);
-        } else if (msg.type === 'Close') {
+        } else if (msg.type === 'Pong' || msg.type === 'Ping') {
+          this.markActivity();
+        } else if (msg.type === 'Close' || msg.type === 'Error') {
           this.disconnectInternal();
           this.scheduleReconnect('Relay closed');
         }
       });
       await ws.send(JSON.stringify({ type: 'hello', role: 'companion', client: 'ryanengine' }));
+      if (this.tauriWs === ws) {
+        this.startHeartbeat();
+      }
     } catch (err) {
       if (generation !== this.generation) return;
       this.disconnectInternal();
@@ -329,6 +424,7 @@ export class RelayClient {
         this.setStatus('connected', this.url);
         try {
           ws.send(JSON.stringify({ type: 'hello', role: 'companion', client: 'ryanengine' }));
+          this.startHeartbeat();
         } catch {
           ws.close();
         }

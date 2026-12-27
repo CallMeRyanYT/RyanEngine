@@ -2,9 +2,9 @@ import { useState } from 'react';
 import { Search } from 'lucide-react';
 
 const topics = [
-  ['Updates', 'How do I install the latest version?', 'Open Settings → Engine & Sync → App Updates. Press Check Now, then Update to the version shown. Accept the system installer prompt. If you run an older version with no update button, open GitHub, sign in, and download the installer from Releases.'],
-  ['Updates', 'What do 401, 403 and 404 mean?', '401 usually means the token is invalid, expired or revoked. Paste a fresh token without quotes or the word Bearer. For 403, read the message and check Contents read access, account restrictions and rate limits. For 404, open CallMeRyanYT/RyanEngine in the same GitHub account. Private repositories can appear missing. The app also checks the five most recent releases if Latest is missing.'],
-  ['Updates', 'Connected, but there is no Update button', 'Compare the installed version with Connected · Latest. Matching versions need no update. If a newer version appears without an installer, open GitHub and check for a compatible file. A token is only for accessing releases. It does not pair devices.'],
+  ['Updates', 'How do I install the latest version?', 'RyanEngine checks public GitHub Releases automatically 3 seconds after launch — no GitHub token or login needed. You can also open Settings → Engine & Sync → App Updates and tap Check for Updates, then Update Now.'],
+  ['Updates', 'What if Check for Updates fails or hits a rate limit?', 'Make sure you have internet access. If GitHub temporarily rate-limits API requests on your IP, RyanEngine automatically falls back to the public Releases redirect or you can tap GitHub to open the Releases page directly.'],
+  ['Updates', 'Connected, but there is no Update button', 'Compare the installed version with Connected · Latest. Matching versions need no update. If a newer version appears without a compatible installer, open GitHub Releases to download it directly.'],
   ['Updates', 'Which download do I need? How do I install an APK?', 'Windows uses the x64 setup EXE. Most recent Android phones use ARM64. Choose universal if unsure. Open the APK in Downloads. If asked, allow installs only for the trusted app opening it, then turn that permission off afterward. To update, install over the existing app.'],
   ['Updates', 'Download stalled, checksum failed or App not installed', 'Check free space, internet access and the device clock. Retry Check Now. Discard any file that fails verification. On Android try universal and check that the version is newer. A build from another signing key cannot update this installation. Back up games before considering removal, which erases local data.'],
   ['Sync', 'Waiting for board or the extension cannot connect', 'Start PC Sync on Windows before refreshing a single supported analysis board. Check the extension is enabled and has permission for the site. Close duplicate board tabs. If the port is busy, stop any other relay, including an older app in the tray. Restart sync and refresh the tab.'],
@@ -27,23 +27,22 @@ const topics = [
   ['Tools', 'How do I save a game or report a problem?', 'Before New game, open Settings → Telemetry. Export PGN for replay and JSON for move diagnostics. Copy FEN in Board Editor to save a single position. Include the app version, device, mode, steps and error when reporting an issue. Remove tokens, pairing links and private details.'],
 ] as const;
 
-export function HelpTopics({ onToken, initialQuery }: { onToken: () => void; initialQuery: string }) {
+export function HelpTopics({ initialQuery }: { initialQuery: string }) {
   const [query, setQuery] = useState(initialQuery);
   const words = query.trim().toLowerCase().split(/\s+/);
   const matches = topics.filter(topic => words.every(word => topic.join(' ').toLowerCase().includes(word)));
   return <>
     <label className="guide-search">
       <Search size={16} />
-      <input type="search" aria-label="Search help" placeholder="Search 403, QR, Maia, Float…" value={query}
+      <input type="search" aria-label="Search help" placeholder="Search updates, QR, Maia, Float…" value={query}
         onChange={e => setQuery(e.target.value)} />
     </label>
     {query && <button className="link-btn" type="button" onClick={() => setQuery('')}>Show all topics</button>}
-    <p className="modal-hint" role="status">{matches.length ? `${matches.length} topics` : 'No match. Try one word or an error number.'}</p>
+    <p className="modal-hint" role="status">{matches.length ? `${matches.length} topics` : 'No match. Try one word.'}</p>
     {matches.map(([category, title, answer]) => (
       <details className="guide-answer" key={title}>
         <summary><small>{category}</small>{title}</summary>
         <p>{answer}</p>
-        {category === 'Updates' && <button type="button" className="link-btn" onClick={onToken}>GitHub token instructions</button>}
       </details>
     ))}
   </>;

@@ -210,6 +210,25 @@ describe('Zero-Touch PC-to-Phone Live Sync State Machine', () => {
     expect(recovered.shouldSuggest).toBe(false);
   });
 
+  it('applies a 1-ply PC move immediately even when the browser DOM clock briefly lags with the previous turn', () => {
+    const pcBoard = new Chess();
+    pcBoard.move('e4');
+    // Simulate Chess.com DOM moving the White pawn to e4 BEFORE flipping `.clock-player-turn` to Black
+    const laggingClockFen = `${pcBoard.fen().split(' ')[0]} w KQkq - 0 1`;
+
+    const tr = processRelayBoardUpdate(
+      { currentFen: STARTING_FEN, myColor: 'b', activeSuggestionUci: null, syncedPlyCount: 0 },
+      { type: 'board_state', fen: laggingClockFen, orientation: 'black' }
+    );
+
+    expect(tr.kind).toBe('move-applied');
+    expect(tr.appliedMoves.map((m) => m.san)).toEqual(['e4']);
+    // Turn must advance to Black immediately instead of resetting with stale `w`!
+    expect(tr.nextFen.split(' ')[1]).toBe('b');
+    expect(tr.shouldSuggest).toBe(true);
+    expect(tr.nextSyncedPlyCount).toBe(1);
+  });
+
   it('tracks syncedPlyCount across a 25-ply Live Sync game where every incoming FEN ends in 0 1, and fires Safe Blunder (>= 1/2)', async () => {
     const pcBoard = new Chess();
     let appFen = STARTING_FEN;

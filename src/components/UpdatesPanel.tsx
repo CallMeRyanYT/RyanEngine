@@ -5,7 +5,6 @@ import {
   ChevronUp,
   Download,
   ExternalLink,
-  KeyRound,
   RefreshCw,
   ShieldCheck,
   X,
@@ -13,19 +12,18 @@ import {
 import {
   androidDevice,
   checkAppUpdate,
+  clearLegacyUpdateToken,
   downloadAndInstallUpdate,
   formatBytesMb,
   formatUpdateError,
   installedVersion,
   loadAutoCheckEnabled,
   loadLastCheckedAt,
-  loadSavedUpdateToken,
   loadSilentInstallWindows,
   openReleases,
   saveAutoCheckEnabled,
   saveLastCheckedAt,
   saveSilentInstallWindows,
-  saveUpdateToken,
   windowsApp,
   type AppUpdateInfo,
   type UpdateProgressEvent,
@@ -49,7 +47,6 @@ export interface UpdateState {
   bannerDismissed: boolean;
   autoCheckOnStartup: boolean;
   silentInstallWindows: boolean;
-  githubToken: string;
   lastCheckedAt: number | null;
   connectionStatus: 'untested' | 'ok' | 'error';
   connectionDetail: string;
@@ -57,19 +54,21 @@ export interface UpdateState {
 
 export function useUpdateStatus() {
   const checkId = useRef(0);
-  const [state, setState] = useState<UpdateState>(() => ({
-    phase: 'idle',
-    info: null,
-    progress: null,
-    message: '',
-    bannerDismissed: false,
-    autoCheckOnStartup: loadAutoCheckEnabled(),
-    silentInstallWindows: loadSilentInstallWindows(),
-    githubToken: loadSavedUpdateToken(),
-    lastCheckedAt: loadLastCheckedAt(),
-    connectionStatus: 'untested',
-    connectionDetail: '',
-  }));
+  const [state, setState] = useState<UpdateState>(() => {
+    clearLegacyUpdateToken();
+    return {
+      phase: 'idle',
+      info: null,
+      progress: null,
+      message: '',
+      bannerDismissed: false,
+      autoCheckOnStartup: loadAutoCheckEnabled(),
+      silentInstallWindows: loadSilentInstallWindows(),
+      lastCheckedAt: loadLastCheckedAt(),
+      connectionStatus: 'untested',
+      connectionDetail: '',
+    };
+  });
 
   const setAutoCheck = useCallback((enabled: boolean) => {
     saveAutoCheckEnabled(enabled);
@@ -81,91 +80,78 @@ export function useUpdateStatus() {
     setState((prev) => ({ ...prev, silentInstallWindows: enabled }));
   }, []);
 
-  const setGithubToken = useCallback((token: string) => {
-    ++checkId.current;
-    token = token.trim();
-    saveUpdateToken(token);
-    setState((prev) => ({
-      ...prev,
-      ...(['checking', 'failed'].includes(prev.phase) ? { phase: 'idle' as const, message: '' } : {}),
-      githubToken: token,
-      connectionStatus: 'untested',
-      connectionDetail: '',
-    }));
-  }, []);
-
   const dismissBanner = useCallback(() => {
     setState((prev) => ({ ...prev, bannerDismissed: true }));
   }, []);
 
-  const checkNow = useCallback(
-    async (opts?: { silentStartup?: boolean; tokenOverride?: string }) => {
-      const silentStartup = Boolean(opts?.silentStartup);
-      if (silentStartup && checkId.current !== 0) return;
-      const requestId = ++checkId.current;
-      const activeToken = (opts?.tokenOverride ?? state.githubToken).trim();
+  const showBanner = useCallback(() => {
+    setState((prev) => ({ ...prev, bannerDismissed: false }));
+  }, []);
 
-      if (!silentStartup) {
+  const checkNow = useCallback(async (opts?: { silentStartup?: boolean }) => {
+    const silentStartup = Boolean(opts?.silentStartup);
+    if (silentStartup && checkId.current !== 0) return;
+    const requestId = ++checkId.current;
+
+    if (!silentStartup) {
+      setState((prev) => ({
+        ...prev,
+        phase: 'checking',
+        message: 'Checking GitHub Releases…',
+      }));
+    }
+
+    try {
+      const info = await checkAppUpdate();
+      if (requestId !== checkId.current) return;
+      const now = Date.now();
+      saveLastCheckedAt(now);
+
+      if (info.hasUpdate) {
         setState((prev) => ({
           ...prev,
-          phase: 'checking',
-          message: 'Checking GitHub Releases…',
+          phase: 'available',
+          info,
+          progress: null,
+          bannerDismissed: false,
+          lastCheckedAt: now,
+          connectionStatus: 'ok',
+          connectionDetail: `Connected · Latest ${info.latestVersion}`,
+          message: `Update available: ${info.latestVersion}`,
+        }));
+      } else {
+        setState((prev) => ({
+          ...prev,
+          phase: 'idle',
+          info,
+          progress: null,
+          lastCheckedAt: now,
+          connectionStatus: 'ok',
+          connectionDetail: `Connected · Latest ${info.latestVersion}`,
+          message: silentStartup ? prev.message : `You're up to date (v${installedVersion}).`,
         }));
       }
-
-      try {
-        const info = await checkAppUpdate(activeToken);
-        if (requestId !== checkId.current) return;
-        const now = Date.now();
-        saveLastCheckedAt(now);
-
-        if (info.hasUpdate) {
-          setState((prev) => ({
-            ...prev,
-            phase: 'available',
-            info,
-            progress: null,
-            bannerDismissed: false,
-            lastCheckedAt: now,
-            connectionStatus: 'ok',
-            connectionDetail: `Connected · Latest ${info.latestVersion}`,
-            message: `Update available: ${info.latestVersion}`,
-          }));
-        } else {
-          setState((prev) => ({
-            ...prev,
-            phase: 'idle',
-            info,
-            progress: null,
-            lastCheckedAt: now,
-            connectionStatus: 'ok',
-            connectionDetail: `Connected · Latest ${info.latestVersion}`,
-            message: silentStartup ? prev.message : `You're up to date (v${installedVersion}).`,
-          }));
-        }
-      } catch (err) {
-        if (requestId !== checkId.current) return;
-        const formatted = formatUpdateError(err, activeToken.length > 0);
-        if (silentStartup) {
-          // Never interrupt startup play with an error toast; record quietly for Settings
-          setState((prev) => ({
-            ...prev,
-            connectionStatus: 'error',
-            connectionDetail: formatted,
-          }));
-          return;
-        }
+    } catch (err) {
+      if (requestId !== checkId.current) return;
+      const formatted = formatUpdateError(err);
+      if (silentStartup) {
+        // Never interrupt startup play with an error toast; record quietly for Settings
         setState((prev) => ({
           ...prev,
-          phase: 'failed',
           connectionStatus: 'error',
           connectionDetail: formatted,
-          message: formatted,
         }));
+        return;
       }
-    },
-    [state.githubToken]
-  );
+      setState((prev) => ({
+        ...prev,
+        phase: 'failed',
+        connectionStatus: 'error',
+        connectionDetail: formatted,
+        message: formatted,
+      }));
+    }
+  }, []);
 
   const installNow = useCallback(async () => {
     const info = state.info;
@@ -193,7 +179,6 @@ export function useUpdateStatus() {
 
     try {
       const outcome = await downloadAndInstallUpdate(info, {
-        githubToken: state.githubToken,
         silentInstall: state.silentInstallWindows,
         onProgress: (progress) => {
           setState((prev) => ({
@@ -245,7 +230,7 @@ export function useUpdateStatus() {
         }));
       }
     } catch (err) {
-      const formatted = formatUpdateError(err, state.githubToken.trim().length > 0);
+      const formatted = formatUpdateError(err);
       setState((prev) => ({
         ...prev,
         phase: 'failed',
@@ -253,7 +238,7 @@ export function useUpdateStatus() {
         message: formatted,
       }));
     }
-  }, [state.info, state.phase, state.githubToken, state.silentInstallWindows]);
+  }, [state.info, state.phase, state.silentInstallWindows]);
 
   // Automatic silent check 3 seconds after launch (never blocks chessboard or Blitz play)
   useEffect(() => {
@@ -272,9 +257,9 @@ export function useUpdateStatus() {
     checkNow,
     installNow,
     dismissBanner,
+    showBanner,
     setAutoCheck,
     setSilentInstall,
-    setGithubToken,
   };
 }
 
@@ -381,8 +366,7 @@ export function UpdatesPanel({
   viaRelay?: () => Promise<string | null>;
   update: ReturnType<typeof useUpdateStatus>;
 }) {
-  const { state, checkNow, installNow, setAutoCheck, setSilentInstall, setGithubToken } = update;
-  const tokenInput = useRef<HTMLInputElement>(null);
+  const { state, checkNow, installNow, setAutoCheck, setSilentInstall } = update;
   const {
     phase,
     info,
@@ -390,7 +374,6 @@ export function UpdatesPanel({
     message,
     autoCheckOnStartup,
     silentInstallWindows,
-    githubToken,
     lastCheckedAt,
     connectionStatus,
     connectionDetail,
@@ -416,9 +399,14 @@ export function UpdatesPanel({
         <span className="status-chip">v{installedVersion}</span>
       </div>
 
-      <div className="button-row">
+      <p className="field-hint">
+        Connected directly to public GitHub Releases (<code>CallMeRyanYT/RyanEngine</code>) — no
+        GitHub token required.
+      </p>
+
+      <div className="button-row mt-8">
         <button type="submit" className="btn-primary flex-1" disabled={busy}>
-          <RefreshCw size={14} /> {phase === 'checking' ? 'Checking…' : 'Check Now'}
+          <RefreshCw size={14} /> {phase === 'checking' ? 'Checking…' : 'Check for Updates'}
         </button>
         <button
           type="button"
@@ -437,6 +425,13 @@ export function UpdatesPanel({
       {lastCheckedAt && (
         <p className="field-hint mt-6">
           Last checked: {new Date(lastCheckedAt).toLocaleTimeString()}
+        </p>
+      )}
+
+      {connectionStatus === 'ok' && connectionDetail && (
+        <p className="field-hint text-emerald mt-6">
+          <CheckCircle2 size={12} style={{ verticalAlign: '-2px', marginRight: 4 }} />
+          {connectionDetail}
         </p>
       )}
 
@@ -474,7 +469,7 @@ export function UpdatesPanel({
           {(phase === 'downloading' || phase === 'verifying' || phase === 'installing') && (
             <div className="update-banner__progress mt-6">
               <div
-                className="update-banner__bar"
+                className={`update-banner__bar ${phase !== 'downloading' ? 'is-indeterminate' : ''}`}
                 style={{
                   width: `${Math.max(
                     4,
@@ -518,42 +513,6 @@ export function UpdatesPanel({
               onChange={(e) => setSilentInstall(e.target.checked)}
             />
           </label>
-        )}
-      </div>
-
-      <div className="mt-12">
-        <label className="field-label" htmlFor="update-gh-token">
-          <KeyRound size={13} style={{ verticalAlign: '-2px', marginRight: 5 }} />
-          Private GitHub Token (read-only Contents)
-        </label>
-        <div className="token-row">
-          <input
-            id="update-gh-token"
-            ref={tokenInput}
-            type="password"
-            autoComplete="off"
-            value={githubToken}
-            className="text-input flex-1"
-            placeholder="github_pat_... (stored locally)"
-            onChange={(e) => setGithubToken(e.target.value)}
-          />
-          <button
-            type="button"
-            className="btn-secondary"
-            disabled={busy}
-            onClick={() => void checkNow({ tokenOverride: (tokenInput.current?.value ?? githubToken).trim() })}
-          >
-            Test
-          </button>
-        </div>
-        {connectionStatus === 'ok' && (
-          <p className="field-hint text-emerald mt-6">
-            <CheckCircle2 size={12} style={{ verticalAlign: '-2px', marginRight: 4 }} />
-            {connectionDetail}
-          </p>
-        )}
-        {connectionStatus === 'error' && connectionDetail && (
-          <p className="field-hint text-amber mt-6">{connectionDetail}</p>
         )}
       </div>
     </form>

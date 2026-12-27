@@ -221,10 +221,18 @@ export class StockfishUciController implements IUciEngine {
     }
 
     this.requestStop();
-    await Promise.all([
-      this.engineSearching ? this.wait(this.stoppedWaiters, 'bestmove', 3500) : undefined,
-      this.waitForReadyOk(),
-    ]);
+    try {
+      await Promise.all([
+        this.engineSearching ? this.wait(this.stoppedWaiters, 'bestmove', 1500) : undefined,
+        this.waitForReadyOk(),
+      ]);
+    } catch (err) {
+      // Never leave Stockfish permanently wedged with `engineSearching = true` if a stale
+      // bestmove never arrived; reset search flags so the next position recovers cleanly.
+      this.engineSearching = false;
+      this.stopping = false;
+      throw err;
+    }
 
     // Check if superseded or aborted while waiting for readyok
     if (searchId !== this.latestSearchId || options.signal?.aborted) {

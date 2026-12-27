@@ -58,7 +58,9 @@ pub async fn latest_version() -> Result<String, String> {
             return result.clone();
         }
     }
-    let result = query_github().await;
+    let result = crate::updater::check_app_update(None)
+        .await
+        .map(|info| info.latest_version);
     *cached = Some((Instant::now(), result.clone()));
     result
 }
@@ -77,31 +79,6 @@ pub(crate) fn github_cli() -> Result<tokio::process::Command, String> {
     let mut command = tokio::process::Command::new(gh);
     command.env("GH_PROMPT_DISABLED", "1").creation_flags(0x08000000).kill_on_drop(true);
     Ok(command)
-}
-
-#[cfg(windows)]
-async fn query_github() -> Result<String, String> {
-    let output = timeout(
-        Duration::from_secs(12),
-        github_cli()?
-            .args([
-                "api",
-                "--hostname",
-                "github.com",
-                "repos/CallMeRyanYT/RyanEngine/releases/latest",
-                "--jq",
-                ".tag_name",
-            ])
-            .output(),
-    )
-    .await
-    .map_err(|_| "GitHub timed out.")?
-    .map_err(|_| "Cannot start GitHub CLI.")?;
-    let tag = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if !output.status.success() || tag.is_empty() || tag.len() > 64 {
-        return Err("Check the PC internet connection and GitHub CLI sign-in.".into());
-    }
-    Ok(tag)
 }
 
 #[cfg(windows)]
@@ -187,7 +164,8 @@ async fn serve(listeners: Vec<(TcpListener, Option<String>)>, allow_phone_auto_m
                     Some(_) = clients.join_next(), if !clients.is_empty() => (),
                     socket = listener.accept() => {
                         let Ok((socket, _)) = socket else { break };
-                        if clients.len() < 16 {
+                        let _ = socket.set_nodelay(true);
+                        if clients.len() < 64 {
                             clients.spawn(client(
                                 socket,
                                 path.clone(),
@@ -313,11 +291,27 @@ async fn client(
     }
 
     let source_tag = if allow_phone_auto_move { "phone" } else { "pc" };
+    let mut heartbeat = tokio::time::interval(Duration::from_secs(12));
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    heartbeat.tick().await; // consume initial immediate tick
+    let mut last_seen = tokio::time::Instant::now();
+    const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
     if local && hello["role"] == "observer" {
         let mut move_rx = move_tx.subscribe();
         loop {
             tokio::select! {
+                _ = heartbeat.tick() => {
+                    if last_seen.elapsed() > IDLE_TIMEOUT {
+                        break;
+                    }
+                    if !matches!(
+                        timeout(Duration::from_secs(5), ws.send(Message::Ping(Vec::new().into()))).await,
+                        Ok(Ok(()))
+                    ) {
+                        break;
+                    }
+                }
                 cmd = move_rx.recv(), if allow_phone_auto_move => {
                     match cmd {
                         Ok(payload) => {
@@ -335,8 +329,26 @@ async fn client(
                 frame = ws.next() => {
                     match frame {
                         Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                        Some(Ok(Message::Pong(_))) => {
+                            last_seen = tokio::time::Instant::now();
+                        }
+                        Some(Ok(Message::Ping(data))) => {
+                            last_seen = tokio::time::Instant::now();
+                            let _ = timeout(Duration::from_secs(3), ws.send(Message::Pong(data))).await;
+                        }
                         Some(Ok(Message::Text(raw))) => {
+                            last_seen = tokio::time::Instant::now();
                             if let Ok(msg) = serde_json::from_str::<Value>(&raw) {
+                                if msg["type"] == "ping" {
+                                    let pong = json!({ "type": "pong", "t": msg["t"] }).to_string();
+                                    if !matches!(
+                                        timeout(Duration::from_secs(3), ws.send(Message::text(pong))).await,
+                                        Ok(Ok(()))
+                                    ) {
+                                        break;
+                                    }
+                                    continue;
+                                }
                                 if let Some(payload) = clean_board(&msg, source_tag) {
                                     board.send_if_modified(|current| {
                                         if current.as_ref() == Some(&payload) {
@@ -361,27 +373,56 @@ async fn client(
         loop {
             #[cfg(windows)]
             let outgoing = tokio::select! {
+                _ = heartbeat.tick() => {
+                    if last_seen.elapsed() > IDLE_TIMEOUT {
+                        break;
+                    }
+                    if !matches!(
+                        timeout(Duration::from_secs(5), ws.send(Message::Ping(Vec::new().into()))).await,
+                        Ok(Ok(()))
+                    ) {
+                        break;
+                    }
+                    None
+                }
                 changed = rx.changed() => {
                     if changed.is_err() { break; }
                     rx.borrow_and_update().clone()
                 },
                 frame = ws.next() => {
                     match frame {
+                        Some(Ok(Message::Pong(_))) => {
+                            last_seen = tokio::time::Instant::now();
+                            None
+                        }
+                        Some(Ok(Message::Ping(data))) => {
+                            last_seen = tokio::time::Instant::now();
+                            let _ = timeout(Duration::from_secs(3), ws.send(Message::Pong(data))).await;
+                            None
+                        }
                         Some(Ok(Message::Text(raw))) => {
+                            last_seen = tokio::time::Instant::now();
                             if update.is_empty() && raw == r#"{"type":"check_update"}"# {
                                 update.spawn(latest_version());
-                            } else if allow_phone_auto_move && local {
-                                if let Ok(msg) = serde_json::from_str::<Value>(&raw) {
-                                    if let Some(cmd) = clean_phone_move_command(&msg) {
-                                        let _ = move_tx.send(cmd);
+                                None
+                            } else if let Ok(msg) = serde_json::from_str::<Value>(&raw) {
+                                if msg["type"] == "ping" {
+                                    Some(json!({ "type": "pong", "t": msg["t"] }).to_string())
+                                } else {
+                                    if allow_phone_auto_move && local {
+                                        if let Some(cmd) = clean_phone_move_command(&msg) {
+                                            let _ = move_tx.send(cmd);
+                                        }
                                     }
+                                    None
                                 }
+                            } else {
+                                None
                             }
                         },
                         Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                        _ => (),
+                        _ => None,
                     }
-                    None
                 },
                 Some(result) = update.join_next(), if !update.is_empty() => {
                     let tag = result.ok().and_then(Result::ok);
@@ -391,25 +432,53 @@ async fn client(
 
             #[cfg(not(windows))]
             let outgoing = tokio::select! {
+                _ = heartbeat.tick() => {
+                    if last_seen.elapsed() > IDLE_TIMEOUT {
+                        break;
+                    }
+                    if !matches!(
+                        timeout(Duration::from_secs(5), ws.send(Message::Ping(Vec::new().into()))).await,
+                        Ok(Ok(()))
+                    ) {
+                        break;
+                    }
+                    None
+                }
                 changed = rx.changed() => {
                     if changed.is_err() { break; }
                     rx.borrow_and_update().clone()
                 },
                 frame = ws.next() => {
                     match frame {
+                        Some(Ok(Message::Pong(_))) => {
+                            last_seen = tokio::time::Instant::now();
+                            None
+                        }
+                        Some(Ok(Message::Ping(data))) => {
+                            last_seen = tokio::time::Instant::now();
+                            let _ = timeout(Duration::from_secs(3), ws.send(Message::Pong(data))).await;
+                            None
+                        }
                         Some(Ok(Message::Text(raw))) => {
-                            if allow_phone_auto_move && local {
-                                if let Ok(msg) = serde_json::from_str::<Value>(&raw) {
-                                    if let Some(cmd) = clean_phone_move_command(&msg) {
-                                        let _ = move_tx.send(cmd);
+                            last_seen = tokio::time::Instant::now();
+                            if let Ok(msg) = serde_json::from_str::<Value>(&raw) {
+                                if msg["type"] == "ping" {
+                                    Some(json!({ "type": "pong", "t": msg["t"] }).to_string())
+                                } else {
+                                    if allow_phone_auto_move && local {
+                                        if let Some(cmd) = clean_phone_move_command(&msg) {
+                                            let _ = move_tx.send(cmd);
+                                        }
                                     }
+                                    None
                                 }
+                            } else {
+                                None
                             }
                         },
                         Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                        _ => (),
+                        _ => None,
                     }
-                    None
                 }
             };
 
@@ -512,6 +581,46 @@ mod tests {
         assert!(text.contains(r#""type":"play_move""#));
         assert!(text.contains(r#""uci":"e2e4""#));
         assert!(text.contains(r#""mode":"phone-auto-move""#));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn observer_and_companion_ping_receive_pong() {
+        let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", local.local_addr().unwrap());
+        let task = tokio::spawn(serve(vec![(local, None)], false));
+
+        let (mut observer, _) = connect_async(&url).await.unwrap();
+        observer
+            .send(Message::text(r#"{"type":"hello","role":"observer"}"#))
+            .await
+            .unwrap();
+        observer
+            .send(Message::text(r#"{"type":"ping","t":1234}"#))
+            .await
+            .unwrap();
+        let obs_pong = timeout(Duration::from_secs(2), observer.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(obs_pong.to_text().unwrap().contains(r#""type":"pong""#));
+
+        let (mut companion, _) = connect_async(&url).await.unwrap();
+        companion
+            .send(Message::text(r#"{"type":"hello","role":"companion"}"#))
+            .await
+            .unwrap();
+        companion
+            .send(Message::text(r#"{"type":"ping","t":5678}"#))
+            .await
+            .unwrap();
+        let comp_pong = timeout(Duration::from_secs(2), companion.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(comp_pong.to_text().unwrap().contains(r#""type":"pong""#));
         task.abort();
     }
 }
