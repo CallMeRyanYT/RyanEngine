@@ -2,7 +2,7 @@ import React, { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { reducedMotion, spring, useBoardPointer } from './useBoardPointer';
 import { Chess, type Square } from 'chess.js';
-import { sanitizeFenForMaia, type Color, type EngineSuggestion } from '../engine';
+import { sanitizeFenForMaia, type Color, type EngineSuggestion, type MoveArrowSpec } from '../engine';
 import { ChessPieceSvg, type PieceCode } from './ChessPieces';
 
 export type BoardTheme = 'chesscom-green' | 'slate-dark' | 'tournament-wood';
@@ -19,12 +19,20 @@ export interface SecondaryMoveArrow {
   san?: string;
 }
 
+export interface ReviewBoardArrows {
+  played: MoveArrowSpec | null;
+  followUp: MoveArrowSpec | null;
+  threat: MoveArrowSpec | null;
+}
+
 interface ChessBoardProps {
   fen: string;
   orientation: Color;
   boardTheme: BoardTheme;
   suggestion: EngineSuggestion | null;
   opponentThreat?: SecondaryMoveArrow | null;
+  /** Optional Post-Game Review overlay arrows (solid emerald played, dashed cyan follow-up, dashed red threat) */
+  reviewArrows?: ReviewBoardArrows | null;
   showOpponentArrow?: boolean;
   showGhostPiece?: boolean;
   lastMove: { from: string; to: string } | null;
@@ -222,6 +230,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
   boardTheme,
   suggestion,
   opponentThreat = null,
+  reviewArrows = null,
   showOpponentArrow = true,
   showGhostPiece = false,
   lastMove,
@@ -417,7 +426,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
   const orderedFiles = orientation === 'w' ? FILES : [...FILES].reverse();
 
   const primaryArrow =
-    suggestion && !editMode && !pendingPromotion
+    !reviewArrows && suggestion && !editMode && !pendingPromotion
       ? buildSleekArrowGeometry(suggestion.from, suggestion.to, orientation, {
           headLen: 4.3,
           headHalfW: 2.9,
@@ -428,7 +437,7 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
       : null;
 
   const secondarySource: SecondaryMoveArrow | null =
-    showOpponentArrow && !editMode && !pendingPromotion
+    !reviewArrows && showOpponentArrow && !editMode && !pendingPromotion
       ? suggestion?.expectedReply ?? opponentThreat
       : null;
 
@@ -441,8 +450,42 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
       })
     : null;
 
+  const reviewPlayedArrow = reviewArrows?.played
+    ? buildSleekArrowGeometry(reviewArrows.played.from, reviewArrows.played.to, orientation, {
+        headLen: 4.3,
+        headHalfW: 2.9,
+        tailHalfW: 0.78,
+        neckHalfW: 1.15,
+        shaftGapBeforeBase: 0,
+      })
+    : null;
+
+  const reviewFollowUpArrow = reviewArrows?.followUp
+    ? buildSleekArrowGeometry(reviewArrows.followUp.from, reviewArrows.followUp.to, orientation, {
+        headLen: 3.8,
+        headHalfW: 2.5,
+        shaftGapBeforeBase: 0.55,
+      })
+    : null;
+
+  const reviewThreatArrow = reviewArrows?.threat
+    ? buildSleekArrowGeometry(reviewArrows.threat.from, reviewArrows.threat.to, orientation, {
+        headLen: 3.6,
+        headHalfW: 2.35,
+        shaftGapBeforeBase: 0.55,
+      })
+    : null;
+
+  const hasAnyArrow = Boolean(
+    primaryArrow ||
+      secondaryArrow ||
+      reviewPlayedArrow ||
+      reviewFollowUpArrow ||
+      reviewThreatArrow
+  );
+
   const suggestionTargetSquare =
-    suggestion && !editMode && !pendingPromotion && !showGhostPiece
+    !reviewArrows && suggestion && !editMode && !pendingPromotion && !showGhostPiece
       ? (suggestion.to as Square)
       : null;
 
@@ -518,8 +561,8 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
         )}
       </div>
 
-      {/* Revamped Sleek Dual-Side SVG Move Arrow Layer (supports bent L-shaped Knight paths!) */}
-      {(primaryArrow || secondaryArrow) && (
+      {/* Revamped Sleek Dual-Side & Post-Game Review SVG Move Arrow Layer */}
+      {hasAnyArrow && (
         <svg
           className="chess-board__arrows"
           viewBox="0 0 100 100"
@@ -540,6 +583,19 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
                 <stop offset="100%" stopColor="#F59E0B" />
               </linearGradient>
             )}
+            {reviewPlayedArrow && (
+              <linearGradient
+                id="ryan-review-played-grad"
+                gradientUnits="userSpaceOnUse"
+                x1={reviewPlayedArrow.startX}
+                y1={reviewPlayedArrow.startY}
+                x2={reviewPlayedArrow.tipX}
+                y2={reviewPlayedArrow.tipY}
+              >
+                <stop offset="0%" stopColor="#34D399" />
+                <stop offset="100%" stopColor="#10B981" />
+              </linearGradient>
+            )}
             <filter id="ryan-arrow-shadow" x="-20%" y="-20%" width="140%" height="140%">
               <feDropShadow
                 dx="0"
@@ -550,6 +606,104 @@ export const ChessBoard: React.FC<ChessBoardProps> = ({
               />
             </filter>
           </defs>
+
+          {/* Review Stopped Threat Arrow (Subtle Dashed Red) */}
+          {reviewThreatArrow && (
+            <g className="arrow-review-threat" opacity="0.82" filter="url(#ryan-arrow-shadow)">
+              <path
+                d={reviewThreatArrow.shaftPath}
+                fill="none"
+                stroke="#FEF2F2"
+                strokeWidth="2.0"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                strokeDasharray="2.0 1.8"
+                opacity="0.72"
+              />
+              <path
+                d={reviewThreatArrow.shaftPath}
+                fill="none"
+                stroke="#EF4444"
+                strokeWidth="1.25"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                strokeDasharray="2.0 1.8"
+              />
+              <polygon
+                points={reviewThreatArrow.headPoints}
+                fill="#EF4444"
+                stroke="#FEF2F2"
+                strokeWidth="0.38"
+                strokeLinejoin="round"
+              />
+            </g>
+          )}
+
+          {/* Review Follow-Up Arrow (Dashed Cyan) */}
+          {reviewFollowUpArrow && (
+            <g className="arrow-review-followup" opacity="0.86" filter="url(#ryan-arrow-shadow)">
+              <path
+                d={reviewFollowUpArrow.shaftPath}
+                fill="none"
+                stroke="#F8FAFC"
+                strokeWidth="2.15"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                strokeDasharray="2.2 1.85"
+                opacity="0.78"
+              />
+              <path
+                d={reviewFollowUpArrow.shaftPath}
+                fill="none"
+                stroke="#38BDF8"
+                strokeWidth="1.35"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                strokeDasharray="2.2 1.85"
+              />
+              <polygon
+                points={reviewFollowUpArrow.headPoints}
+                fill="#38BDF8"
+                stroke="#F8FAFC"
+                strokeWidth="0.42"
+                strokeLinejoin="round"
+              />
+            </g>
+          )}
+
+          {/* Review Played Move Arrow (Solid Emerald) */}
+          {reviewPlayedArrow && (
+            <g className="arrow-review-played" opacity="0.90" filter="url(#ryan-arrow-shadow)">
+              {reviewPlayedArrow.taperedShaftPolygon ? (
+                <>
+                  <circle
+                    cx={reviewPlayedArrow.startX}
+                    cy={reviewPlayedArrow.startY}
+                    r="0.78"
+                    fill="#34D399"
+                  />
+                  <polygon
+                    points={reviewPlayedArrow.taperedShaftPolygon}
+                    fill="url(#ryan-review-played-grad)"
+                  />
+                </>
+              ) : (
+                <path
+                  d={reviewPlayedArrow.shaftPath}
+                  fill="none"
+                  stroke="url(#ryan-review-played-grad)"
+                  strokeWidth="2.1"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              )}
+              <polygon
+                points={reviewPlayedArrow.headPoints}
+                fill="url(#ryan-review-played-grad)"
+                strokeLinejoin="round"
+              />
+            </g>
+          )}
 
           {/* Secondary Arrow: Opponent's Best Reply / Threat (Cool Slate-Cyan Dashed, Zero Overlap!) */}
           {secondaryArrow && (

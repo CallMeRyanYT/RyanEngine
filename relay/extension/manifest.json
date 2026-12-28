@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "RyanEngine Board Relay",
-  "version": "1.5.1",
+  "version": "1.5.2",
   "description": "Mirrors board positions to RyanEngine (PC LAN read-only; optional Mobile Browser Bridge in Phone Sync mode on Android browsers).",
   "permissions": [],
   "host_permissions": [

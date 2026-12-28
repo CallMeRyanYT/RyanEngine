@@ -389,6 +389,7 @@ export class RyanEngineController {
             maiaIsFallback: this.policyModel.isFallback,
             reason: 'book',
             topCandidates: bookHit.topCandidates,
+            pvUci: bookHit.expectedReply ? [bookHit.expectedReply.uci] : [],
             expectedReply: bookHit.expectedReply,
             timing,
             computeMs: Math.max(1, Date.now() - startedAt),
@@ -698,6 +699,18 @@ export class RyanEngineController {
       const postMoveWhiteMate =
         selected.mate !== null ? selected.mate * signToWhite : null;
 
+      // Extract next 4-6 plies after the selected move from Stockfish PV for Post-Game Review
+      const chosenLineForPv =
+        finalUci?.lines.find((l) => l.uci === selected.uci) ??
+        extraBlunderLines?.find((l) => l.uci === selected.uci) ??
+        null;
+      const pvAfterMove: string[] =
+        chosenLineForPv && chosenLineForPv.pv.length > 1
+          ? chosenLineForPv.pv.slice(1, 7)
+          : expectedReply
+          ? [expectedReply.uci]
+          : [];
+
       return {
         fen: cleanedFen,
         uci: selected.uci,
@@ -725,6 +738,7 @@ export class RyanEngineController {
         maiaIsFallback: policy.isFallback,
         reason: selected.reason,
         topCandidates: selected.topCandidates,
+        pvUci: pvAfterMove,
         expectedReply,
         timing,
         computeMs: Math.max(1, Date.now() - startedAt),
@@ -762,6 +776,7 @@ export class RyanEngineController {
     probability: number;
     evalWhiteCp: number;
     evalWhiteMate: number | null;
+    pvUci: string[];
   } | null> {
     const cleanedFen = sanitizeFenForMaia(rawFen);
     const chess = new Chess(cleanedFen);
@@ -821,6 +836,7 @@ export class RyanEngineController {
             probability: topHuman.probability,
             evalWhiteCp,
             evalWhiteMate,
+            pvUci: sfTop && sfTop.uci === topHuman.uci ? sfTop.pv.slice(0, 6) : [topHuman.uci],
           };
         }
       }
@@ -836,6 +852,7 @@ export class RyanEngineController {
           probability: 1,
           evalWhiteCp,
           evalWhiteMate,
+          pvUci: sfTop.pv.slice(0, 6),
         };
       }
 
@@ -848,6 +865,52 @@ export class RyanEngineController {
       if (this.activeAbort === jobAbort) {
         this.activeAbort = null;
       }
+    }
+  }
+
+  /**
+   * Read-only fast Stockfish evaluation helper for Post-Game Review background fill-in.
+   * Runs at depth 12 (with tight movetime cap) without mutating any live game state.
+   */
+  public async analyzePositionForReview(
+    rawFen: string,
+    options: { depth?: number; movetimeMs?: number; signal?: AbortSignal } = {}
+  ): Promise<{
+    evalWhiteCp: number;
+    evalWhiteMate: number | null;
+    pvUci: string[];
+  } | null> {
+    if (options.signal?.aborted) return null;
+    let cleanedFen: string;
+    try {
+      cleanedFen = sanitizeFenForMaia(rawFen);
+      const c = new Chess(cleanedFen);
+      if (c.isGameOver()) return null;
+    } catch {
+      return null;
+    }
+
+    const turn = getTurnFromFen(cleanedFen);
+    const signToWhite = turn === 'w' ? 1 : -1;
+
+    try {
+      const res = await this.uciEngine.analyze(cleanedFen, {
+        depth: options.depth ?? 12,
+        movetimeMs: options.movetimeMs ?? 240,
+        multiPv: 1,
+        signal: options.signal,
+      });
+      if (options.signal?.aborted) return null;
+      const top = res.lines[0];
+      if (!top) return null;
+      return {
+        evalWhiteCp: Math.round(top.moverCp * signToWhite),
+        evalWhiteMate: top.mate !== null ? top.mate * signToWhite : null,
+        pvUci: top.pv.slice(0, 6),
+      };
+    } catch (err) {
+      if (isAbortError(err) || options.signal?.aborted) return null;
+      return null;
     }
   }
 }

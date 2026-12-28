@@ -292,11 +292,17 @@ export class StockfishUciController implements IUciEngine {
       this.engineSearching = true;
 
       this.transport.send(`position fen ${fen}`);
-      let goCmd = `go movetime ${Math.max(20, Math.round(options.movetimeMs))}`;
-      if (options.searchMoves && options.searchMoves.length > 0) {
-        goCmd += ` searchmoves ${options.searchMoves.join(' ')}`;
+      const parts = ['go'];
+      if (typeof options.depth === 'number' && options.depth > 0) {
+        parts.push('depth', String(Math.round(options.depth)));
       }
-      this.transport.send(goCmd);
+      if (options.movetimeMs > 0) {
+        parts.push('movetime', String(Math.max(20, Math.round(options.movetimeMs))));
+      }
+      if (options.searchMoves && options.searchMoves.length > 0) {
+        parts.push('searchmoves', ...options.searchMoves);
+      }
+      this.transport.send(parts.join(' '));
     });
   }
 

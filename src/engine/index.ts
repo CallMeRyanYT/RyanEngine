@@ -13,4 +13,5 @@ export * from './maiaPolicy';
 export * from './stockfishParser';
 export * from './selector';
 export * from './timing';
+export * from './moveExplainer';
 export * from './ryanEngine';

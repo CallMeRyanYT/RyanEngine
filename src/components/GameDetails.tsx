@@ -28,7 +28,13 @@ export function PlayerRow({ side, mine, active, winner, inCheck, lastMove }: Sid
   );
 }
 
-export function MoveHistory({ moves }: { moves: TelemetryEntry[] }) {
+export function MoveHistory({
+  moves,
+  onSelectPly,
+}: {
+  moves: TelemetryEntry[];
+  onSelectPly?: (plyIndex: number) => void;
+}) {
   const scroller = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const box = scroller.current;
@@ -38,13 +44,18 @@ export function MoveHistory({ moves }: { moves: TelemetryEntry[] }) {
     }
   }, [moves]);
 
-  const rows: Array<{ number: number; w?: TelemetryEntry; b?: TelemetryEntry }> = [];
-  for (const move of moves) {
+  const rows: Array<{
+    number: number;
+    w?: { entry: TelemetryEntry; index: number };
+    b?: { entry: TelemetryEntry; index: number };
+  }> = [];
+  for (let idx = 0; idx < moves.length; idx++) {
+    const move = moves[idx];
     const previous = rows[rows.length - 1];
     if (move.side === 'b' && previous?.number === move.moveNumber && !previous.b) {
-      previous.b = move;
+      previous.b = { entry: move, index: idx };
     } else {
-      rows.push({ number: move.moveNumber, [move.side]: move });
+      rows.push({ number: move.moveNumber, [move.side]: { entry: move, index: idx } });
     }
   }
   const latest = moves[moves.length - 1];
@@ -54,13 +65,29 @@ export function MoveHistory({ moves }: { moves: TelemetryEntry[] }) {
       <div className="move-scroll" ref={scroller}>
         {rows.length === 0 && <span className="empty-history">No moves yet</span>}
         {rows.map(row => (
-          <div className="move-pair" key={(row.w ?? row.b)!.id}>
+          <div className="move-pair" key={(row.w ?? row.b)!.entry.id}>
             <span>{row.number}.</span>
-            {(['w', 'b'] as const).map(side => (
-              <strong key={side} className={row[side] === latest ? 'latest' : ''}>
-                {row[side]?.san ?? (side === 'w' ? '…' : '')}
-              </strong>
-            ))}
+            {(['w', 'b'] as const).map(side => {
+              const cell = row[side];
+              if (!cell) {
+                return <strong key={side}>{side === 'w' ? '…' : ''}</strong>;
+              }
+              return onSelectPly ? (
+                <button
+                  key={side}
+                  type="button"
+                  className={`history-move-btn ${cell.entry === latest ? 'latest' : ''}`}
+                  onClick={() => onSelectPly(cell.index)}
+                  title="Review and explain this move"
+                >
+                  {cell.entry.san}
+                </button>
+              ) : (
+                <strong key={side} className={cell.entry === latest ? 'latest' : ''}>
+                  {cell.entry.san}
+                </strong>
+              );
+            })}
           </div>
         ))}
       </div>

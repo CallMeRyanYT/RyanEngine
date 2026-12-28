@@ -146,6 +146,8 @@ export interface UciAnalysisResult {
 export interface UciAnalyzeOptions {
   movetimeMs: number;
   multiPv: number;
+  /** Optional UCI search depth limit (used by fast post-game background analysis) */
+  depth?: number;
   searchMoves?: string[];
   signal?: AbortSignal;
 }
@@ -265,6 +267,8 @@ export interface EngineSuggestion {
   maiaIsFallback: boolean;
   reason: SelectionReason;
   topCandidates: CandidateSummary[];
+  /** Stockfish principal variation continuation AFTER the suggested move (next 4-6 plies) */
+  pvUci?: string[];
   /** Opponent's most likely human reply after this move (for faint dashed ghost arrow) */
   expectedReply: {
     uci: string;
@@ -275,6 +279,68 @@ export interface EngineSuggestion {
   } | null;
   timing: TimingEstimate;
   computeMs: number;
+}
+
+export interface PlySnapshot {
+  ply: number;
+  moveNumber: number;
+  side: Color;
+  san: string;
+  uci: string;
+  fenBefore: string;
+  fenAfter: string;
+  /** White-perspective centipawns before this move (null if not yet analyzed) */
+  evalBeforeCp: number | null;
+  /** White-perspective centipawns after this move (null if not yet analyzed) */
+  evalAfterCp: number | null;
+  mateBefore?: number | null;
+  mateAfter?: number | null;
+  /** Next 4-6 plies from Stockfish starting after this move (legal in `fenAfter`) */
+  pvUci: string[];
+  /** Concrete threat PV the opponent had BEFORE this move (if they got a free move on `fenBefore`) */
+  opponentThreatPv: string[];
+  maiaProb?: number | null;
+  isCritical: boolean;
+  criticalScore?: number;
+}
+
+export interface CompletedGameRecord {
+  id: string;
+  myColor: Color;
+  resultLabel: string;
+  startedAt: number;
+  completedAt: number;
+  plies: PlySnapshot[];
+}
+
+export interface MoveArrowSpec {
+  from: string;
+  to: string;
+  san: string;
+  uci: string;
+  side: Color;
+}
+
+export interface MoveExplanation {
+  ply: number;
+  san: string;
+  uci: string;
+  side: Color;
+  motifs: string[];
+  /** Natural spoken English explanation of why the move was played */
+  idea: string;
+  /** Natural spoken English description of what opponent threat it stopped, if any */
+  stopped: string | null;
+  /** Short "if/then" spoken plan covering the next 2-3 moves */
+  followUp: string;
+  /** Played move arrow (rendered solid emerald in review) */
+  playedArrow: MoveArrowSpec;
+  /** Prevented threat arrow (rendered subtle dashed red in review when toggled) */
+  threatArrow: MoveArrowSpec | null;
+  /** Continuation arrows starting from `fenAfter` */
+  followUpArrows: MoveArrowSpec[];
+  /** Step-by-step board positions for the "Show Follow-Up" mini-stepper */
+  followUpSteps: Array<MoveArrowSpec & { fenAfter: string }>;
 }
 
 export interface TelemetryEntry {

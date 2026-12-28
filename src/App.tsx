@@ -10,6 +10,7 @@ import {
   RotateCcw,
   Settings,
   ShieldAlert,
+  Sparkles,
   TrendingDown,
   Undo2,
   Zap,
@@ -29,9 +30,11 @@ import {
   type Color,
   activeOutcome, fullLossPhase, mateHorizon, nextOutcome, outcomeAfterReset, phaseLabels,
   readMatchPreferences, type MatchPhase, type MatchOutcome,
+  type CompletedGameRecord,
   type EloBracketId,
   type EngineConfig,
   type EngineSuggestion,
+  type PlySnapshot,
   type TelemetryEntry,
 } from './engine';
 import {
@@ -41,6 +44,12 @@ import {
 } from './services/workerBridge';
 import { RelayClient, type RelayConnectionState } from './services/relayClient';
 import { installedVersion } from './services/updates';
+import {
+  buildGameRecordId,
+  createPlySnapshot,
+  loadCompletedGames,
+  saveCompletedGame,
+} from './services/gameReviewStorage';
 import { UpdateBanner, useUpdateStatus } from './components/UpdatesPanel';
 import { invoke } from '@tauri-apps/api/core';
 import {
@@ -74,6 +83,7 @@ import { MoveHistory, PlayerRow } from './components/GameDetails';
 import { ChessBoard, type BoardMoveInput, type BoardTheme, type SecondaryMoveArrow } from './components/ChessBoard';
 import { SuggestionPill } from './components/SuggestionPill';
 import { SettingsDrawer, type SyncDebugInfo } from './components/SettingsDrawer';
+import { GameReviewDrawer } from './components/GameReviewDrawer';
 import { TutorialModal } from './components/TutorialModal';
 import { QrScannerModal } from './components/QrScannerModal';
 import type { PieceCode } from './components/ChessPieces';
@@ -145,6 +155,13 @@ export const App: React.FC = () => {
   // Clearing the log must not erase Undo's snapshots of the active batch.
   const [logStart, setLogStart] = useState(0);
   const [telemetry, setTelemetry] = useState<TelemetryEntry[]>([]);
+  const [plySnapshots, setPlySnapshots] = useState<PlySnapshot[]>([]);
+  const [savedGames, setSavedGames] = useState<CompletedGameRecord[]>(() => loadCompletedGames());
+  const [reviewOpen, setReviewOpen] = useState(false);
+  const [reviewInitialPly, setReviewInitialPly] = useState<number | null>(null);
+  const gameStartedAtRef = useRef<number>(Date.now());
+  const plySnapshotsRef = useRef<PlySnapshot[]>(plySnapshots);
+  plySnapshotsRef.current = plySnapshots;
 
   // Input / Blitz UX preferences
   const [smartOneTap, setSmartOneTap] = useState<boolean>(true);
@@ -443,6 +460,24 @@ export const App: React.FC = () => {
         timestamp: Date.now(),
       };
       setTelemetry((prev) => [...prev, entry]);
+      const snapshot = createPlySnapshot({
+        ply: plyBefore + 1,
+        moveNumber,
+        side,
+        san: applied.san,
+        uci,
+        fenBefore,
+        fenAfter,
+        evalBeforeCp: activeSug ? activeSug.evalWhiteCp : evaluationRef.current.evalWhiteCp,
+        evalAfterCp: activeSug ? activeSug.postMoveWhiteCp : null,
+        mateBefore: activeSug ? activeSug.evalWhiteMate : evaluationRef.current.evalWhiteMate,
+        mateAfter: activeSug ? activeSug.postMoveWhiteMate : null,
+        pvUci: activeSug?.pvUci ?? (activeSug?.expectedReply ? [activeSug.expectedReply.uci] : []),
+        opponentThreatPv: [],
+        maiaProb: activeSug ? activeSug.maiaProb : null,
+        isCritical: Boolean(activeSug?.isCriticalPosition),
+      });
+      setPlySnapshots((prev) => [...prev, snapshot]);
       return true;
     },
     [clearAutoApplyTimer, recordPlayedMove]
@@ -697,6 +732,18 @@ export const App: React.FC = () => {
       }
 
       if (transition.shouldResetGame) {
+        if (plySnapshotsRef.current.length >= 4) {
+          const archived = saveCompletedGame({
+            id: buildGameRecordId(gameStartedAtRef.current, myColorRef.current),
+            myColor: myColorRef.current,
+            resultLabel: 'Completed Game',
+            startedAt: gameStartedAtRef.current,
+            completedAt: Date.now(),
+            plies: plySnapshotsRef.current,
+          });
+          setSavedGames(archived);
+        }
+        gameStartedAtRef.current = Date.now();
         lastMoveRef.current = null;
         syncedPlyCountRef.current = 0;
         engineRef.current?.resetGame();
@@ -712,6 +759,7 @@ export const App: React.FC = () => {
         setFenHistory([transition.nextFen]);
         setLastMove(null);
         setTelemetry([]);
+        setPlySnapshots([]);
         setLogStart(0);
         setEvalWhiteCp(15);
         setEvalWhiteMate(null);
@@ -723,6 +771,7 @@ export const App: React.FC = () => {
         // Record each smoothly diffed move from PC into telemetry (uses recovered baseFen if turn self-healed)
         const stepChess = new Chess(sanitizeFenForMaia(transition.baseFenBeforeMove ?? previousFen));
         const newEntries: TelemetryEntry[] = [];
+        const newSnapshots: PlySnapshot[] = [];
         const newFens: string[] = [];
         const basePlyBeforeMoves = Math.max(
           0,
@@ -774,6 +823,28 @@ export const App: React.FC = () => {
             reason: followedSug ? followedSug.reason : null,
             timestamp: Date.now(),
           });
+
+          newSnapshots.push(
+            createPlySnapshot({
+              ply: plyBefore + 1,
+              moveNumber: Math.floor(plyBefore / 2) + 1,
+              side,
+              san: mv.san,
+              uci: mv.uci,
+              fenBefore,
+              fenAfter,
+              evalBeforeCp: followedSug ? followedSug.evalWhiteCp : null,
+              evalAfterCp: followedSug ? followedSug.postMoveWhiteCp : null,
+              mateBefore: followedSug ? followedSug.evalWhiteMate : null,
+              mateAfter: followedSug ? followedSug.postMoveWhiteMate : null,
+              pvUci:
+                followedSug?.pvUci ??
+                (followedSug?.expectedReply ? [followedSug.expectedReply.uci] : []),
+              opponentThreatPv: [],
+              maiaProb: followedSug ? followedSug.maiaProb : null,
+              isCritical: Boolean(followedSug?.isCriticalPosition),
+            })
+          );
         }
 
         const finalMove = transition.appliedMoves[transition.appliedMoves.length - 1];
@@ -782,6 +853,7 @@ export const App: React.FC = () => {
         lastMoveRef.current = { from: finalMove.from, to: finalMove.to };
         setLastMove(lastMoveRef.current);
         setTelemetry((prev) => [...prev, ...newEntries]);
+        setPlySnapshots((prev) => [...prev, ...newSnapshots]);
 
         if (transition.userDeviated) {
           setDeviationBanner(
@@ -831,12 +903,28 @@ export const App: React.FC = () => {
     };
   }, [handleRelayBoardMessage, clearAutoApplyTimer]);
 
+  // Auto-save completed game record whenever a game reaches checkmate or draw
+  useEffect(() => {
+    if (!gameOverLabel || plySnapshots.length === 0) return;
+    const updated = saveCompletedGame({
+      id: buildGameRecordId(gameStartedAtRef.current, myColor),
+      myColor,
+      resultLabel: gameOverLabel,
+      startedAt: gameStartedAtRef.current,
+      completedAt: Date.now(),
+      plies: plySnapshots,
+    });
+    setSavedGames(updated);
+  }, [gameOverLabel, myColor, plySnapshots]);
+
   // 3. Recompute suggestion (on my turn) OR opponent threat arrow (on opponent's turn)
   useEffect(() => {
     clearAutoApplyTimer();
-    if (editMode || waitingForBoard || gameOverLabel) {
+    if (editMode || reviewOpen || waitingForBoard || gameOverLabel) {
       searchSeqRef.current++;
-      engineRef.current?.cancelActiveSearch();
+      if (!reviewOpen) {
+        engineRef.current?.cancelActiveSearch();
+      }
       setSuggestion(null);
       setOpponentThreat(null);
       setThinking(false);
@@ -887,6 +975,7 @@ export const App: React.FC = () => {
     config,
     myColor,
     editMode,
+    reviewOpen,
     waitingForBoard,
     gameOverLabel,
     showOpponentArrow,
@@ -1292,6 +1381,7 @@ export const App: React.FC = () => {
     setEvalWhiteCp(previous?.postMoveWhiteCp ?? previous?.evalWhiteCp ?? 0);
     setEvalWhiteMate(previous?.postMoveWhiteMate ?? null);
     setTelemetry(entries);
+    setPlySnapshots((prev) => prev.slice(0, entries.length));
     setLogStart(start => Math.min(start, entries.length));
   };
 
@@ -1301,6 +1391,18 @@ export const App: React.FC = () => {
   };
 
   const handleNewGame = () => {
+    if (plySnapshotsRef.current.length >= 4) {
+      const archived = saveCompletedGame({
+        id: buildGameRecordId(gameStartedAtRef.current, myColorRef.current),
+        myColor: myColorRef.current,
+        resultLabel: gameOverLabel ?? 'Completed Game',
+        startedAt: gameStartedAtRef.current,
+        completedAt: Date.now(),
+        plies: plySnapshotsRef.current,
+      });
+      setSavedGames(archived);
+    }
+    gameStartedAtRef.current = Date.now();
     clearAutoApplyTimer();
     searchSeqRef.current++;
     lastDispatchedAutoMoveKeyRef.current = '';
@@ -1334,6 +1436,7 @@ export const App: React.FC = () => {
     setEvalWhiteCp(15);
     setEvalWhiteMate(null);
     setTelemetry([]);
+    setPlySnapshots([]);
     setLogStart(0);
     setDeviationBanner(null);
   };
@@ -1680,6 +1783,25 @@ export const App: React.FC = () => {
             ) : <span>Normal</span>}
           </button>
 
+          {!desktopFloatMode && (
+            <button
+              type="button"
+              className={`top-chip top-chip--review ${
+                gameOverLabel && plySnapshots.length > 0 ? 'is-ready' : ''
+              }`}
+              onClick={() => {
+                setReviewInitialPly(null);
+                setReviewOpen(true);
+              }}
+              disabled={plySnapshots.length === 0 && savedGames.length === 0}
+              title="Open Post-Game Move Explainer & Follow-Up Analyzer"
+              aria-label="Analyze Game"
+            >
+              <Sparkles size={14} />
+              <span>Analyze</span>
+            </button>
+          )}
+
           {update.state.info?.hasUpdate && update.state.bannerDismissed && (
             <button
               type="button"
@@ -1785,6 +1907,26 @@ export const App: React.FC = () => {
       <main className="main-workspace">
         {/* LEFT / CENTER: EVAL BAR + LARGE INTERACTIVE CHESSBOARD */}
         <section className="board-stage" aria-label="Interactive Chessboard">
+          {gameOverLabel && plySnapshots.length > 0 && (
+            <div className="review-gameover-banner" role="status" aria-live="polite">
+              <div className="review-gameover-banner__left">
+                <Sparkles size={15} className="text-emerald" />
+                <span>
+                  <strong>{gameOverLabel}</strong> · Explain every move &amp; follow-up plan
+                </span>
+              </div>
+              <button
+                type="button"
+                className="review-gameover-banner__cta"
+                onClick={() => {
+                  setReviewInitialPly(null);
+                  setReviewOpen(true);
+                }}
+              >
+                Review &amp; Explain Game
+              </button>
+            </div>
+          )}
           {lossActive && (
             <div className="close-loss-banner" data-outcome={outcome} role="status" aria-live="polite">
               <div className="close-loss-banner__left">
@@ -1837,7 +1979,18 @@ export const App: React.FC = () => {
 
         {/* RIGHT (DESKTOP) / BOTTOM DOCK (MOBILE): 4 THUMB-FRIENDLY CONTROLS */}
         <section className="control-dock" aria-label="Blitz Controls">
-          <MoveHistory moves={currentMoves} />
+          <MoveHistory
+            moves={currentMoves}
+            onSelectPly={
+              plySnapshots.length > 0
+                ? (idx) => {
+                    const offset = Math.max(0, plySnapshots.length - currentMoves.length);
+                    setReviewInitialPly(offset + idx);
+                    setReviewOpen(true);
+                  }
+                : undefined
+            }
+          />
           {/* 1. Large Suggestion Pill wrapped with subtle circular Human Pace Ring */}
           <SuggestionPill
             suggestion={suggestion}
@@ -2100,6 +2253,32 @@ export const App: React.FC = () => {
         onRotateBoard={handleFlipBoard}
         telemetry={telemetry.slice(logStart)}
         onClearTelemetry={() => setLogStart(telemetry.length)}
+      />
+
+      {/* Interactive Post-Game Move Explainer & Follow-Up Analyzer Drawer */}
+      <GameReviewDrawer
+        open={reviewOpen}
+        onClose={() => setReviewOpen(false)}
+        currentGame={
+          plySnapshots.length > 0
+            ? {
+                id: buildGameRecordId(gameStartedAtRef.current, myColor),
+                myColor,
+                resultLabel: gameOverLabel ?? 'Active Game',
+                startedAt: gameStartedAtRef.current,
+                completedAt: Date.now(),
+                plies: plySnapshots,
+              }
+            : null
+        }
+        savedGames={savedGames}
+        onSavedGamesUpdate={setSavedGames}
+        onUpdateCurrentGamePlies={setPlySnapshots}
+        initialPlyIndex={reviewInitialPly}
+        orientation={boardOrientation}
+        boardTheme={boardTheme}
+        fast={fast}
+        engineController={engineRef.current}
       />
 
       {/* Camera QR Scanner Modal */}
