@@ -566,14 +566,51 @@ async fn download_verified_asset(
 }
 
 #[cfg(target_os = "windows")]
+fn windows_powershell_exe() -> PathBuf {
+    let sys_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let full = sys_root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    if full.is_file() {
+        full
+    } else {
+        PathBuf::from("powershell.exe")
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_hidden_powershell_file(script_path: &Path) -> Result<std::process::Child, String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    // IMPORTANT: NEVER combine DETACHED_PROCESS with CREATE_NO_WINDOW!
+    // Win32 treats them as mutually exclusive for console apps like powershell.exe,
+    // causing powershell.exe to exit immediately with code 0 without running the script.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    std::process::Command::new(windows_powershell_exe())
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+        ])
+        .arg(script_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("Could not launch silent update helper: {e}"))
+}
+
+#[cfg(target_os = "windows")]
 fn launch_windows_installer(
     installer_path: &Path,
     silent_install: bool,
 ) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
-
     let is_nsis = installer_path
         .file_name()
         .and_then(|s| s.to_str())
@@ -586,31 +623,62 @@ fn launch_windows_installer(
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
         let installer_str = installer_path.to_string_lossy().into_owned();
+        let parent_dir = installer_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(std::env::temp_dir);
+        let script_path = parent_dir.join("apply-update.ps1");
+        let log_path = parent_dir.join("update.log");
+        let parent_pid = std::process::id();
         let escape_ps = |s: &str| s.replace('\'', "''");
+
         let ps_script = format!(
-            "Start-Sleep -Seconds 2; \
-             $p = Start-Process -FilePath '{}' -ArgumentList '/S' -Wait -PassThru; \
-             $exe = '{}'; \
-             if (-not (Test-Path $exe)) {{ $exe = Join-Path $env:LOCALAPPDATA 'RyanEngine\\ryanengine.exe' }}; \
-             if (Test-Path $exe) {{ Start-Process -FilePath $exe }}; \
-             Remove-Item -Force -ErrorAction SilentlyContinue '{}'",
-            escape_ps(&installer_str),
-            escape_ps(&current_exe),
-            escape_ps(&installer_str),
+            "$ErrorActionPreference = 'Continue'\r\n\
+             $log = '{log}'\r\n\
+             $parentPid = {pid}\r\n\
+             $installer = '{installer}'\r\n\
+             $exe = '{exe}'\r\n\
+             function Write-Log([string]$m) {{ \"[$(Get-Date -Format o)] $m\" | Out-File -FilePath $log -Append -Encoding utf8 }}\r\n\
+             Remove-Item -Force -ErrorAction SilentlyContinue $log\r\n\
+             Write-Log \"Starting RyanEngine update helper (parentPid=$parentPid)\"\r\n\
+             $deadline = (Get-Date).AddSeconds(15)\r\n\
+             while ((Get-Date) -lt $deadline) {{\r\n\
+               if (-not (Get-Process -Id $parentPid -ErrorAction SilentlyContinue)) {{ break }}\r\n\
+               Start-Sleep -Milliseconds 250\r\n\
+             }}\r\n\
+             if (Get-Process -Id $parentPid -ErrorAction SilentlyContinue) {{\r\n\
+               Write-Log \"Parent still alive after 15s; forcing exit\"\r\n\
+               Stop-Process -Id $parentPid -Force -ErrorAction SilentlyContinue\r\n\
+               Start-Sleep -Milliseconds 500\r\n\
+             }}\r\n\
+             Start-Sleep -Milliseconds 700\r\n\
+             Write-Log \"Running NSIS silent installer: $installer\"\r\n\
+             $p = Start-Process -FilePath $installer -ArgumentList '/S' -Wait -PassThru\r\n\
+             Write-Log \"NSIS exit code: $($p.ExitCode)\"\r\n\
+             if ($p.ExitCode -ne 0) {{\r\n\
+               Write-Log \"Silent install returned non-zero; opening interactive installer\"\r\n\
+               Start-Process -FilePath $installer\r\n\
+               exit $p.ExitCode\r\n\
+             }}\r\n\
+             Start-Sleep -Milliseconds 500\r\n\
+             if (-not (Test-Path $exe)) {{ $exe = Join-Path $env:LOCALAPPDATA 'RyanEngine\\ryanengine.exe' }}\r\n\
+             if (Test-Path $exe) {{\r\n\
+               Write-Log \"Relaunching RyanEngine: $exe\"\r\n\
+               Start-Process -FilePath $exe\r\n\
+             }} else {{\r\n\
+               Write-Log \"Installed executable not found at $exe\"\r\n\
+             }}\r\n\
+             Remove-Item -Force -ErrorAction SilentlyContinue $installer\r\n\
+             Remove-Item -Force -ErrorAction SilentlyContinue $MyInvocation.MyCommand.Path\r\n",
+            log = escape_ps(&log_path.to_string_lossy()),
+            pid = parent_pid,
+            installer = escape_ps(&installer_str),
+            exe = escape_ps(&current_exe),
         );
 
-        std::process::Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                &ps_script,
-            ])
-            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
-            .spawn()
-            .map_err(|e| format!("Could not launch silent update helper: {e}"))?;
+        std::fs::write(&script_path, ps_script)
+            .map_err(|e| format!("Could not write Windows update helper script: {e}"))?;
+        let _child = spawn_hidden_powershell_file(&script_path)?;
     } else {
         std::process::Command::new(installer_path)
             .spawn()
@@ -876,5 +944,28 @@ mod tests {
         assert!(sanitize_asset_name("RyanEngine.exe", true).is_err());
         assert!(sanitize_asset_name("RyanEngine_1.4.5_x64-setup.exe", false).is_ok());
         assert!(sanitize_asset_name("RyanEngine-1.4.5-arm64.apk", true).is_ok());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn hidden_powershell_helper_actually_executes_script() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("probe.ps1");
+        let marker = dir.path().join("marker.txt");
+        let marker_escaped = marker.to_string_lossy().replace('\'', "''");
+        std::fs::write(
+            &script,
+            format!("'HELPER_OK' | Out-File -FilePath '{marker_escaped}' -Encoding ascii\r\n"),
+        )
+        .unwrap();
+
+        let mut child = spawn_hidden_powershell_file(&script).unwrap();
+        let status = child.wait().unwrap();
+        assert!(status.success(), "helper exited with {status:?}");
+        let content = std::fs::read_to_string(&marker).unwrap_or_default();
+        assert!(
+            content.contains("HELPER_OK"),
+            "hidden powershell helper did not execute script body (got: {content:?})"
+        );
     }
 }
