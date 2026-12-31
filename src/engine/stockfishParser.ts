@@ -100,7 +100,10 @@ export function parseBestMoveLine(line: string): string | null {
 
 interface ActiveSearchJob {
   searchId: number;
-  /** Keyed by UCI move so MultiPV depth shifts never drop or duplicate evaluated candidates */
+  requestedMultiPv: number;
+  /** Keyed by depth -> UCI move so stale shallow-depth lines that fell out of MultiPV are pruned */
+  byDepth: Map<number, Map<string, UciCandidateLine>>;
+  /** Fallback union keyed by UCI move */
   byUci: Map<string, UciCandidateLine>;
   bestDepth: number;
   startedAt: number;
@@ -251,6 +254,7 @@ export class StockfishUciController implements IUciEngine {
 
     return new Promise<UciAnalysisResult>((resolve, reject) => {
       const startedAt = Date.now();
+      const byDepth = new Map<number, Map<string, UciCandidateLine>>();
       const byUci = new Map<string, UciCandidateLine>();
 
       const safetyTimeout = setTimeout(() => {
@@ -281,6 +285,8 @@ export class StockfishUciController implements IUciEngine {
 
       this.activeJob = {
         searchId,
+        requestedMultiPv: multiPv,
+        byDepth,
         byUci,
         bestDepth: 0,
         startedAt,
@@ -342,7 +348,65 @@ export class StockfishUciController implements IUciEngine {
       job.cleanup();
 
       const bestMove = parseBestMoveLine(line);
-      const sorted = Array.from(job.byUci.values()).sort((a, b) => {
+
+      // Select lines from the deepest completed MultiPV depth and overlay any exact
+      // deeper lines, strictly discarding stale shallow-depth moves that were later
+      // refuted and dropped out of Stockfish's MultiPV (e.g., depth-1 hallucinations).
+      const depthsDesc = Array.from(job.byDepth.keys()).sort((a, b) => b - a);
+      let maxExactCount = 0;
+      for (const d of depthsDesc) {
+        let exactCount = 0;
+        for (const cand of job.byDepth.get(d)!.values()) {
+          if (cand.bound === 'exact') exactCount += 1;
+        }
+        if (exactCount > maxExactCount) maxExactCount = exactCount;
+      }
+
+      let finalCandidates: UciCandidateLine[];
+      if (depthsDesc.length > 0 && maxExactCount > 0) {
+        const targetCount = Math.min(job.requestedMultiPv, maxExactCount);
+        let completedDepth = depthsDesc[depthsDesc.length - 1];
+        for (const d of depthsDesc) {
+          let exactCount = 0;
+          for (const cand of job.byDepth.get(d)!.values()) {
+            if (cand.bound === 'exact') exactCount += 1;
+          }
+          if (exactCount >= targetCount) {
+            completedDepth = d;
+            break;
+          }
+        }
+
+        const merged = new Map<string, UciCandidateLine>();
+        // Start with exact lines from the deepest completed MultiPV sweep
+        const completedMap = job.byDepth.get(completedDepth)!;
+        for (const cand of completedMap.values()) {
+          if (cand.bound === 'exact') {
+            merged.set(cand.uci, cand);
+          }
+        }
+        // Overlay fresher exact lines from any partial deeper sweeps (depth > completedDepth)
+        const deeperAsc = depthsDesc.filter((d) => d > completedDepth).sort((a, b) => a - b);
+        for (const d of deeperAsc) {
+          for (const cand of job.byDepth.get(d)!.values()) {
+            if (cand.bound === 'exact') {
+              merged.set(cand.uci, cand);
+            }
+          }
+        }
+        // Ensure UCI's final `bestmove` is always retained if it was emitted at >= completedDepth
+        if (bestMove && !merged.has(bestMove)) {
+          const bmLine = job.byUci.get(bestMove);
+          if (bmLine && bmLine.depth >= completedDepth) {
+            merged.set(bestMove, bmLine);
+          }
+        }
+        finalCandidates = Array.from(merged.values());
+      } else {
+        finalCandidates = Array.from(job.byUci.values());
+      }
+
+      const sorted = finalCandidates.sort((a, b) => {
         if (b.moverCp !== a.moverCp) return b.moverCp - a.moverCp;
         if (b.depth !== a.depth) return b.depth - a.depth;
         return a.multipv - b.multipv;
@@ -370,6 +434,17 @@ export class StockfishUciController implements IUciEngine {
       const existing = this.activeJob.byUci.get(parsed.uci);
       const isExact = parsed.bound === 'exact';
       const existingIsExact = existing?.bound === 'exact';
+
+      // Track per-depth MultiPV snapshot (preferring exact scores over aspiration bounds)
+      let depthMap = this.activeJob.byDepth.get(parsed.depth);
+      if (!depthMap) {
+        depthMap = new Map<string, UciCandidateLine>();
+        this.activeJob.byDepth.set(parsed.depth, depthMap);
+      }
+      const prevAtDepth = depthMap.get(parsed.uci);
+      if (!prevAtDepth || isExact || prevAtDepth.bound !== 'exact') {
+        depthMap.set(parsed.uci, parsed);
+      }
 
       // Prefer exact scores over aspiration-window bounds, and deeper searches over shallower ones
       const shouldReplace =

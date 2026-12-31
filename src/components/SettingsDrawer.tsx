@@ -66,6 +66,7 @@ interface SettingsDrawerProps extends SyncProps {
   latestBlunderGate?: string | null;
   latestCloseLossPhase?: MatchPhase;
   visionLabel: string;
+  smoothnessLabel?: string | null;
   autoResetCloseLoss: boolean;
   onAutoResetCloseLossChange: (v: boolean) => void;
   syncedPlyCount?: number;
@@ -125,6 +126,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
   latestBlunderGate,
   latestCloseLossPhase = 'off',
   visionLabel,
+  smoothnessLabel,
   autoResetCloseLoss,
   onAutoResetCloseLossChange,
   syncedPlyCount,
@@ -972,6 +974,21 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                     <strong>{visionLabel}</strong>
                   </div>
                   <div className="health-row">
+                    <span>Smoothness</span>
+                    <strong
+                      className={
+                        smoothnessLabel &&
+                        (smoothnessLabel.includes('Streak Breaker') ||
+                          smoothnessLabel.includes('No-Unusual-#1') ||
+                          smoothnessLabel.includes('Top-3 Governor'))
+                          ? 'text-amber'
+                          : ''
+                      }
+                    >
+                      {smoothnessLabel ?? 'Top-1 streak 0 · Top-3 — · ACPL — · None'}
+                    </strong>
+                  </div>
+                  <div className="health-row">
                     <span>Blunder Gate</span>
                     <strong
                       className={
@@ -1118,6 +1135,9 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                               </span>
                             )}
                             {entry.mateVision && <span className="telemetry-metrics">{entry.mateVision}</span>}
+                            {entry.smoothnessIntervention && (
+                              <span className="telemetry-source">{entry.smoothnessIntervention}</span>
+                            )}
                             <span className="telemetry-metrics">
                               {entry.maiaProb !== null && entry.reason !== 'sf-human-fallback' && (
                                 <span>Human {Math.round(entry.maiaProb * 100)}%</span>

@@ -1,6 +1,6 @@
 [package]
 name = "ryanengine"
-version = "1.5.4"
+version = "1.5.5"
 description = "RyanEngine — 100% offline cross-platform blitz chess companion"
 authors = ["RyanEngine"]
 edition = "2021"

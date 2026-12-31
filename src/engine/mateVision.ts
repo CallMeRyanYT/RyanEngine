@@ -41,7 +41,11 @@ export function chooseMateDefense(
     return (n > horizon || (n === 3 && !findable3) || (n === 2 && missedTwo))
       && p(l) > 0 && safe(moves.get(l.uci)!);
   });
-  const natural = priority.find(l => l.moverCp >= usable[0].moverCp - 200) ?? usable[0];
+  const acceptable = (l: UciCandidateLine) =>
+    l.moverCp >= usable[0].moverCp - 200 ||
+    (usable[0].moverCp >= 300 && l.moverCp >= 140) ||
+    (p(usable[0]) < 0.08 && l.moverCp >= usable[0].moverCp - 245 && l.moverCp >= -120);
+  const natural = priority.find(acceptable) ?? usable[0];
   if (overlooked.length) {
     const score = (line: UciCandidateLine) => p(line) * Math.exp(perceivedDanger(danger(line)) / 240);
     const missed = overlooked.sort((a,b) => score(b) - score(a))[0];
@@ -55,6 +59,6 @@ export function chooseMateDefense(
     return { status: `${prefix} | Ignored deep M-${nearest}` };
   }
   const min = nearest === 2 ? 0.08 : nearest === 3 ? 0.10 : 0;
-  const line = priority.find(l => p(l) >= min && l.moverCp >= usable[0].moverCp - 200) ?? natural;
+  const line = priority.find(l => p(l) >= min && acceptable(l)) ?? natural;
   return { line, status: `${prefix} | Human block M-${nearest} (Maia ${Math.round(p(line) * 100)}%)` };
 }

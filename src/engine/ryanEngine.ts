@@ -51,6 +51,11 @@ function createInitialGameState(): GameImperfectionState {
     movesSinceLastMistake: 5,
     consecutiveTop1Streak: 0,
     consecutiveTop3Streak: 0,
+    consecutiveZeroCpl: 0,
+    scoredPlies: 0,
+    top3Hits: 0,
+    cumulativeCpl: 0,
+    governorActive: false,
     safeBlundersMade: 0,
     movesSinceLastBlunder: 8,
     armedBlunder: false,
@@ -128,7 +133,8 @@ export class RyanEngineController {
       if (entry.source !== "engine" || !entry.reason || entry.reason === "book") continue;
       this.recordSelectionIntoGameState(
         entry.cpl ?? 0, Boolean(entry.isCriticalPosition), Boolean(entry.matchedSfTop1),
-        Boolean(entry.matchedSfTop3), Boolean(entry.isSafeBlunder), entry.reason
+        Boolean(entry.matchedSfTop3), Boolean(entry.isSafeBlunder), entry.reason,
+        false, 1, Boolean(entry.isObviousRecapture)
       );
     }
     // A fresh batch can start mid-game, so lifetime telemetry totals alone cannot restore it.
@@ -175,11 +181,12 @@ export class RyanEngineController {
       | 'matchedSfTop1'
       | 'matchedSfTop3'
       | 'isSafeBlunder'
+      | 'isObviousRecapture'
       | 'reason'
       | 'evalMoverCp'
       | 'postMoveWhiteCp'
       | 'fen'
-    >,
+    > & { critGapCp?: number },
     budget: SafeBlunderBudget = 1
   ): void {
     if (sug.reason === 'book') return;
@@ -195,7 +202,9 @@ export class RyanEngineController {
       sug.isSafeBlunder,
       sug.reason,
       isCloseLossSlip,
-      budget
+      budget,
+      Boolean(sug.isObviousRecapture),
+      Math.abs(sug.evalMoverCp) <= 10 && (sug.critGapCp ?? 0) <= 6
     );
   }
 
@@ -209,6 +218,7 @@ export class RyanEngineController {
     this.gameState.movesSinceCloseLossSlip = (this.gameState.movesSinceCloseLossSlip ?? 4) + 1;
     this.gameState.consecutiveTop1Streak = 0;
     this.gameState.consecutiveTop3Streak = 0;
+    this.gameState.consecutiveZeroCpl = 0;
   }
 
   private recordSelectionIntoGameState(
@@ -219,7 +229,9 @@ export class RyanEngineController {
     isSafeBlunder: boolean,
     reason: SelectionReason,
     isCloseLossSlip = false,
-    budget: SafeBlunderBudget = 1
+    budget: SafeBlunderBudget = 1,
+    isObviousRecapture = false,
+    isFlatZeroDraw = false
   ): void {
     this.gameState.engineMovesPlayed += 1;
     this.gameState.totalCpl += cpl;
@@ -255,11 +267,40 @@ export class RyanEngineController {
       }
     }
 
+    const isExcludedFromSmoothness =
+      reason === 'book' || reason === 'forced' || isObviousRecapture;
     const isForcedChoice =
-      reason === 'forced' ||
+      isExcludedFromSmoothness ||
       reason === 'punisher-mate' ||
       reason === 'punisher-blunder' ||
       reason === 'blunder-guard-fallback';
+
+    if (!isExcludedFromSmoothness) {
+      const nextScored = (this.gameState.scoredPlies ?? 0) + 1;
+      const nextTop3Hits = (this.gameState.top3Hits ?? 0) + (matchedSfTop3 ? 1 : 0);
+      const nextCumCpl = (this.gameState.cumulativeCpl ?? 0) + cpl;
+      this.gameState.scoredPlies = nextScored;
+      this.gameState.top3Hits = nextTop3Hits;
+      this.gameState.cumulativeCpl = nextCumCpl;
+
+      if (nextScored >= 5) {
+        const rate = nextTop3Hits / nextScored;
+        const avg = nextCumCpl / nextScored;
+        if (rate > 0.66 || avg < 35) {
+          this.gameState.governorActive = true;
+        } else if (this.gameState.governorActive && rate <= 0.62 && avg >= 40) {
+          this.gameState.governorActive = false;
+        }
+      }
+
+      if (cpl <= 10) {
+        if (!isForcedChoice && !isFlatZeroDraw) {
+          this.gameState.consecutiveZeroCpl = (this.gameState.consecutiveZeroCpl ?? 0) + 1;
+        }
+      } else {
+        this.gameState.consecutiveZeroCpl = 0;
+      }
+    }
 
     if (matchedSfTop1) {
       this.gameState.sfTop1Matches += 1;
@@ -380,6 +421,8 @@ export class RyanEngineController {
               : 'Off (enable in Settings)',
             closeLossPhase:
               outcome !== 'normal' ? 'opening' : 'off',
+            smoothnessIntervention: null,
+            isObviousRecapture: false,
             isCriticalPosition: false,
             matchedSfTop1: true,
             matchedSfTop3: true,
@@ -449,9 +492,11 @@ export class RyanEngineController {
         }
       }
 
-      // --- STAGE 2B: Safe Blunder / Close Loss Candidate Discovery (`searchmoves` on Maia top-6) ---
-      // Because MultiPV 8 often contains only good moves, score missing Maia-2 top-6 human
-      // candidates via Stockfish `searchmoves` when Safe Blunder OR Close Loss Mode is active.
+      // --- STAGE 2B: Candidate Discovery (`searchmoves` on Maia top-6) ---
+      // Score missing Maia-2 top-6 human candidates via Stockfish `searchmoves` when:
+      // 1. Safe Blunder or Close Loss Mode is active, OR
+      // 2. Anti-Spike Streak Breaker, No-Unusual-#1, or Rolling Top-3 Governor needs wider human candidates
+      //    (never runs in Low Time mode so scramble latency stays <= 120ms!).
       let extraBlunderLines: UciCandidateLine[] | undefined;
       const canProbeCloseLoss =
         config.mode === 'human-weighted' &&
@@ -464,18 +509,72 @@ export class RyanEngineController {
         canBlunder && !policy.isFallback && finalUci && finalUci.lines.length > 0 &&
         (armed || (ply >= 20 && this.gameState.movesSinceLastBlunder >= 8));
 
-      if ((canProbeCloseLoss || canProbeSafeBlunder) && finalUci) {
+      const topLineEarly = finalUci?.lines[0] ?? null;
+      const topMoveObjEarly = topLineEarly
+        ? legalMoves.find((m) => m.from + m.to + (m.promotion ?? '') === topLineEarly.uci)
+        : null;
+      const topMaiaProbEarly = topLineEarly
+        ? policy.moves.find((m) => m.uci === topLineEarly.uci)?.probability ?? 0
+        : 1;
+      const scoredPliesNow = this.gameState.scoredPlies ?? 0;
+      const rollingTop3Now = scoredPliesNow > 0 ? (this.gameState.top3Hits ?? 0) / scoredPliesNow : 0;
+      const rollingAcplNow = scoredPliesNow > 0 ? (this.gameState.cumulativeCpl ?? 0) / scoredPliesNow : 50;
+      const governorProbeNeeded =
+        ply > 14 &&
+        scoredPliesNow >= 5 &&
+        (rollingTop3Now > 0.66 ||
+          rollingAcplNow < 35 ||
+          (Boolean(this.gameState.governorActive) && (rollingTop3Now > 0.62 || rollingAcplNow < 40)));
+      const streakProbeNeeded =
+        this.gameState.consecutiveTop1Streak >= 3 || (this.gameState.consecutiveZeroCpl ?? 0) >= 4;
+      const unusualTop1ProbeNeeded = Boolean(
+        topMoveObjEarly &&
+          !topMoveObjEarly.captured &&
+          !topMoveObjEarly.promotion &&
+          !topMoveObjEarly.san.includes('+') &&
+          !topMoveObjEarly.san.includes('#') &&
+          !chess.inCheck() &&
+          topMaiaProbEarly < 0.08
+      );
+      const canProbeSmoothness = Boolean(
+        config.mode === 'human-weighted' &&
+          outcome === 'normal' &&
+          config.imperfectionLevel !== 'off' &&
+          !config.lowTimeMode &&
+          !policy.isFallback &&
+          finalUci &&
+          finalUci.lines.length > 0 &&
+          (governorProbeNeeded || streakProbeNeeded || unusualTop1ProbeNeeded)
+      );
+
+      if ((canProbeCloseLoss || canProbeSafeBlunder || canProbeSmoothness) && finalUci) {
         const topLine = finalUci.lines[0];
-        const meetsPositionFloor = canProbeCloseLoss
-          ? true
-          : config.bracket === 'under-1000'
-          ? topLine.moverCp >= -20
-          : topLine.moverCp >= 50;
+        const meetsPositionFloor =
+          canProbeCloseLoss || canProbeSmoothness
+            ? true
+            : config.bracket === 'under-1000'
+            ? topLine.moverCp >= -20
+            : topLine.moverCp >= 50;
         const isNotTrivialMate = canProbeCloseLoss
           ? true
           : !(topLine.mate !== null && topLine.mate > 0 && topLine.mate <= 3);
-        const minMaiaProbe = canProbeCloseLoss || armed ? 0.025 : 0.04;
-        const maxProbeCount = canProbeCloseLoss || armed ? 10 : 6;
+        const minMaiaProbe =
+          (this.gameState.consecutiveZeroCpl ?? 0) >= 4
+            ? 0.005
+            : canProbeCloseLoss
+            ? 0.015
+            : armed
+            ? 0.025
+            : canProbeSafeBlunder || unusualTop1ProbeNeeded || streakProbeNeeded || governorProbeNeeded
+            ? 0.03
+            : 0.08;
+        const maxProbeCount = canProbeCloseLoss
+          ? 12
+          : armed || unusualTop1ProbeNeeded || streakProbeNeeded
+          ? 10
+          : governorProbeNeeded
+          ? 8
+          : 6;
         if (meetsPositionFloor && isNotTrivialMate) {
           const alreadyScored = new Set(finalUci.lines.map((l) => l.uci));
           const missingMaiaTop6 = policy.moves
@@ -489,7 +588,7 @@ export class RyanEngineController {
           if (missingMaiaTop6.length > 0 && !jobAbort.signal.aborted) {
             try {
               const probeRes = await this.uciEngine.analyze(cleanedFen, {
-                movetimeMs: 110,
+                movetimeMs: canProbeSafeBlunder || canProbeCloseLoss ? 110 : 90,
                 multiPv: missingMaiaTop6.length,
                 searchMoves: missingMaiaTop6,
                 signal: jobAbort.signal,
@@ -647,7 +746,9 @@ export class RyanEngineController {
           selected.isSafeBlunder,
           selected.reason,
           isCloseLossSlip,
-          config.safeBlunderBudget
+          config.safeBlunderBudget,
+          selected.isObviousRecapture,
+          Math.abs(selected.bestMoverCp) <= 10 && selected.critGapCp <= 6
         );
       }
 
@@ -729,6 +830,8 @@ export class RyanEngineController {
         blunderGateStatus: selected.blunderGateStatus,
         closeLossPhase: selected.closeLossPhase,
         mateVision: selected.mateVision,
+        smoothnessIntervention: selected.smoothnessIntervention,
+        isObviousRecapture: selected.isObviousRecapture,
         isCriticalPosition: selected.isCriticalPosition,
         matchedSfTop1: selected.matchedSfTop1,
         matchedSfTop3: selected.matchedSfTop3,

@@ -147,6 +147,19 @@ export const App: React.FC = () => {
     }
   });
   const [lastVision, setLastVision] = useState<string>();
+  const [smoothnessSnapshot, setSmoothnessSnapshot] = useState<{
+    top1Streak: number;
+    scoredPlies: number;
+    top3Hits: number;
+    cumulativeCpl: number;
+    lastIntervention: string | null;
+  }>({
+    top1Streak: 0,
+    scoredPlies: 0,
+    top3Hits: 0,
+    cumulativeCpl: 0,
+    lastIntervention: null,
+  });
   const [suggestion, setSuggestion] = useState<EngineSuggestion | null>(null);
   const [opponentThreat, setOpponentThreat] = useState<SecondaryMoveArrow | null>(null);
   const [thinking, setThinking] = useState(false);
@@ -372,8 +385,20 @@ export const App: React.FC = () => {
       const after = controller.getGameImperfectionState();
       setSafeBlundersMade(after.safeBlundersMade);
       setArmedBlunder(after.armedBlunder);
+      setSmoothnessSnapshot({
+        top1Streak: after.consecutiveTop1Streak,
+        scoredPlies: after.scoredPlies ?? 0,
+        top3Hits: after.top3Hits ?? 0,
+        cumulativeCpl: after.cumulativeCpl ?? 0,
+        lastIntervention: played.smoothnessIntervention ?? null,
+      });
     } else if (myMove) {
       controller.recordExternalMove();
+      const after = controller.getGameImperfectionState();
+      setSmoothnessSnapshot((prev) => ({
+        ...prev,
+        top1Streak: after.consecutiveTop1Streak,
+      }));
     }
     return { safeBlundersMade, armedBlunder };
   }, []);
@@ -450,6 +475,8 @@ export const App: React.FC = () => {
         isSafeBlunder: activeSug ? activeSug.isSafeBlunder : false,
         blunderGateStatus: activeSug ? activeSug.blunderGateStatus : undefined,
         mateVision: activeSug?.mateVision,
+        smoothnessIntervention: activeSug?.smoothnessIntervention ?? null,
+        isObviousRecapture: activeSug?.isObviousRecapture ?? false,
         closeLossPhase: activeSug ? activeSug.closeLossPhase : 'off',
         isCriticalPosition: activeSug ? activeSug.isCriticalPosition : false,
         matchedSfTop1: activeSug ? activeSug.matchedSfTop1 : undefined,
@@ -542,6 +569,13 @@ export const App: React.FC = () => {
         const gs = controller.getGameImperfectionState();
         setSafeBlundersMade(gs.safeBlundersMade);
         setArmedBlunder(gs.armedBlunder);
+        setSmoothnessSnapshot({
+          top1Streak: gs.consecutiveTop1Streak,
+          scoredPlies: gs.scoredPlies ?? 0,
+          top3Hits: gs.top3Hits ?? 0,
+          cumulativeCpl: gs.cumulativeCpl ?? 0,
+          lastIntervention: result.smoothnessIntervention ?? null,
+        });
 
         // Standalone Opponent-Only Tap Mode fallback (NEVER runs during Live PC Sync!)
         if (
@@ -814,6 +848,8 @@ export const App: React.FC = () => {
             isSafeBlunder: followedSug ? followedSug.isSafeBlunder : false,
             blunderGateStatus: followedSug ? followedSug.blunderGateStatus : undefined,
             mateVision: followedSug?.mateVision,
+            smoothnessIntervention: followedSug?.smoothnessIntervention ?? null,
+            isObviousRecapture: followedSug?.isObviousRecapture ?? false,
             closeLossPhase: followedSug ? followedSug.closeLossPhase : 'off',
             isCriticalPosition: followedSug ? followedSug.isCriticalPosition : false,
             matchedSfTop1: followedSug ? followedSug.matchedSfTop1 : undefined,
@@ -1067,6 +1103,18 @@ export const App: React.FC = () => {
   const visionLabel = fullLoss || config.mode !== 'human-weighted' ? 'Inactive'
     : !config.humanMateVision ? 'Off · Full engine defense'
     : lastVision?.startsWith(`Vision: ${horizon}m`) ? lastVision : `Vision: ${horizon}m`;
+  const smoothnessLabel =
+    config.mode !== 'human-weighted'
+      ? 'Inactive'
+      : `Top-1 streak ${smoothnessSnapshot.top1Streak} · Top-3 ${
+          smoothnessSnapshot.scoredPlies > 0
+            ? `${Math.round((smoothnessSnapshot.top3Hits / smoothnessSnapshot.scoredPlies) * 100)}%`
+            : '—'
+        } · ACPL ${
+          smoothnessSnapshot.scoredPlies > 0
+            ? (smoothnessSnapshot.cumulativeCpl / smoothnessSnapshot.scoredPlies).toFixed(0)
+            : '—'
+        } · ${smoothnessSnapshot.lastIntervention ?? 'None'}`;
   const pauseReason = fullLoss ? 'Full Loss' : lossActive ? 'Close Loss' : config.lowTimeMode ? 'Low Time' : '';
   const blunderLabel = confirmRearm ? 'Again?' : batchDone ? 'Done'
     : armedBlunder && pauseReason ? 'Paused' : suggestion?.isSafeBlunder ? 'Ready'
@@ -1363,8 +1411,16 @@ export const App: React.FC = () => {
     });
     setConfirmRearm(false);
     setLatestBlunderGate(null);
-    setSafeBlundersMade(engineRef.current?.getGameImperfectionState().safeBlundersMade ?? 0);
+    const resetGs = engineRef.current?.getGameImperfectionState();
+    setSafeBlundersMade(resetGs?.safeBlundersMade ?? 0);
     setArmedBlunder(engineRef.current?.isArmedBlunder() ?? false);
+    setSmoothnessSnapshot({
+      top1Streak: resetGs?.consecutiveTop1Streak ?? 0,
+      scoredPlies: resetGs?.scoredPlies ?? 0,
+      top3Hits: resetGs?.top3Hits ?? 0,
+      cumulativeCpl: resetGs?.cumulativeCpl ?? 0,
+      lastIntervention: null,
+    });
     const previous = entries.at(-1);
     const restored = history[history.length - 1];
     const move = previous && previous.fenAfter === restored
@@ -2130,6 +2186,7 @@ export const App: React.FC = () => {
         latestBlunderGate={latestBlunderGate}
         latestCloseLossPhase={displayPhase}
         visionLabel={visionLabel}
+        smoothnessLabel={smoothnessLabel}
         autoResetCloseLoss={autoResetCloseLoss}
         onAutoResetCloseLossChange={(enabled) => {
           setAutoResetCloseLoss(enabled);

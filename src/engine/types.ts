@@ -75,6 +75,16 @@ export interface GameImperfectionState {
   movesSinceLastMistake: number;
   consecutiveTop1Streak: number;
   consecutiveTop3Streak?: number;
+  /** Consecutive non-forced, non-book, non-recapture moves with cpl <= 10 */
+  consecutiveZeroCpl?: number;
+  /** Non-book, non-forced, non-recapture scored engine plies for rolling Top-3 & ACPL governor */
+  scoredPlies?: number;
+  /** Top-3 hits within `scoredPlies` */
+  top3Hits?: number;
+  /** Cumulative CPL across `scoredPlies` */
+  cumulativeCpl?: number;
+  /** Hysteresis flag for Rolling Top-3 & CPL Smoothness Governor */
+  governorActive?: boolean;
   safeBlundersMade: number;
   movesSinceLastBlunder: number;
   armedBlunder: boolean;
@@ -253,6 +263,10 @@ export interface EngineSuggestion {
   /** Active Close Loss Mode phase for this suggestion (`off` when inactive) */
   closeLossPhase?: MatchPhase;
   mateVision?: string;
+  /** Smoothness guard intervention label when Streak Breaker, No-Unusual-#1, or Top-3 Governor acted */
+  smoothnessIntervention?: string | null;
+  /** True when the move was an obvious recapture (excluded from streak & rolling governor counters) */
+  isObviousRecapture?: boolean;
   /** True when Stockfish Move #1 was 50-165cp better than Move #2 (non-forced critical position) */
   isCriticalPosition: boolean;
   /** True when the chosen move matched Stockfish's #1 move (cpl === 0) */
@@ -364,6 +378,8 @@ export interface TelemetryEntry {
   blunderGateStatus?: string;
   closeLossPhase?: MatchPhase;
   mateVision?: string;
+  smoothnessIntervention?: string | null;
+  isObviousRecapture?: boolean;
   isCriticalPosition?: boolean;
   matchedSfTop1?: boolean;
   matchedSfTop3?: boolean;
