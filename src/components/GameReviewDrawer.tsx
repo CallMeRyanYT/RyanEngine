@@ -494,11 +494,14 @@ export const GameReviewDrawer: React.FC<GameReviewDrawerProps> = ({
                 <div className="explain-card">
                   <div className="explain-card__head">
                     <div className="explain-card__move">
-                      <span className={`move-side-dot is-${activePly.side}`} />
+                      <span className={`move-side-dot is-${activePly.side}`} aria-hidden="true" />
                       <strong>
                         {activePly.moveNumber}
                         {activePly.side === 'w' ? '.' : '...'} {activePly.san}
                       </strong>
+                      <span className={`side-label-pill is-${activePly.side}`}>
+                        {activePly.side === 'w' ? 'White' : 'Black'}
+                      </span>
                       {keyMoveSet.has(selectedIdx) && (
                         <span className="key-move-badge">
                           <Star size={11} /> Key Move
@@ -582,12 +585,13 @@ export const GameReviewDrawer: React.FC<GameReviewDrawerProps> = ({
                             <button
                               key={`${step.uci}-${idx}`}
                               type="button"
-                              className={`followup-pill ${
+                              className={`followup-pill is-side-${step.side} ${
                                 followUpStep === idx + 1 ? 'is-active' : ''
                               }`}
                               onClick={() => setFollowUpStep(idx + 1)}
                             >
-                              {step.side === 'b' ? `...${step.san}` : step.san}
+                              <i className={`move-side-dot is-${step.side}`} aria-hidden="true" />
+                              <span>{step.side === 'b' ? `...${step.san}` : step.san}</span>
                             </button>
                           ))}
                         </div>
@@ -603,6 +607,19 @@ export const GameReviewDrawer: React.FC<GameReviewDrawerProps> = ({
                   <span>Game Moves</span>
                   <span className="review-moves-hint">
                     Click any move or use ← / → keys
+                  </span>
+                </div>
+                <div className="review-moves-colhead" aria-hidden="true">
+                  <span className="review-move-num">#</span>
+                  <span className="move-col-side is-side-w">
+                    <i className="move-side-dot is-w" />
+                    <span>White</span>
+                    {activeGame?.record.myColor === 'w' && <em className="move-you-tag">You</em>}
+                  </span>
+                  <span className="move-col-side is-side-b">
+                    <i className="move-side-dot is-b" />
+                    <span>Black</span>
+                    {activeGame?.record.myColor === 'b' && <em className="move-you-tag">You</em>}
                   </span>
                 </div>
                 <div className="review-moves-grid">
@@ -621,12 +638,18 @@ export const GameReviewDrawer: React.FC<GameReviewDrawerProps> = ({
                             key={side}
                             ref={isActive ? activeListItemRef : undefined}
                             type="button"
-                            className={`review-move-btn ${isActive ? 'is-active' : ''} ${
+                            className={`review-move-btn is-side-${side} ${isActive ? 'is-active' : ''} ${
                               isKey ? 'is-key' : ''
                             }`}
                             onClick={() => setSelectedIdx(cell.index)}
+                            title={`${side === 'w' ? 'White' : 'Black'} move ${row.number}${
+                              side === 'w' ? '.' : '...'
+                            } ${cell.ply.san}`}
                           >
-                            <span>{cell.ply.san}</span>
+                            <span className="review-move-btn__san">
+                              <i className={`move-side-dot is-${side}`} aria-hidden="true" />
+                              <span>{cell.ply.san}</span>
+                            </span>
                             {isKey && (
                               <Star
                                 size={11}

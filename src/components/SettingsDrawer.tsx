@@ -1091,8 +1091,11 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                         >
                           <div className="telemetry-row__top">
                             <span className="telemetry-move">
-                              {entry.moveNumber}
-                              {entry.side === 'w' ? '.' : '...'} {entry.san}
+                              <i className={`move-side-dot is-${entry.side}`} aria-hidden="true" />
+                              <span>
+                                {entry.moveNumber}
+                                {entry.side === 'w' ? '.' : '...'} {entry.san}
+                              </span>
                             </span>
                             <span className="telemetry-source">{entry.source}</span>
                             {isSafeBlunder && (

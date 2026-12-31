@@ -30,9 +30,11 @@ export function PlayerRow({ side, mine, active, winner, inCheck, lastMove }: Sid
 
 export function MoveHistory({
   moves,
+  myColor,
   onSelectPly,
 }: {
   moves: TelemetryEntry[];
+  myColor?: Color;
   onSelectPly?: (plyIndex: number) => void;
 }) {
   const scroller = useRef<HTMLDivElement>(null);
@@ -62,34 +64,57 @@ export function MoveHistory({
   return (
     <section className="move-history" aria-label="Move history">
       <h2><History size={16} /><span>Move history</span></h2>
-      <div className="move-scroll" ref={scroller}>
-        {rows.length === 0 && <span className="empty-history">No moves yet</span>}
-        {rows.map(row => (
-          <div className="move-pair" key={(row.w ?? row.b)!.entry.id}>
-            <span>{row.number}.</span>
-            {(['w', 'b'] as const).map(side => {
-              const cell = row[side];
-              if (!cell) {
-                return <strong key={side}>{side === 'w' ? '…' : ''}</strong>;
-              }
-              return onSelectPly ? (
-                <button
-                  key={side}
-                  type="button"
-                  className={`history-move-btn ${cell.entry === latest ? 'latest' : ''}`}
-                  onClick={() => onSelectPly(cell.index)}
-                  title="Review and explain this move"
-                >
-                  {cell.entry.san}
-                </button>
-              ) : (
-                <strong key={side} className={cell.entry === latest ? 'latest' : ''}>
-                  {cell.entry.san}
-                </strong>
-              );
-            })}
-          </div>
-        ))}
+      <div className="move-history-box">
+        <div className="move-col-header" aria-hidden="true">
+          <span className="move-col-num">#</span>
+          <span className="move-col-side is-side-w">
+            <i className="move-side-dot is-w" />
+            <span>White</span>
+            {myColor === 'w' && <em className="move-you-tag">You</em>}
+          </span>
+          <span className="move-col-side is-side-b">
+            <i className="move-side-dot is-b" />
+            <span>Black</span>
+            {myColor === 'b' && <em className="move-you-tag">You</em>}
+          </span>
+        </div>
+        <div className="move-scroll" ref={scroller}>
+          {rows.length === 0 && <span className="empty-history">No moves yet</span>}
+          {rows.map(row => (
+            <div className="move-pair" key={(row.w ?? row.b)!.entry.id}>
+              <span className="move-num">{row.number}.</span>
+              {(['w', 'b'] as const).map(side => {
+                const cell = row[side];
+                if (!cell) {
+                  return <strong key={side} className="move-empty">{side === 'w' ? '…' : ''}</strong>;
+                }
+                const sideClass = side === 'w' ? 'is-side-w' : 'is-side-b';
+                const sideName = side === 'w' ? 'White' : 'Black';
+                const isLatest = cell.entry === latest;
+                return onSelectPly ? (
+                  <button
+                    key={side}
+                    type="button"
+                    className={`history-move-btn ${sideClass} ${isLatest ? 'latest' : ''}`}
+                    onClick={() => onSelectPly(cell.index)}
+                    title={`${sideName} move ${row.number}${side === 'w' ? '.' : '...'} ${cell.entry.san} — click to review`}
+                  >
+                    <i className={`move-side-dot is-${side}`} aria-hidden="true" />
+                    <span>{cell.entry.san}</span>
+                  </button>
+                ) : (
+                  <strong
+                    key={side}
+                    className={`history-move-chip ${sideClass} ${isLatest ? 'latest' : ''}`}
+                  >
+                    <i className={`move-side-dot is-${side}`} aria-hidden="true" />
+                    <span>{cell.entry.san}</span>
+                  </strong>
+                );
+              })}
+            </div>
+          ))}
+        </div>
       </div>
     </section>
   );

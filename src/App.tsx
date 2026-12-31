@@ -1981,6 +1981,7 @@ export const App: React.FC = () => {
         <section className="control-dock" aria-label="Blitz Controls">
           <MoveHistory
             moves={currentMoves}
+            myColor={myColor}
             onSelectPly={
               plySnapshots.length > 0
                 ? (idx) => {
