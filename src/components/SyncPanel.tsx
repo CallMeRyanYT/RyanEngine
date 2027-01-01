@@ -339,7 +339,7 @@ export function SyncPanel(props: SyncProps) {
 
           <p className="field-hint mt-8">
             Runs an embedded WebSocket relay directly on this device (<code>ws://127.0.0.1:8765</code>
-            ). Load the RyanEngine extension in <strong>Firefox for Android</strong>,{' '}
+            ). Load the Aurora Link extension in <strong>Firefox for Android</strong>,{' '}
             <strong>Kiwi</strong>, or <strong>Mises Browser</strong> for zero-PC mobile auto-sync.
           </p>
 

@@ -137,18 +137,20 @@ The Android Gradle project is tracked in `src-tauri/gen/android` with its native
 ./scripts/build-android.ps1
 ```
 
-The script builds universal and arm64 APKs, verifies their package, version, ABIs and certificate with Android Build Tools 36.0.0, and copies verified builds to `src-tauri/target/release-v<version>/`. All release flavors require the original PKCS12 key (`ryanengine` alias). Set `RYANENGINE_KEYSTORE` or use `~/.android/ryanengine-release.p12`. Provide `RYANENGINE_STORE_PASSWORD` through the build environment or a Windows user-protected PowerShell SecureString in `<keystore>.dpapi`. Never commit either file. Gradle rejects a missing key, a different signing certificate or a stale Tauri version.
+The script builds universal and arm64 APKs for Android 9+ and a separate universal APK for Android 7–8, verifies their package, version, ABIs and certificate with Android Build Tools 36.0.0, and copies verified builds to `src-tauri/target/release-v<version>/`. All release flavors require the original PKCS12 key (`ryanengine` alias). Set `RYANENGINE_KEYSTORE` or use `~/.android/ryanengine-release.p12`. Provide `RYANENGINE_STORE_PASSWORD` through the build environment or a Windows user-protected PowerShell SecureString in `<keystore>.dpapi`. Never commit either file. Gradle rejects a missing key, a different signing certificate or a stale Tauri version.
 
-Keep the package `com.ryanengine.app` and bump Tauri, Cargo and npm versions together. The code is `major × 1000000 + minor × 1000 + patch`, with minor and patch each below 1000. For example, 1.5.6 is 1005006. Existing installations signed by a different key cannot receive an in-place update from this release key.
+Keep the package `com.ryanengine.app` and bump Tauri, Cargo and npm versions together. The code is `major × 1000000 + minor × 1000 + patch`, with minor and patch each below 1000. For example, 1.5.6 is 1005006. Both published v1.5.5 APKs used a different signing certificate. For Android 9+, the release script includes Android v3 proof of rotation from that exact certificate to the persistent RyanEngine key. The public certificate history in `src-tauri/gen/android/ryanengine.lineage` allows installed data migration only. It contains no private keys. Publish the verified outputs from `release-v<version>`, since intermediate Gradle APKs lack the migration proof.
+
+Android 7–8 cannot rotate signing keys. The `android7-8.apk` supports clean installs and updates from the original release key. On those versions, back up any data before removing a v1.5.5 install signed with the old debug certificate. Uninstalling removes local app data.
 
 ---
 
-## 6. Connect the extension for read-only PC Sync
+## 6. Connect Aurora Link for read-only PC Sync
 
 Use **? → Connect extension** in the Windows app for the same walkthrough. Only use engine assistance where permitted, such as practice and analysis.
 
 1. In the guide on Windows, click **Open extension folder**. Copy the folder path from File Explorer. Alternatively, extract **RyanEngine-Extension.zip** from [Releases](https://github.com/CallMeRyanYT/RyanEngine/releases/latest) or use `relay/extension` from this repository.
-2. In Chrome or Edge, navigate to `chrome://extensions` or `edge://extensions`. Enable **Developer mode**, then **Load unpacked** and select the folder containing `manifest.json`. After updating the extension files, click Reload on its card.
+2. In Chrome or Edge, navigate to `chrome://extensions` or `edge://extensions`. Enable **Developer mode**, then **Load unpacked** and select the folder containing `manifest.json`. After updating the extension files, click Reload on its card. The extension appears as **Aurora Link**.
 3. In **Settings → PC Sync**, leave **This PC only** selected for local use or pick the adapter shared with Android. Start PC sync. Refresh a single Chess.com analysis or practice board. The status changes from **Waiting for board** to **Synced** after a position arrives.
 4. On Android, tap the QR button under **PC Sync** and scan the PC code. Alternatively paste the full link and press **Connect to PC**. Both devices remember the private link. Stop PC sync on Windows to revoke it. Use a trusted private network because board data travels over unencrypted WebSockets.
 5. Enable **Auto-preview my reply** on each device that should show the piece moving. The preview shows a legal suggestion after the opponent moves. A different move on the browser replaces it. Only confirmed browser moves enter the history. The phone can use a matching desktop suggestion immediately. Different engine settings trigger local analysis.

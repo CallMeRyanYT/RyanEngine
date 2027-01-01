@@ -91,6 +91,22 @@ fn open_extension(app: tauri::AppHandle) -> Result<String, String> {
     std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
     for (name, content) in [
         (
+            "icon-16.png",
+            include_bytes!("../../relay/extension/icon-16.png").as_slice(),
+        ),
+        (
+            "icon-32.png",
+            include_bytes!("../../relay/extension/icon-32.png").as_slice(),
+        ),
+        (
+            "icon-48.png",
+            include_bytes!("../../relay/extension/icon-48.png").as_slice(),
+        ),
+        (
+            "icon-128.png",
+            include_bytes!("../../relay/extension/icon-128.png").as_slice(),
+        ),
+        (
             "manifest.json",
             include_bytes!("../../relay/extension/manifest.json").as_slice(),
         ),

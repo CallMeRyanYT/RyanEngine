@@ -1,6 +1,12 @@
 {
   "manifest_version": 3,
-  "name": "RyanEngine Board Relay",
+  "name": "Aurora Link",
+  "icons": {
+    "16": "icon-16.png",
+    "32": "icon-32.png",
+    "48": "icon-48.png",
+    "128": "icon-128.png"
+  },
   "version": "1.5.6",
   "description": "Mirrors board positions to RyanEngine (PC LAN read-only; optional Mobile Browser Bridge in Phone Sync mode on Android browsers).",
   "permissions": [],

@@ -8,6 +8,9 @@ const art = source.replace(/<rect id="backdrop"[^>]*\/>/, '');
 const raster = (svg, size) => sharp(Buffer.from(svg)).resize(size).png().toBuffer();
 await writeFile('public/favicon.svg', source);
 await writeFile('app-icon.png', await raster(source, 1024));
+for (const size of [16, 32, 48, 128]) {
+  await writeFile('relay/extension/icon-' + size + '.png', await raster(source, size));
+}
 execSync('npm run tauri icon app-icon.png', { stdio: 'inherit' });
 
 // Include native 24 and 64 px layers for Windows DPI scaling.
@@ -37,8 +40,7 @@ for (const [density, factor] of Object.entries({ mdpi: 1, hdpi: 1.5, xhdpi: 2, x
   const round = await sharp(await raster(source, size)).composite([{ input: circle, blend: 'dest-in' }]).png().toBuffer();
   await writeFile(folder + '/ic_launcher.png', await raster(source, size));
   await writeFile(folder + '/ic_launcher_round.png', round);
-  // Center a 72dp canvas inside the adaptive 108dp viewport. Outer artwork
-  // corners stay inside the circular mask, even at the bottom of the base.
+  // Keep the aurora and star within the adaptive launcher mask.
   const pad = 18 * factor;
   await sharp(await raster(art, 72 * factor)).extend({
     top: pad, left: pad, right: pad, bottom: pad, background: '#00000000',
@@ -53,4 +55,4 @@ for (const name of ['ic_launcher', 'ic_launcher_round']) {
 </adaptive-icon>
 `);
 }
-await writeFile(res + '/values/ic_launcher_background.xml', '<resources><color name="ic_launcher_background">#0B0F17</color></resources>\n');
+await writeFile(res + '/values/ic_launcher_background.xml', '<resources><color name="ic_launcher_background">#101D42</color></resources>\n');

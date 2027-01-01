@@ -149,7 +149,7 @@ export const TutorialModal: React.FC<TutorialModalProps> = ({ open, onClose }) =
         </div>
         {tab === 'help' ? <HelpTopics key={query} initialQuery={query} /> : tab === 'sync' ? <>
           <ol className="setup-steps">
-            <li><strong>Get the extension on Windows.</strong> Open RyanEngine → ? → Connect extension.
+            <li><strong>Get Aurora Link on Windows.</strong> Open RyanEngine → ? → Connect extension.
               Select <strong>Open extension folder</strong> and copy the path from File Explorer.
               {windowsApp && <div>
                 <button type="button" className="btn-secondary"

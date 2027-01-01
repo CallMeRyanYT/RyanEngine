@@ -448,12 +448,13 @@ class FloatingWindowService : Service() {
     bubble.addView(dot, LinearLayout.LayoutParams(dp(8), dp(8)).apply { marginEnd = dp(6) })
 
     val bubbleTv = TextView(this).apply {
-      text = "♘"
+      contentDescription = "RyanEngine"
       setTextColor(Color.WHITE)
       setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
       setTypeface(null, Typeface.BOLD)
     }
     bubbleMoveText = bubbleTv
+    setBubbleLabel("")
     bubble.addView(bubbleTv)
 
     rootFrame.addView(card, FrameLayout.LayoutParams(currentCardWidthPx, FrameLayout.LayoutParams.WRAP_CONTENT))
@@ -479,6 +480,18 @@ class FloatingWindowService : Service() {
     overlayRoot = rootFrame
     overlayParams = params
     windowManager.addView(rootFrame, params)
+  }
+
+  private fun setBubbleLabel(label: String) {
+    val view = bubbleMoveText ?: return
+    val idle = label.isBlank()
+    if (idle != (view.compoundDrawables[0] != null)) {
+      val icon = if (idle) getDrawable(R.mipmap.ic_launcher)?.apply {
+        setBounds(0, 0, dp(20), dp(20))
+      } else null
+      view.setCompoundDrawables(icon, null, null, null)
+    }
+    view.text = label
   }
 
   private fun setMinimized(minimized: Boolean) {
@@ -672,11 +685,7 @@ class FloatingWindowService : Service() {
       else -> "Tap board to move"
     }
 
-    bubbleMoveText?.text = when {
-      thinking -> "…"
-      bestSan.isNotBlank() -> bestSan
-      else -> "♘"
-    }
+    setBubbleLabel(if (thinking) "…" else bestSan)
     bubbleAutoDot?.background = roundedBg(
       if (autoMoveArmed) "#EF4444" else if (lossActive) glow else if (bestSan.isNotBlank()) "#10B981" else "#64748B",
       null,

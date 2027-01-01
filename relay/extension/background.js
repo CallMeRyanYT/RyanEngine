@@ -1,5 +1,5 @@
 /**
- * RyanEngine Board Relay — Background Service Worker
+ * Aurora Link — Background Service Worker
  *
  * Compatible with Chrome, Edge, Kiwi, Mises, and Firefox (Desktop & Android).
  * - Keeps an active persistent Port from board tabs + 2.5s WebSocket ping/pong heartbeat
