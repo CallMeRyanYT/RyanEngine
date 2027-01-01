@@ -133,14 +133,13 @@ Output installers and executable are generated under:
 
 The Android Gradle project is tracked in `src-tauri/gen/android` with its native overlay, manifest, adaptive icons and resource files. Keep these customizations when updating Tauri. After installing the prerequisites and supplying both models, run
 
-```bash
-npm run tauri android build -- --apk
+```powershell
+./scripts/build-android.ps1
 ```
 
-The local Gradle build uses a development signature. For distribution, sign the aligned APK with the existing release key and verify with `apksigner verify --verbose --print-certs`. Keep keys and passwords outside the repository.
+The script builds universal and arm64 APKs, verifies their package, version, ABIs and certificate with Android Build Tools 36.0.0, and copies verified builds to `src-tauri/target/release-v<version>/`. All release flavors require the original PKCS12 key (`ryanengine` alias). Set `RYANENGINE_KEYSTORE` or use `~/.android/ryanengine-release.p12`. Provide `RYANENGINE_STORE_PASSWORD` through the build environment or a Windows user-protected PowerShell SecureString in `<keystore>.dpapi`. Never commit either file. Gradle rejects a missing key, a different signing certificate or a stale Tauri version.
 
-The `.apk` files (e.g., `app-arm64-v8a-release.apk`) will be located under:
-- `src-tauri/gen/android/app/build/outputs/apk/universal/release/` or `src-tauri/gen/android/app/build/outputs/apk/<abi>/release/`
+Keep the package `com.ryanengine.app` and bump Tauri, Cargo and npm versions together. The code is `major × 1000000 + minor × 1000 + patch`, with minor and patch each below 1000. For example, 1.5.6 is 1005006. Existing installations signed by a different key cannot receive an in-place update from this release key.
 
 ---
 
@@ -151,8 +150,12 @@ Use **? → Connect extension** in the Windows app for the same walkthrough. Onl
 1. In the guide on Windows, click **Open extension folder**. Copy the folder path from File Explorer. Alternatively, extract **RyanEngine-Extension.zip** from [Releases](https://github.com/CallMeRyanYT/RyanEngine/releases/latest) or use `relay/extension` from this repository.
 2. In Chrome or Edge, navigate to `chrome://extensions` or `edge://extensions`. Enable **Developer mode**, then **Load unpacked** and select the folder containing `manifest.json`. After updating the extension files, click Reload on its card.
 3. In **Settings → PC Sync**, leave **This PC only** selected for local use or pick the adapter shared with Android. Start PC sync. Refresh a single Chess.com analysis or practice board. The status changes from **Waiting for board** to **Synced** after a position arrives.
-4. On Android, tap the QR button under **PC Sync** and scan the PC code. Alternatively paste the full link and press **Connect to PC**. Scan again after restarting the host. Only use a trusted private network. The QR contains a temporary access path and board data travels over unencrypted WebSockets.
-5. Enable **Auto-preview my reply** on each device that should show the piece moving. The preview shows a legal suggestion after the opponent moves. A different move on the browser replaces it. Only confirmed browser moves enter the history. Each device runs its own models, so settings and search speed can affect suggestions.
+4. On Android, tap the QR button under **PC Sync** and scan the PC code. Alternatively paste the full link and press **Connect to PC**. Both devices remember the private link. Stop PC sync on Windows to revoke it. Use a trusted private network because board data travels over unencrypted WebSockets.
+5. Enable **Auto-preview my reply** on each device that should show the piece moving. The preview shows a legal suggestion after the opponent moves. A different move on the browser replaces it. Only confirmed browser moves enter the history. The phone can use a matching desktop suggestion immediately. Different engine settings trigger local analysis.
+
+The Windows relay listens on `0.0.0.0:8765` from startup, including in the tray. The extension publishes over loopback only. Remote clients need the pairing link and a private LAN address. The phone tries the saved address first and uses UDP broadcast on port 8765 to find the paired PC if the IP changes. Guest networks and client isolation can prevent discovery. Allow TCP and UDP 8765 on the trusted network.
+
+The phone checks liveness every 2.5 seconds and drops a silent socket after four seconds. It retries after 0.5, 1 and then 2 seconds until connected. The header dot is green for recent activity, yellow during reconnection and red when offline. **Reconnect / Resync** asks the extension for a new board and restarts analysis from the latest position. Update the unpacked extension and reload its board tab once to enable immediate refresh. Move history covers legal transitions observed by the PC since the last board reset.
 
 ### Connection options
 

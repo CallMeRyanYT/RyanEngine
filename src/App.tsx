@@ -42,6 +42,7 @@ import {
   WorkerMaiaPolicyModel,
   type WorkerHealthStatus,
 } from './services/workerBridge';
+import { SearchWatchdog } from './services/searchWatchdog';
 import { RelayClient, type RelayConnectionState } from './services/relayClient';
 import { installedVersion } from './services/updates';
 import {
@@ -59,6 +60,7 @@ import {
   executeAccessibilityMove,
   exitFloatingMode,
   isAndroidApp,
+  isTauriApp,
   requestOverlayPermission,
   setMinimizeToTray,
   setTrayRelayStatus,
@@ -75,6 +77,7 @@ import {
   positionRandom,
   processRelayBoardUpdate,
   reconcileSyncedHistory,
+  replaySnapshot,
   shouldAutoApplyMyMove,
   type RelayBoardMessage,
 } from './services/syncStateMachine';
@@ -90,6 +93,15 @@ import type { PieceCode } from './components/ChessPieces';
 
 const TUTORIAL_SEEN_KEY = 'ryanengine_tutorial_seen_v1';
 const RELAY_URL_STORAGE_KEY = 'ryanengine_relay_url_v1';
+const HOST_KEY = 'ryanengine_active_host_v1';
+const RESUME_KEY = 'ryanengine_resume_pc_v1';
+function remember(key: string, value: string | null) {
+  try {
+    if (value) localStorage.setItem(key, value);
+    else localStorage.removeItem(key);
+  } catch { /* Session-only when storage is unavailable. */ }
+}
+
 const BOARD_THEME_STORAGE_KEY = 'ryanengine_board_theme_v1';
 const ELO_MODE_STORAGE_KEY = 'ryanengine_elo_mode_v1';
 const MATCH_STORAGE_KEY = 'ryanengine_match_preferences_v1';
@@ -253,6 +265,9 @@ export const App: React.FC = () => {
   const [relayStatus, setRelayStatus] = useState<RelayConnectionState>('disconnected');
   const [relayDetail, setRelayDetail] = useState<string | undefined>(undefined);
   const [host, setHost] = useState<{ url: string | null } | null>(null);
+  const [bridgeBoard, setBridgeBoard] = useState<RelayBoardMessage | null>(null);
+  const [fresh, setFresh] = useState(false);
+  const [offline, setOffline] = useState(!navigator.onLine);
   const [receivedBoard, setReceivedBoard] = useState(false);
   const [gameId, setGameId] = useState(0);
   const ignoredPlacement = useRef<string | null>(null);
@@ -308,6 +323,16 @@ export const App: React.FC = () => {
   const mobileAutoMoveRef = useRef({ enabled: mobileAutoMoveEnabled, method: mobileAutoMoveMethod });
   const lastDispatchedAutoMoveKeyRef = useRef<string>('');
   const searchSeqRef = useRef(0);
+  const customFileRef = useRef<File | null>(null);
+  const watchdog = useMemo(() => new SearchWatchdog(
+    () => {
+      searchSeqRef.current++;
+      engineRef.current?.cancelActiveSearch();
+    },
+    // The worker effect disposes both workers, keeps game state, and the
+    // analysis effect below re-reads the latest FEN, color and settings.
+    () => setReloadId(id => id + 1)
+  ), []);
   const autoApplyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const syncedPlyCountRef = useRef(0);
   const autoResetCloseLossRef = useRef(autoResetCloseLoss);
@@ -328,6 +353,17 @@ export const App: React.FC = () => {
   syncModeRef.current = syncMode;
   mobileAutoMoveRef.current = { enabled: mobileAutoMoveEnabled, method: mobileAutoMoveMethod };
 
+  // A desktop suggestion is only reusable for the same analysis settings.
+  // Changing phone preferences must still trigger a local calculation.
+  const searchSettings = JSON.stringify([config, maiaVariant, armedBlunder, safeBlundersMade]);
+  const remote = bridgeBoard?.snapshot;
+  const remoteSuggestion = receivedBoard && relayStatus === 'connected' && !host && !customMaia &&
+    remote?.settings === searchSettings && remote.suggestion?.fen === fen &&
+    remote.suggestion.timing && Array.isArray(remote.suggestion.topCandidates) &&
+    typeof remote.suggestion.uci === 'string' ? remote.suggestion : null;
+  const recoveryVisible = syncMode === 'pc-sync' && !host && !!relayUrl;
+  const connectionLabel = offline || relayStatus === 'disconnected' ? 'Offline'
+    : relayStatus === 'connected' && fresh ? 'Live' : 'Reconnecting';
   const syncActive = relayStatus !== 'disconnected';
   const isLiveSynced = relayStatus === 'connected' && receivedBoard;
   const waitingForBoard = syncActive && !isLiveSynced;
@@ -541,13 +577,13 @@ export const App: React.FC = () => {
 
       try {
         const isLiveSyncActive = relayStatusRef.current === 'connected';
-        const result = await controller.suggestMove(targetFen, targetConfig, {
+        const result = await watchdog.run(() => controller.suggestMove(targetFen, targetConfig, {
           lastMoveToSquare: lastMoveRef.current?.to ?? null,
           plyOverride: isLiveSyncActive ? syncedPlyCountRef.current : undefined,
           deferStateCommit: true,
           positionHistory: historyRef.current,
           rng: isLiveSyncActive ? positionRandom(targetFen) : undefined,
-        });
+        }));
 
         // Drop stale result if board changed or another search superseded it
         if (seq !== searchSeqRef.current || fenRef.current !== targetFen) {
@@ -613,7 +649,7 @@ export const App: React.FC = () => {
         }
       }
     },
-    [clearAutoApplyTimer, commitLocalMove]
+    [clearAutoApplyTimer, commitLocalMove, watchdog]
   );
 
   // 1. Pre-warm both local Web Workers (Maia-2 ONNX + Stockfish lite-single) at startup
@@ -646,8 +682,8 @@ export const App: React.FC = () => {
     engineRef.current = controller;
 
     // Warm both workers in parallel right on launch
-    void maiaWorker
-      .warmup()
+    const customFile = customFileRef.current;
+    void (customFile ? maiaWorker.loadLocalModelFile(customFile) : maiaWorker.warmup())
       .then(() => {
         if (!active) return;
         setWorkerHealth((prev) => ({
@@ -700,12 +736,13 @@ export const App: React.FC = () => {
       active = false;
       clearAutoApplyTimer();
       controller.cancelActiveSearch();
+      watchdog.cancel();
       maiaWorker.dispose();
       stockfishController.dispose();
       maiaWorkerRef.current = null;
       searchSeqRef.current++;
     };
-  }, [clearAutoApplyTimer, maiaVariant, reloadId]);
+  }, [clearAutoApplyTimer, maiaVariant, reloadId, watchdog]);
 
   // 2. Wire Zero-Touch PC-to-Phone LAN Auto-Sync WebSocket Relay Client
   const handleRelayBoardMessage = useCallback(
@@ -717,6 +754,7 @@ export const App: React.FC = () => {
       if (ignoredPlacement.current === placementOnlyFromFen(msg.fen)) return;
       ignoredPlacement.current = null;
       setReceivedBoard(true);
+      setBridgeBoard(msg);
       const transition = processRelayBoardUpdate(
         {
           currentFen: fenRef.current,
@@ -727,7 +765,6 @@ export const App: React.FC = () => {
         msg
       );
       syncedPlyCountRef.current = transition.nextSyncedPlyCount;
-
       setLastSyncDebug({
         rawFen: msg.fen,
         committedFen: transition.nextFen,
@@ -737,6 +774,63 @@ export const App: React.FC = () => {
         kind: transition.kind,
         timestamp: Date.now(),
       });
+
+      const snapshot = msg.snapshot;
+      if (snapshot) {
+        if (typeof snapshot.evalWhiteCp === 'number') {
+          setEvalWhiteCp(snapshot.evalWhiteCp);
+          setEvalWhiteMate(snapshot.evalWhiteMate ?? null);
+        }
+        // Restore moves missed during sleep, without counting a replay as a
+        // fresh move, consuming an armed blunder, or resetting the game.
+        if (snapshot.moves.length && (transition.kind === 'fen-reset' ||
+            (transition.kind === 'noop' && (historyRef.current.length !== snapshot.moves.length + 1 ||
+              fenRef.current !== snapshot.fen)))) {
+          const replay = replaySnapshot(snapshot);
+          if (replay) {
+            searchSeqRef.current++;
+            engineRef.current?.cancelActiveSearch();
+            clearAutoApplyTimer();
+            fenRef.current = snapshot.fen;
+            setFen(snapshot.fen);
+            historyRef.current = replay.history;
+            setFenHistory(replay.history);
+            const last = replay.moves.at(-1)!;
+            lastMoveRef.current = { from: last.from, to: last.to };
+            setLastMove(lastMoveRef.current);
+            syncedPlyCountRef.current = Math.max(snapshot.moves.length, getPlyFromFen(snapshot.fen));
+            setTelemetry(previous => replay.moves.map((move, i) => {
+              const ply = getPlyFromFen(move.before) + 1;
+              const prior = previous[i];
+              if (prior?.fenBefore === move.before && prior.uci === move.lan) return prior;
+              return {
+                id: createEntryId(), ply, moveNumber: Math.ceil(ply / 2), side: move.color,
+                fenBefore: move.before, fenAfter: move.after, uci: move.lan, san: move.san,
+                source: 'pc-sync', maiaProb: null, evalWhiteCp: null, evalWhiteMate: null,
+                cpl: null, topCandidates: [], simulatedThinkMs: null, reason: null, timestamp: Date.now(),
+              };
+            }));
+            setPlySnapshots(previous => replay.moves.map((move, i) => {
+              const prior = previous[i];
+              if (prior?.fenBefore === move.before && prior.uci === move.lan) return prior;
+              const ply = getPlyFromFen(move.before) + 1;
+              return createPlySnapshot({
+                ply, moveNumber: Math.ceil(ply / 2), side: move.color, san: move.san,
+                uci: move.lan, fenBefore: move.before, fenAfter: move.after,
+                evalBeforeCp: null, evalAfterCp: null, pvUci: [], opponentThreatPv: [],
+              });
+            }));
+            setLogStart(0);
+            if (transition.orientationChanged) {
+              myColorRef.current = transition.nextMyColor;
+              setMyColor(transition.nextMyColor);
+              setBoardOrientation(transition.nextMyColor);
+            }
+            setArmRevision(n => n + 1);
+            return;
+          }
+        }
+      }
 
       if (transition.kind === 'noop' && !transition.orientationChanged) {
         return;
@@ -918,14 +1012,32 @@ export const App: React.FC = () => {
   );
 
   useEffect(() => {
+    let freshTimer: ReturnType<typeof setTimeout>;
+    const connectivity = () => setOffline(!navigator.onLine);
+    window.addEventListener('online', connectivity);
+    window.addEventListener('offline', connectivity);
     const client = new RelayClient({
+      onActivity: () => {
+        setFresh(true);
+        clearTimeout(freshTimer);
+        freshTimer = setTimeout(() => setFresh(false), 2000);
+      },
+      onAddressChange: url => {
+        setRelayUrl(url);
+        remember(RELAY_URL_STORAGE_KEY, url);
+      },
+      onRecover: () => watchdog.recover(),
       onStatusChange: (status, detail) => {
         relayStatusRef.current = status;
         if (status !== 'disconnected') {
           clearAutoApplyTimer();
           setEditMode(false);
         }
-        if (status !== 'connected') setReceivedBoard(false);
+        if (status !== 'connected') {
+          setReceivedBoard(false);
+          setBridgeBoard(null);
+          setFresh(false);
+        }
         if (status === 'disconnected') ignoredPlacement.current = null;
         setRelayStatus(status);
         setRelayDetail(status === 'connected' ? undefined : detail);
@@ -933,11 +1045,50 @@ export const App: React.FC = () => {
       onBoardUpdate: handleRelayBoardMessage,
     });
     relayRef.current = client;
+    // Resume only an explicitly paired session. Stop/Disconnect revokes resume.
+    try {
+      const savedHost = localStorage.getItem(HOST_KEY);
+      const savedPhone = localStorage.getItem(RELAY_URL_STORAGE_KEY);
+      if (savedHost && isTauriApp() && !isAndroidApp()) {
+        const url = new URL(savedHost);
+        void invoke<string>('start_host', { address: url.hostname, resumeToken: url.pathname.slice(1) })
+          .then(restored => {
+            if (relayRef.current !== client) return;
+            setHost({ url: restored });
+            remember(HOST_KEY, restored);
+            setSyncMode('pc-sync');
+            client.connect('ws://127.0.0.1:8765');
+          }).catch(() => setRelayDetail('Could not restore PC sync'));
+      } else if (savedPhone && isAndroidApp() && localStorage.getItem(RESUME_KEY)) {
+        setSyncMode('pc-sync');
+        client.connect(savedPhone);
+      }
+    } catch { /* Storage unavailable */ }
     return () => {
+      window.removeEventListener('online', connectivity);
+      window.removeEventListener('offline', connectivity);
+      clearTimeout(freshTimer);
       client.dispose();
       relayRef.current = null;
     };
-  }, [handleRelayBoardMessage, clearAutoApplyTimer]);
+  }, [handleRelayBoardMessage, clearAutoApplyTimer, watchdog]);
+
+  useEffect(() => {
+    if (!host || !isLiveSynced || !bridgeBoard || !lastSyncDebug ||
+      lastSyncDebug.committedFen !== fen || bridgeBoard.fen !== lastSyncDebug.rawFen) return;
+    const current = suggestion?.fen === fen ? suggestion : null;
+    relayRef.current?.publish({
+      bridgeFen: bridgeBoard.fen, orientation: bridgeBoard.orientation,
+      fen, initialFen: fenHistory[0], turn: getTurnFromFen(fen),
+      moves: fenHistory.length > 1 ? telemetry.slice(1 - fenHistory.length).map(m => m.uci) : [],
+      mode: config.mode, matchOutcome: config.matchOutcome,
+      settings: customMaia ? undefined : searchSettings,
+      evalWhiteCp: current || opponentThreat ? evalWhiteCp : null,
+      evalWhiteMate: current || opponentThreat ? evalWhiteMate : null,
+      suggestion: current,
+    });
+  }, [host, isLiveSynced, bridgeBoard, lastSyncDebug, fen, fenHistory, telemetry,
+    config.mode, config.matchOutcome, customMaia, searchSettings, evalWhiteCp, evalWhiteMate, opponentThreat, suggestion]);
 
   // Auto-save completed game record whenever a game reaches checkmate or draw
   useEffect(() => {
@@ -956,6 +1107,7 @@ export const App: React.FC = () => {
   // 3. Recompute suggestion (on my turn) OR opponent threat arrow (on opponent's turn)
   useEffect(() => {
     clearAutoApplyTimer();
+    watchdog.cancel();
     if (editMode || reviewOpen || waitingForBoard || gameOverLabel) {
       searchSeqRef.current++;
       if (!reviewOpen) {
@@ -984,8 +1136,7 @@ export const App: React.FC = () => {
       // with throwaway opponent-turn searches when blitz moves / premoves arrive rapidly.
       const threatTimer = setTimeout(() => {
         if (seq !== searchSeqRef.current || fenRef.current !== fen) return;
-        void controller
-          .predictOpponentBestMove(fen, config)
+        void watchdog.run(() => controller.predictOpponentBestMove(fen, config))
           .then((threat) => {
             if (seq !== searchSeqRef.current || fenRef.current !== fen) return;
             if (threat) {
@@ -1004,6 +1155,11 @@ export const App: React.FC = () => {
     }
 
     setOpponentThreat(null);
+    if (remoteSuggestion) {
+      setSuggestion(remoteSuggestion);
+      setThinking(false);
+      return;
+    }
     // Run Stage 1 book immediately (0ms), or full Maia-2 + Stockfish once warm
     void runEngineSuggestion(fen, config, myColor);
   }, [
@@ -1016,6 +1172,9 @@ export const App: React.FC = () => {
     gameOverLabel,
     showOpponentArrow,
     armRevision,
+    remoteSuggestion,
+    reloadId,
+    watchdog,
     clearAutoApplyTimer,
     syncActive,
     gameId,
@@ -1565,20 +1724,16 @@ export const App: React.FC = () => {
     setSyncMode('pc-sync');
     setMobileAutoMoveEnabled(false);
     setRelayUrl(url);
-    try {
-      // Pairing paths are single-session secrets.
-      if (url.includes('://') && new URL(url).pathname !== '/') {
-        localStorage.removeItem(RELAY_URL_STORAGE_KEY);
-      } else {
-        localStorage.setItem(RELAY_URL_STORAGE_KEY, url);
-      }
-    } catch {
-      // ignore
-    }
     relayRef.current?.connect(url);
+    if (relayRef.current?.getStatus() !== 'disconnected') {
+      remember(RELAY_URL_STORAGE_KEY, url);
+      remember(RESUME_KEY, '1');
+    }
   };
 
   const handleDisconnectAllSync = async () => {
+    remember(HOST_KEY, null);
+    remember(RESUME_KEY, null);
     setMobileAutoMoveEnabled(false);
     relayRef.current?.sendCancelMove();
     void cancelAccessibilityMove();
@@ -1653,7 +1808,10 @@ export const App: React.FC = () => {
       maiaWarning: undefined,
     }));
     void worker.loadLocalModelFile(file).then(() => {
-      if (maiaWorkerRef.current === worker) setCustomMaia(true);
+      if (maiaWorkerRef.current === worker) {
+        customFileRef.current = file;
+        setCustomMaia(true);
+      }
     }).catch(error => {
       if (maiaWorkerRef.current !== worker) return;
       setWorkerHealth(prev => ({
@@ -1703,47 +1861,66 @@ export const App: React.FC = () => {
           <div className="brand-titles">
             <h1 className="brand-name">RyanEngine</h1>
             <div className="status-badges">
-              <button
-                type="button"
-                className={`sync-pill is-${relayStatus}`}
-                onClick={() => setSettingsOpen(true)}
-                title="Open Connection & Auto-Move Hub"
-              >
-                <span className="sync-dot" />
-                <span>
-                  {isLiveSynced
-                    ? syncMode === 'phone-sync'
-                      ? 'Phone Sync'
-                      : 'PC Sync'
-                    : waitingForBoard
-                    ? 'Waiting'
-                    : 'Standalone'}
-                </span>
-              </button>
-              <button
-                type="button"
-                className={`maia-pill ${
-                  !workerHealth.maiaReady
-                    ? 'is-loading'
-                    : workerHealth.maiaIsFallback
-                    ? 'is-missing'
-                    : 'is-ready'
-                }`}
-                onClick={() => setSettingsOpen(true)}
-                title={
-                  workerHealth.maiaWarning ??
-                  'Maia-2 ONNX policy active (tap for Diagnostics)'
-                }
-              >
-                <span className="maia-dot" />
-                <span>
-                  {!workerHealth.maiaReady
-                    ? 'Maia...'
-                    : workerHealth.maiaIsFallback
-                    ? 'Fallback'
-                    : customMaia ? 'Custom' : maiaVariant === 'rapid' ? 'Rapid' : 'Maia'}
-                </span>
-              </button>
+              {recoveryVisible ? (
+                <button
+                  type="button"
+                  className={'sync-pill sync-recover is-' + connectionLabel.toLowerCase()}
+                  aria-label={'Reconnect / Resync · ' + connectionLabel}
+                  title={connectionLabel + ' · Reconnect / Resync'}
+                  onClick={() => {
+                    const client = relayRef.current;
+                    if (!client) return;
+                    if (client.getStatus() === 'disconnected') handleRelayConnect(relayUrl);
+                    client.recover();
+                    watchdog.recover();
+                  }}
+                >
+                  <span className="sync-dot" />
+                  Reconnect / Resync
+                </button>
+              ) : <>
+                <button
+                  type="button"
+                  className={`sync-pill is-${relayStatus}`}
+                  onClick={() => setSettingsOpen(true)}
+                  title="Open Connection & Auto-Move Hub"
+                >
+                  <span className="sync-dot" />
+                  <span>
+                    {isLiveSynced
+                      ? syncMode === 'phone-sync'
+                        ? 'Phone Sync'
+                        : 'PC Sync'
+                      : waitingForBoard
+                      ? 'Waiting'
+                      : 'Standalone'}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className={`maia-pill ${
+                    !workerHealth.maiaReady
+                      ? 'is-loading'
+                      : workerHealth.maiaIsFallback
+                      ? 'is-missing'
+                      : 'is-ready'
+                  }`}
+                  onClick={() => setSettingsOpen(true)}
+                  title={
+                    workerHealth.maiaWarning ??
+                    'Maia-2 ONNX policy active (tap for Diagnostics)'
+                  }
+                >
+                  <span className="maia-dot" />
+                  <span>
+                    {!workerHealth.maiaReady
+                      ? 'Maia...'
+                      : workerHealth.maiaIsFallback
+                      ? 'Fallback'
+                      : customMaia ? 'Custom' : maiaVariant === 'rapid' ? 'Rapid' : 'Maia'}
+                  </span>
+                </button>
+              </>}
             </div>
           </div>
         </div>
@@ -2256,6 +2433,7 @@ export const App: React.FC = () => {
             setPhoneRelayRunning(false);
           }
           const url = await invoke<string | null>('start_host', { address });
+          remember(HOST_KEY, url);
           setHost({ url });
           relayRef.current?.connect('ws://127.0.0.1:8765');
         }}
@@ -2286,6 +2464,7 @@ export const App: React.FC = () => {
           clearAutoApplyTimer();
           setSuggestion(null);
           setThinking(false);
+          customFileRef.current = null;
           setCustomMaia(false);
           setWorkerHealth(prev => ({
             ...prev, maiaReady: false, stockfishReady: false, maiaIsFallback: false,

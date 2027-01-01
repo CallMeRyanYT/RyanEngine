@@ -154,6 +154,8 @@ textarea {
   background: var(--emerald-soft);
 }
 
+.sync-recover.is-offline .sync-dot { background: #fa626c; }
+.sync-recover.is-live .sync-dot,
 .sync-pill.is-connected .sync-dot {
   background: var(--emerald);
   box-shadow: 0 0 8px var(--emerald);

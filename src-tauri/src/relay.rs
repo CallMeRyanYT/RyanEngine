@@ -8,10 +8,11 @@
 //   is explicitly armed by the user.
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use std::{net::Ipv4Addr, time::Duration};
+use sha2::{Digest, Sha256};
+use std::{collections::HashMap, net::Ipv4Addr, sync::Arc, time::Duration};
 use tokio::{
-    net::{TcpListener, TcpStream},
-    sync::{broadcast, watch, Mutex},
+    net::{TcpListener, TcpStream, UdpSocket},
+    sync::{broadcast, oneshot, watch, Mutex},
     task::JoinSet,
     time::timeout,
 };
@@ -28,7 +29,24 @@ use tokio_tungstenite::{
 const PORT: u16 = 8765;
 
 #[derive(Default)]
-pub struct Host(Mutex<Option<tokio::task::JoinHandle<()>>>);
+struct Access {
+    path: Option<String>,
+    phone: bool,
+}
+
+pub struct Host {
+    task: Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
+    access: watch::Sender<Access>,
+}
+
+impl Default for Host {
+    fn default() -> Self {
+        Self {
+            task: Mutex::new(None),
+            access: watch::channel(Access::default()).0,
+        }
+    }
+}
 
 #[cfg(windows)]
 #[tauri::command]
@@ -77,8 +95,29 @@ pub(crate) fn github_cli() -> Result<tokio::process::Command, String> {
         return Err("GitHub CLI is unavailable on this PC.".into());
     }
     let mut command = tokio::process::Command::new(gh);
-    command.env("GH_PROMPT_DISABLED", "1").creation_flags(0x08000000).kill_on_drop(true);
+    command
+        .env("GH_PROMPT_DISABLED", "1")
+        .creation_flags(0x08000000)
+        .kill_on_drop(true);
     Ok(command)
+}
+
+#[cfg(windows)]
+pub fn listen_on_startup(host: &Host) {
+    let access = host.access.clone();
+    let mut task = host.task.try_lock().expect("host not started");
+    *task = Some(tauri::async_runtime::spawn(async move {
+        loop {
+            if let Ok(listener) = TcpListener::bind((Ipv4Addr::UNSPECIFIED, PORT)).await {
+                serve(listener, access.clone()).await;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }));
+}
+
+fn valid_token(token: &str) -> bool {
+    token.len() == 32 && token.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 #[cfg(windows)]
@@ -86,46 +125,106 @@ pub(crate) fn github_cli() -> Result<tokio::process::Command, String> {
 pub async fn start_host(
     host: tauri::State<'_, Host>,
     address: Option<Ipv4Addr>,
+    resume_token: Option<String>,
 ) -> Result<Option<String>, String> {
-    let mut task = host.0.lock().await;
-    if task.is_some() {
-        return Err("PC sync is already running.".into());
-    }
-    let local = TcpListener::bind((Ipv4Addr::LOCALHOST, PORT))
-        .await
-        .map_err(|_| "Port 8765 is busy. Stop the separate relay or connect to it instead.")?;
-    let mut listeners = vec![(local, None)];
-    let mut url = None;
-    if let Some(addr) = address {
-        if !interfaces().iter().any(|(_, ip)| *ip == addr) {
-            return Err("Refresh the adapter list and select a private network.".into());
-        }
-        let listener = TcpListener::bind((addr, PORT))
-            .await
-            .map_err(|e| e.to_string())?;
-        let path = format!("/{:032x}", rand::random::<u128>());
-        url = Some(format!("ws://{addr}:{PORT}{path}"));
-        listeners.push((listener, Some(path)));
-    }
-    // PC Host is ALWAYS strictly read-only (`allow_phone_auto_move = false`)
-    *task = Some(tokio::spawn(serve(listeners, false)));
-    Ok(url)
+    let Some(addr) = address else {
+        host.access.send_replace(Access::default());
+        return Ok(None);
+    };
+    let addresses = interfaces();
+    let ip = if addresses.iter().any(|(_, ip)| *ip == addr) {
+        addr
+    } else if resume_token.is_some() {
+        addresses.first().map_or(addr, |(_, ip)| *ip)
+    } else {
+        return Err("Refresh the adapter list and select a private network.".into());
+    };
+    let token = resume_token
+        .filter(|t| valid_token(t))
+        .unwrap_or_else(|| format!("{:032x}", rand::random::<u128>()));
+    host.access.send_replace(Access {
+        path: Some(format!("/{token}")),
+        phone: false,
+    });
+    Ok(Some(format!("ws://{ip}:{PORT}/{token}")))
 }
 
-/// Start on-device localhost relay (`127.0.0.1:8765`) for Phone Extension Sync.
-/// Never binds external LAN interfaces; allows Phone Mobile Browser Bridge commands
-/// (`play_move` / `cancel_move`) strictly over loopback when armed.
+// A fresh fixed-length LAN broadcast challenge identifies the paired host without
+// ever broadcasting the QR secret. No board state travels over UDP.
+fn proof(challenge: &[u8], path: &str) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(challenge)
+        .chain_update(path.as_bytes())
+        .finalize()
+        .into()
+}
+
+fn lan_address(ip: std::net::IpAddr) -> bool {
+    matches!(ip, std::net::IpAddr::V4(v) if v.is_private() || v.is_link_local())
+}
+
+#[tauri::command]
+pub async fn discover_host(token: String) -> Option<String> {
+    if !valid_token(&token) {
+        return None;
+    }
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await.ok()?;
+    socket.set_broadcast(true).ok()?;
+    let challenge = format!("ryanengine:{:032x}", rand::random::<u128>());
+    let expected = proof(challenge.as_bytes(), &format!("/{token}"));
+    socket
+        .send_to(challenge.as_bytes(), (Ipv4Addr::BROADCAST, PORT))
+        .await
+        .ok()?;
+    timeout(Duration::from_millis(450), async {
+        let mut buf = [0; 64];
+        loop {
+            let (len, peer) = socket.recv_from(&mut buf).await.ok()?;
+            if lan_address(peer.ip()) && peer.port() == PORT && buf[..len] == expected {
+                return Some(peer.ip().to_string());
+            }
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+async fn answer_discovery(access: watch::Sender<Access>) {
+    let Ok(socket) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, PORT)).await else {
+        return;
+    };
+    let mut buf = [0; 64];
+    while let Ok((len, peer)) = socket.recv_from(&mut buf).await {
+        if len != 43 || !buf.starts_with(b"ryanengine:") || !lan_address(peer.ip()) {
+            continue;
+        }
+        let path = access.borrow().path.clone();
+        if let Some(path) = path {
+            let _ = socket.send_to(&proof(&buf[..len], &path), peer).await;
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn start_phone_relay(host: tauri::State<'_, Host>) -> Result<String, String> {
-    let mut task = host.0.lock().await;
-    if let Some(existing) = task.take() {
-        existing.abort();
-        let _ = existing.await;
+    #[cfg(not(windows))]
+    {
+        let mut task = host.task.lock().await;
+        if task.is_none() {
+            let local = TcpListener::bind((Ipv4Addr::LOCALHOST, PORT))
+                .await
+                .map_err(|_| "Port 8765 is busy on this device.")?;
+            *task = Some(tauri::async_runtime::spawn(serve(
+                local,
+                host.access.clone(),
+            )));
+        }
     }
-    let local = TcpListener::bind((Ipv4Addr::LOCALHOST, PORT))
-        .await
-        .map_err(|_| "Port 8765 is busy on this device. Stop any existing relay first.")?;
-    *task = Some(tokio::spawn(serve(vec![(local, None)], true)));
+    host.access.send_replace(Access {
+        phone: true,
+        path: None,
+    });
     Ok(format!("ws://127.0.0.1:{PORT}"))
 }
 
@@ -135,7 +234,7 @@ pub async fn stop_phone_relay(host: tauri::State<'_, Host>) -> Result<(), String
 }
 
 pub async fn shutdown_host(host: &Host) {
-    if let Some(task) = host.0.lock().await.take() {
+    if let Some(task) = host.task.lock().await.take() {
         task.abort();
         let _ = task.await;
     }
@@ -143,46 +242,69 @@ pub async fn shutdown_host(host: &Host) {
 
 #[tauri::command]
 pub async fn stop_host(host: tauri::State<'_, Host>) -> Result<(), String> {
+    host.access.send_replace(Access::default());
+    #[cfg(not(windows))]
     shutdown_host(&host).await;
     Ok(())
 }
 
-type Board = watch::Sender<Option<String>>;
-type MoveCmdTx = broadcast::Sender<String>;
-
-async fn serve(listeners: Vec<(TcpListener, Option<String>)>, allow_phone_auto_move: bool) {
-    let (board, _) = watch::channel(None);
-    let (move_tx, _) = broadcast::channel::<String>(16);
-    let mut tasks = JoinSet::new();
-    for (listener, path) in listeners {
-        let board = board.clone();
-        let move_tx = move_tx.clone();
-        tasks.spawn(async move {
-            let mut clients = JoinSet::new();
-            loop {
-                tokio::select! {
-                    Some(_) = clients.join_next(), if !clients.is_empty() => (),
-                    socket = listener.accept() => {
-                        let Ok((socket, _)) = socket else { break };
-                        let _ = socket.set_nodelay(true);
-                        if clients.len() < 64 {
-                            clients.spawn(client(
-                                socket,
-                                path.clone(),
-                                board.clone(),
-                                move_tx.clone(),
-                                allow_phone_auto_move,
-                            ));
-                        }
-                    }
-                }
-            }
-        });
-    }
-    while tasks.join_next().await.is_some() {}
+#[derive(Default)]
+struct Board {
+    raw: Option<Value>,
+    snapshot: Option<Value>,
 }
 
-fn clean_board(msg: &Value, source_tag: &str) -> Option<String> {
+impl Board {
+    fn current(&self, local: bool) -> Option<String> {
+        if !local {
+            if let Some(full) = &self.snapshot {
+                return Some(full.to_string());
+            }
+        }
+        self.raw.as_ref().map(Value::to_string)
+    }
+}
+
+struct Relay {
+    board: watch::Sender<Board>,
+    bridge: broadcast::Sender<String>,
+    recovery: broadcast::Sender<()>,
+    peers: Mutex<HashMap<String, oneshot::Sender<()>>>,
+}
+
+impl Default for Relay {
+    fn default() -> Self {
+        Self {
+            board: watch::channel(Board::default()).0,
+            bridge: broadcast::channel(16).0,
+            recovery: broadcast::channel(8).0,
+            peers: Mutex::default(),
+        }
+    }
+}
+
+async fn serve(listener: TcpListener, access: watch::Sender<Access>) {
+    let mut clients = JoinSet::new();
+    let relay = Arc::new(Relay::default());
+    let lan = listener.local_addr().is_ok_and(|a| a.ip().is_unspecified());
+    if lan {
+        clients.spawn(answer_discovery(access.clone()));
+    }
+    loop {
+        tokio::select! {
+            Some(_) = clients.join_next(), if !clients.is_empty() => (),
+            socket = listener.accept() => {
+                let Ok((socket, peer)) = socket else { continue };
+                let local = peer.ip().is_loopback();
+                if clients.len() >= 64 || (!local && (!lan_address(peer.ip()) || access.borrow().path.is_none())) { continue; }
+                let _ = socket.set_nodelay(true);
+                clients.spawn(client(socket, local, access.subscribe(), relay.clone()));
+            }
+        }
+    }
+}
+
+fn clean_board(msg: &Value, source_tag: &str) -> Option<Value> {
     if msg["type"] != "board_state" {
         return None;
     }
@@ -194,15 +316,12 @@ fn clean_board(msg: &Value, source_tag: &str) -> Option<String> {
     let side = msg["orientation"]
         .as_str()
         .filter(|s| matches!(*s, "white" | "black"));
-    Some(
-        json!({
-            "type": "board_state",
-            "fen": fen,
-            "orientation": side,
-            "source": source_tag
-        })
-        .to_string(),
-    )
+    Some(json!({
+        "type": "board_state",
+        "fen": fen,
+        "orientation": side,
+        "source": source_tag
+    }))
 }
 
 fn is_valid_uci(uci: &str) -> bool {
@@ -229,7 +348,10 @@ fn clean_phone_move_command(msg: &Value) -> Option<String> {
                 return None;
             }
             let delay_ms = msg["delayMs"].as_u64().unwrap_or(900).min(15_000);
-            let fen = msg["fen"].as_str().map(|s| s.trim()).filter(|s| s.len() <= 128);
+            let fen = msg["fen"]
+                .as_str()
+                .map(|s| s.trim())
+                .filter(|s| s.len() <= 128);
             Some(
                 json!({
                     "type": "play_move",
@@ -248,15 +370,22 @@ fn clean_phone_move_command(msg: &Value) -> Option<String> {
 
 async fn client(
     stream: TcpStream,
-    path: Option<String>,
-    board: Board,
-    move_tx: MoveCmdTx,
-    allow_phone_auto_move: bool,
+    local: bool,
+    mut access: watch::Receiver<Access>,
+    relay: Arc<Relay>,
 ) {
-    let local = path.is_none();
+    let path = if local {
+        "/".to_string()
+    } else {
+        let Some(path) = access.borrow().path.clone() else {
+            return;
+        };
+        path
+    };
+    let limit = if local { 65536 } else { 4096 };
     let config = WebSocketConfig::default()
-        .max_message_size(Some(4096))
-        .max_frame_size(Some(4096));
+        .max_message_size(Some(limit))
+        .max_frame_size(Some(limit));
     let handshake = accept_hdr_async_with_config(
         stream,
         move |req: &Request, res: Response| {
@@ -270,7 +399,7 @@ async fn client(
                             || o.starts_with("extension://"))
                 }
             };
-            if !allowed || req.uri().path() != path.as_deref().unwrap_or("/") {
+            if !allowed || req.uri().path() != path.as_str() {
                 return Err(http::Response::builder().status(403).body(None).unwrap());
             }
             Ok(res)
@@ -290,206 +419,136 @@ async fn client(
         return;
     }
 
-    let source_tag = if allow_phone_auto_move { "phone" } else { "pc" };
-    let mut heartbeat = tokio::time::interval(Duration::from_secs(12));
+    let observer = local && hello["role"] == "observer";
+    if !observer && hello["role"] != "companion" {
+        return;
+    }
+    let mut evicted = None;
+    if !local {
+        let (tx, rx) = oneshot::channel();
+        let peer = hello["peer"]
+            .as_str()
+            .filter(|id| valid_token(id))
+            .map(str::to_string)
+            .unwrap_or_else(|| ws.get_ref().peer_addr().unwrap().ip().to_string());
+        let mut peers = relay.peers.lock().await;
+        peers.retain(|_, sender| !sender.is_closed());
+        // Dropping the old sender wakes its task even while its socket is half-open.
+        peers.insert(peer, tx);
+        evicted = Some(rx);
+    }
+    let mut boards = relay.board.subscribe();
+    boards.mark_changed();
+    let mut bridge = relay.bridge.subscribe();
+    let mut recovery = relay.recovery.subscribe();
+    // Offset the two heartbeats so an idle healthy connection stays fresh (<2s).
+    let mut heartbeat = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_millis(1250),
+        Duration::from_millis(2500),
+    );
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    heartbeat.tick().await; // consume initial immediate tick
     let mut last_seen = tokio::time::Instant::now();
-    const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-
-    if local && hello["role"] == "observer" {
-        let mut move_rx = move_tx.subscribe();
-        loop {
-            tokio::select! {
-                _ = heartbeat.tick() => {
-                    if last_seen.elapsed() > IDLE_TIMEOUT {
-                        break;
-                    }
-                    if !matches!(
-                        timeout(Duration::from_secs(5), ws.send(Message::Ping(Vec::new().into()))).await,
-                        Ok(Ok(()))
-                    ) {
-                        break;
-                    }
+    let mut update = JoinSet::<Option<String>>::new();
+    let mut last_raw = None;
+    let mut last_recover = None;
+    loop {
+        let message = tokio::select! {
+            biased;
+            _ = async { if let Some(rx) = &mut evicted { let _ = rx.await; } }, if !local => break,
+            _ = access.changed() => {
+                if !local { break; }
+                continue;
+            }
+            _ = tokio::time::sleep_until(last_seen + Duration::from_secs(6)) => break,
+            _ = heartbeat.tick() => {
+                if local { Message::Ping(Vec::new().into()) }
+                else { Message::text(r#"{"type":"ping"}"#) }
+            },
+            changed = boards.changed(), if !observer => {
+                if changed.is_err() { break; }
+                let Some(payload) = boards.borrow_and_update().current(local) else {continue};
+                if local {
+                    if last_raw.as_ref() == Some(&payload) { continue; }
+                    last_raw = Some(payload.clone());
                 }
-                cmd = move_rx.recv(), if allow_phone_auto_move => {
-                    match cmd {
-                        Ok(payload) => {
-                            if !matches!(
-                                timeout(Duration::from_secs(5), ws.send(Message::text(payload))).await,
-                                Ok(Ok(()))
-                            ) {
-                                break;
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-                frame = ws.next() => {
-                    match frame {
-                        Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                        Some(Ok(Message::Pong(_))) => {
-                            last_seen = tokio::time::Instant::now();
-                        }
-                        Some(Ok(Message::Ping(data))) => {
-                            last_seen = tokio::time::Instant::now();
-                            let _ = timeout(Duration::from_secs(3), ws.send(Message::Pong(data))).await;
-                        }
-                        Some(Ok(Message::Text(raw))) => {
-                            last_seen = tokio::time::Instant::now();
-                            if let Ok(msg) = serde_json::from_str::<Value>(&raw) {
-                                if msg["type"] == "ping" {
-                                    let pong = json!({ "type": "pong", "t": msg["t"] }).to_string();
-                                    if !matches!(
-                                        timeout(Duration::from_secs(3), ws.send(Message::text(pong))).await,
-                                        Ok(Ok(()))
-                                    ) {
-                                        break;
-                                    }
-                                    continue;
-                                }
-                                if let Some(payload) = clean_board(&msg, source_tag) {
-                                    board.send_if_modified(|current| {
-                                        if current.as_ref() == Some(&payload) {
-                                            return false;
-                                        }
-                                        *current = Some(payload);
+                Message::text(payload)
+            }
+            cmd = bridge.recv(), if observer => {
+                let Ok(payload) = cmd else {continue};
+                Message::text(payload)
+            }
+            _ = recovery.recv(), if local && !observer => Message::text(r#"{"type":"recover"}"#),
+            Some(result) = update.join_next(), if !update.is_empty() => {
+                Message::text(json!({"type":"release","tag":result.ok().flatten()}).to_string())
+            }
+            frame = ws.next() => {
+                let Some(Ok(frame)) = frame else {break};
+                last_seen = tokio::time::Instant::now();
+                match frame {
+                    Message::Close(_) => break,
+                    Message::Ping(data) => Message::Pong(data),
+                    Message::Text(raw) => {
+                        let Ok(msg) = serde_json::from_str::<Value>(&raw) else {continue};
+                        let phone = access.borrow().phone;
+                        match msg["type"].as_str() {
+                            Some("ping") => Message::text(json!({"type":"pong","t":msg["t"]}).to_string()),
+                            Some("board_state") if observer => {
+                                if let Some(raw) = clean_board(&msg, if phone {"phone"} else {"pc"}) {
+                                    relay.board.send_if_modified(|state| {
+                                        if state.raw.as_ref() == Some(&raw) {return false}
+                                        *state = Board { raw: Some(raw), snapshot: None };
                                         true
                                     });
                                 }
+                                continue;
+                            }
+                            Some("snapshot") if local && !observer && !phone => {
+                                relay.board.send_if_modified(|state| {
+                                    let Some(raw) = &state.raw else {return false};
+                                    if raw["fen"] != msg["bridgeFen"] || raw["orientation"] != msg["orientation"] ||
+                                        !msg["moves"].is_array() || !msg["fen"].is_string() { return false; }
+                                    let mut full = msg;
+                                    full["type"] = json!("board_state");
+                                    full["source"] = json!("pc");
+                                    if state.snapshot.as_ref() == Some(&full) { return false; }
+                                    state.snapshot = Some(full);
+                                    true
+                                });
+                                continue;
+                            }
+                            Some("recover") if !local => {
+                                if last_recover.is_none_or(|t| last_seen.duration_since(t) >= Duration::from_secs(1)) {
+                                    last_recover = Some(last_seen);
+                                    let _ = relay.bridge.send(r#"{"type":"request_board"}"#.into());
+                                    let _ = relay.recovery.send(());
+                                }
+                                let Some(payload) = relay.board.borrow().current(false) else {continue};
+                                Message::text(payload)
+                            }
+                            #[cfg(windows)]
+                            Some("check_update") if !observer && update.is_empty() => {
+                                update.spawn(async {latest_version().await.ok()});
+                                continue;
+                            }
+                            _ => {
+                                if phone && local && !observer {
+                                    if let Some(cmd) = clean_phone_move_command(&msg) {
+                                        let _ = relay.bridge.send(cmd);
+                                    }
+                                }
+                                continue;
                             }
                         }
-                        _ => (),
                     }
+                    _ => continue,
                 }
             }
-        }
-    } else if hello["role"] == "companion" {
-        let mut rx = board.subscribe();
-        rx.mark_changed();
-        #[cfg(windows)]
-        let mut update = JoinSet::new();
-        loop {
-            #[cfg(windows)]
-            let outgoing = tokio::select! {
-                _ = heartbeat.tick() => {
-                    if last_seen.elapsed() > IDLE_TIMEOUT {
-                        break;
-                    }
-                    if !matches!(
-                        timeout(Duration::from_secs(5), ws.send(Message::Ping(Vec::new().into()))).await,
-                        Ok(Ok(()))
-                    ) {
-                        break;
-                    }
-                    None
-                }
-                changed = rx.changed() => {
-                    if changed.is_err() { break; }
-                    rx.borrow_and_update().clone()
-                },
-                frame = ws.next() => {
-                    match frame {
-                        Some(Ok(Message::Pong(_))) => {
-                            last_seen = tokio::time::Instant::now();
-                            None
-                        }
-                        Some(Ok(Message::Ping(data))) => {
-                            last_seen = tokio::time::Instant::now();
-                            let _ = timeout(Duration::from_secs(3), ws.send(Message::Pong(data))).await;
-                            None
-                        }
-                        Some(Ok(Message::Text(raw))) => {
-                            last_seen = tokio::time::Instant::now();
-                            if update.is_empty() && raw == r#"{"type":"check_update"}"# {
-                                update.spawn(latest_version());
-                                None
-                            } else if let Ok(msg) = serde_json::from_str::<Value>(&raw) {
-                                if msg["type"] == "ping" {
-                                    Some(json!({ "type": "pong", "t": msg["t"] }).to_string())
-                                } else {
-                                    if allow_phone_auto_move && local {
-                                        if let Some(cmd) = clean_phone_move_command(&msg) {
-                                            let _ = move_tx.send(cmd);
-                                        }
-                                    }
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        },
-                        Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                        _ => None,
-                    }
-                },
-                Some(result) = update.join_next(), if !update.is_empty() => {
-                    let tag = result.ok().and_then(Result::ok);
-                    Some(json!({"type":"release","tag":tag}).to_string())
-                }
-            };
-
-            #[cfg(not(windows))]
-            let outgoing = tokio::select! {
-                _ = heartbeat.tick() => {
-                    if last_seen.elapsed() > IDLE_TIMEOUT {
-                        break;
-                    }
-                    if !matches!(
-                        timeout(Duration::from_secs(5), ws.send(Message::Ping(Vec::new().into()))).await,
-                        Ok(Ok(()))
-                    ) {
-                        break;
-                    }
-                    None
-                }
-                changed = rx.changed() => {
-                    if changed.is_err() { break; }
-                    rx.borrow_and_update().clone()
-                },
-                frame = ws.next() => {
-                    match frame {
-                        Some(Ok(Message::Pong(_))) => {
-                            last_seen = tokio::time::Instant::now();
-                            None
-                        }
-                        Some(Ok(Message::Ping(data))) => {
-                            last_seen = tokio::time::Instant::now();
-                            let _ = timeout(Duration::from_secs(3), ws.send(Message::Pong(data))).await;
-                            None
-                        }
-                        Some(Ok(Message::Text(raw))) => {
-                            last_seen = tokio::time::Instant::now();
-                            if let Ok(msg) = serde_json::from_str::<Value>(&raw) {
-                                if msg["type"] == "ping" {
-                                    Some(json!({ "type": "pong", "t": msg["t"] }).to_string())
-                                } else {
-                                    if allow_phone_auto_move && local {
-                                        if let Some(cmd) = clean_phone_move_command(&msg) {
-                                            let _ = move_tx.send(cmd);
-                                        }
-                                    }
-                                    None
-                                }
-                            } else {
-                                None
-                            }
-                        },
-                        Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                        _ => None,
-                    }
-                }
-            };
-
-            if let Some(payload) = outgoing {
-                if !matches!(
-                    timeout(Duration::from_secs(5), ws.send(Message::text(payload))).await,
-                    Ok(Ok(()))
-                ) {
-                    break;
-                }
-            }
+        };
+        if !matches!(
+            timeout(Duration::from_secs(2), ws.send(message)).await,
+            Ok(Ok(()))
+        ) {
+            break;
         }
     }
 }
@@ -499,13 +558,33 @@ mod tests {
     use super::*;
     use tokio_tungstenite::connect_async;
 
+    async fn serve_test(listeners: Vec<(TcpListener, Option<String>)>, phone: bool) {
+        let relay = Arc::new(Relay::default());
+        let mut tasks = JoinSet::new();
+        for (listener, path) in listeners {
+            let relay = relay.clone();
+            let local = path.is_none();
+            let access = watch::channel(Access { path, phone }).0;
+            tasks.spawn(async move {
+                let mut clients = JoinSet::new();
+                while let Ok((socket, _)) = listener.accept().await {
+                    clients.spawn(client(socket, local, access.subscribe(), relay.clone()));
+                }
+            });
+        }
+        while tasks.join_next().await.is_some() {}
+    }
+
     #[tokio::test]
     async fn local_observer_and_paired_phone_readonly_pc() {
         let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let remote = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let pc = format!("ws://{}", local.local_addr().unwrap());
         let phone = format!("ws://{}", remote.local_addr().unwrap());
-        let task = tokio::spawn(serve(vec![(local, None), (remote, Some("/pair".into()))], false));
+        let task = tokio::spawn(serve_test(
+            vec![(local, None), (remote, Some("/pair".into()))],
+            false,
+        ));
         assert!(connect_async(&phone).await.is_err());
         let (mut publisher, _) = connect_async(&pc).await.unwrap();
         publisher
@@ -537,9 +616,77 @@ mod tests {
                 .unwrap(),
             first
         );
+        let snapshot = json!({
+            "type":"snapshot","bridgeFen":"4k3/8/8/8/8/8/8/4K3 w - - 0 1",
+            "fen":"4k3/8/8/8/8/8/8/4K3 w - - 0 1","orientation":"white",
+            "moves":["e2e4"],"turn":"w","mode":"human-weighted",
+            "evalWhiteCp":12,"suggestion":{"uci":"e1d1"}
+        });
+        desktop
+            .send(Message::text(snapshot.to_string()))
+            .await
+            .unwrap();
+        let full = timeout(Duration::from_secs(1), paired.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let data: Value = serde_json::from_str(full.to_text().unwrap()).unwrap();
+        for key in ["fen", "moves", "turn", "mode", "evalWhiteCp", "suggestion"] {
+            assert_eq!(data[key], snapshot[key]);
+        }
+        let (mut replacement, _) = connect_async(format!("{phone}/pair")).await.unwrap();
+        replacement
+            .send(Message::text(r#"{"type":"hello","role":"companion"}"#))
+            .await
+            .unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(1), replacement.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            full
+        );
+        assert!(!matches!(
+            timeout(Duration::from_secs(1), paired.next())
+                .await
+                .unwrap(),
+            Some(Ok(Message::Text(_)))
+        ));
+        replacement
+            .send(Message::text(r#"{"type":"recover"}"#))
+            .await
+            .unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(1), replacement.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            full
+        );
+        assert_eq!(
+            timeout(Duration::from_secs(1), desktop.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            Message::text(r#"{"type":"recover"}"#)
+        );
+        assert_eq!(
+            timeout(Duration::from_secs(1), publisher.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            Message::text(r#"{"type":"request_board"}"#)
+        );
         // Zero-Automation check: play_move on PC relay must NEVER be forwarded to observer!
         desktop
-            .send(Message::text(r#"{"type":"play_move","uci":"e2e4","delayMs":500}"#))
+            .send(Message::text(
+                r#"{"type":"play_move","uci":"e2e4","delayMs":500}"#,
+            ))
             .await
             .unwrap();
         assert!(timeout(Duration::from_millis(150), publisher.next())
@@ -552,7 +699,7 @@ mod tests {
     async fn phone_localhost_relay_forwards_valid_play_move() {
         let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", local.local_addr().unwrap());
-        let task = tokio::spawn(serve(vec![(local, None)], true));
+        let task = tokio::spawn(serve_test(vec![(local, None)], true));
 
         let (mut observer, _) = connect_async(&url).await.unwrap();
         observer
@@ -588,7 +735,7 @@ mod tests {
     async fn observer_and_companion_ping_receive_pong() {
         let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", local.local_addr().unwrap());
-        let task = tokio::spawn(serve(vec![(local, None)], false));
+        let task = tokio::spawn(serve_test(vec![(local, None)], false));
 
         let (mut observer, _) = connect_async(&url).await.unwrap();
         observer

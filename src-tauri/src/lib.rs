@@ -146,6 +146,9 @@ pub fn run() {
             use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
             use tauri::Manager;
 
+            #[cfg(windows)]
+            relay::listen_on_startup(app.state::<relay::Host>().inner());
+
             let open_item = MenuItem::with_id(app, "open", "Open RyanEngine", true, None::<&str>)?;
             let status_item = MenuItem::with_id(
                 app,
@@ -240,6 +243,7 @@ pub fn run() {
         relay::interfaces,
         relay::start_host,
         relay::stop_host,
+        relay::discover_host,
         relay::start_phone_relay,
         relay::stop_phone_relay,
         relay::latest_version,
@@ -268,6 +272,7 @@ pub fn run() {
         set_tray_relay_status,
         quit_app,
         relay::stop_host,
+        relay::discover_host,
         relay::start_phone_relay,
         relay::stop_phone_relay,
         overlay::check_overlay_permission,

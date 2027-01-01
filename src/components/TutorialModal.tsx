@@ -170,7 +170,7 @@ export const TutorialModal: React.FC<TutorialModalProps> = ({ open, onClose }) =
               Use engine help only where permitted.</li>
           </ol>
           <p className="modal-hint">Still waiting? Check the extension is enabled, refresh the board tab, close extra boards
-            and check that both devices are on the selected private network. Scan a fresh code after restarting sync.</p>
+            and check that both devices are on the selected private network. Tap Reconnect / Resync on the phone. Scan a fresh code if you stopped PC sync.</p>
           <button type="button" className="btn-secondary guide-action" onClick={() => { setQuery('Sync'); setTab('help'); }}>Troubleshoot sync</button>
         </> : <>
         <div key={step} className="tutorial-diagram-wrap mt-12">{card.diagram}</div>

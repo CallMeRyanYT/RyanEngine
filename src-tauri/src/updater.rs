@@ -765,6 +765,9 @@ pub async fn download_and_install_update(
             );
         }
         let path_str = destination.to_string_lossy().into_owned();
+        if !crate::overlay::android_jni::call_bool_str("compatibleUpdate", &path_str)? {
+            return Err("Update blocked. The APK must be a newer RyanEngine build signed by the same certificate as this installation. Check whether you installed a debug build.".into());
+        }
         let launched = crate::overlay::android_jni::call_bool_str("installApk", &path_str)?;
         if !launched {
             return Err("Could not open Android package installer for downloaded APK.".into());

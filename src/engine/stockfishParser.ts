@@ -477,7 +477,7 @@ export class StockfishUciController implements IUciEngine {
       job.cleanup();
       job.reject(createAbortError('Engine disposed'));
     }
-    this.transport.send('quit');
+    try { this.transport.send('quit'); } catch { /* Already failed during boot. */ }
     this.unsubscribe?.();
     this.transport.dispose?.();
     this.ready = false;

@@ -3,6 +3,7 @@ package com.ryanengine.app
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -205,6 +206,21 @@ object OverlayBridge {
         ctx.startActivity(fallback)
       }
     }
+  }
+
+  @Suppress("DEPRECATION")
+  @JvmStatic
+  fun compatibleUpdate(filePath: String): Boolean {
+    val ctx = appContext ?: return false
+    return try {
+      val pm = ctx.packageManager
+      val current = pm.getPackageInfo(ctx.packageName, PackageManager.GET_SIGNATURES)
+      val next = pm.getPackageArchiveInfo(filePath, PackageManager.GET_SIGNATURES) ?: return false
+      val newer = if (Build.VERSION.SDK_INT >= 28) next.longVersionCode > current.longVersionCode
+                  else next.versionCode > current.versionCode
+      newer && next.packageName == ctx.packageName && current.signatures?.size == 1 &&
+        next.signatures?.singleOrNull() == current.signatures?.first()
+    } catch (_: Exception) { false }
   }
 
   @JvmStatic

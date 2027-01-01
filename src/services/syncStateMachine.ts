@@ -12,7 +12,41 @@ import {
   type EngineSuggestion,
 } from '../engine';
 
+export interface GameSnapshot {
+  bridgeFen: string;
+  fen: string;
+  orientation?: 'white' | 'black';
+  initialFen: string;
+  moves: string[];
+  turn: Color;
+  mode: string;
+  settings?: string;
+  matchOutcome: string;
+  evalWhiteCp: number | null;
+  evalWhiteMate: number | null;
+  suggestion: EngineSuggestion | null;
+}
+
+// Only install a history that can be legally replayed to the reported position.
+// This also restores repetition detection when the phone missed several plies.
+export function replaySnapshot(snapshot: GameSnapshot) {
+  try {
+    const board = new Chess(snapshot.initialFen);
+    const history = [board.fen()];
+    const moves = snapshot.moves.map(uci => {
+      const move = board.move(uci);
+      history.push(board.fen());
+      return move;
+    });
+    if (board.fen() !== snapshot.fen || board.turn() !== snapshot.turn) return null;
+    return { history, moves };
+  } catch {
+    return null;
+  }
+}
+
 export interface RelayBoardMessage {
+  snapshot?: GameSnapshot;
   type: 'board_state';
   fen: string;
   orientation?: 'white' | 'black';

@@ -1,4 +1,7 @@
 import java.util.Properties
+import java.security.KeyStore
+import java.security.MessageDigest
+import groovy.json.JsonSlurper
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
@@ -14,6 +17,16 @@ val tauriProperties = Properties().apply {
     }
 }
 
+// Preserve Tauri's shipped 1,005,xxx series across both ABI flavors.
+val appVersion = (JsonSlurper().parse(file("../../../tauri.conf.json")) as Map<*, *>)["version"] as String
+val parts = appVersion.split(".").map { it.toInt() }
+require(parts.size == 3 && parts.all { it >= 0 } && parts[1] < 1000 && parts[2] < 1000)
+val appCode = parts.fold(0L) { code, part -> code * 1000 + part }
+require(appCode in 1005006L..2100000000L)
+val keyFile = file(System.getenv("RYANENGINE_KEYSTORE") ?: System.getProperty("user.home") + "/.android/ryanengine-release.p12")
+val password = System.getenv("RYANENGINE_STORE_PASSWORD")
+val releaseCert = "e93c5a2f03638ffec6b9fdfd234baaefaa2b13cdc813c1377f0b3381cec5526b"
+
 android {
     compileSdk = 36
     namespace = "com.ryanengine.app"
@@ -22,8 +35,17 @@ android {
         applicationId = "com.ryanengine.app"
         minSdk = 24
         targetSdk = 36
-        versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
-        versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
+        versionCode = appCode.toInt()
+        versionName = appVersion
+    }
+    signingConfigs {
+        create("ryanRelease") {
+            storeFile = keyFile
+            storeType = "PKCS12"
+            storePassword = password
+            keyAlias = "ryanengine"
+            keyPassword = password
+        }
     }
     buildTypes {
         getByName("debug") {
@@ -39,7 +61,7 @@ android {
             }
         }
         getByName("release") {
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("ryanRelease")
             optimization {
                enable = true
             }
@@ -79,6 +101,27 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test.ext:junit:1.1.4")
     androidTestImplementation("androidx.test.espresso:espresso-core:3.5.0")
+}
+
+val verifyReleaseIdentity = tasks.register("verifyReleaseIdentity") {
+    doLast {
+        require(tauriProperties.getProperty("tauri.android.versionName") == appVersion &&
+            tauriProperties.getProperty("tauri.android.versionCode") == appCode.toString()) {
+            "Tauri version mismatch. Regenerate tauri.properties with tauri android build."
+        }
+        require(!password.isNullOrBlank() && keyFile.isFile) { "Missing RyanEngine release keystore or RYANENGINE_STORE_PASSWORD" }
+        val store = KeyStore.getInstance("PKCS12")
+        keyFile.inputStream().use { store.load(it, password!!.toCharArray()) }
+        require(store.isKeyEntry("ryanengine"))
+        val digest = MessageDigest.getInstance("SHA-256").digest(store.getCertificate("ryanengine").encoded)
+            .joinToString("") { "%02x".format(it) }
+        require(digest == releaseCert) { "Unexpected RyanEngine signing certificate" }
+        logger.lifecycle("RyanEngine $appVersion ($appCode) signing certificate SHA-256 $digest")
+    }
+}
+tasks.matching { (it.name.startsWith("pre") && it.name.endsWith("ReleaseBuild")) ||
+    (it.name.startsWith("validateSigning") && it.name.endsWith("Release")) }.configureEach {
+    dependsOn(verifyReleaseIdentity)
 }
 
 apply(from = file("tauri.build.gradle.kts"))

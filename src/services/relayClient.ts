@@ -1,4 +1,5 @@
-import type { RelayBoardMessage } from './syncStateMachine';
+import { invoke } from '@tauri-apps/api/core';
+import type { RelayBoardMessage, GameSnapshot } from './syncStateMachine';
 
 export type RelayConnectionState =
   | 'disconnected'
@@ -8,6 +9,9 @@ export type RelayConnectionState =
 
 export interface RelayClientCallbacks {
   onStatusChange: (status: RelayConnectionState, detail?: string) => void;
+  onActivity?: (at: number) => void;
+  onAddressChange?: (url: string) => void;
+  onRecover?: () => void;
   onBoardUpdate: (msg: RelayBoardMessage) => void;
 }
 
@@ -26,7 +30,7 @@ function isTauriRuntime(): boolean {
  * - Inside Tauri v2 (Windows .exe & Android .apk): uses `@tauri-apps/plugin-websocket`
  *   (registered in src-tauri/src/lib.rs with `websocket:allow-connect` & `websocket:allow-send`).
  * - Inside plain browser preview (`npm run dev`): falls back cleanly to standard `WebSocket`.
- * - Exponential backoff reconnect (`1s -> 1.5s -> 2.25s -> 3s`, capped at `3s`) if the phone
+ * - Exponential backoff reconnect (`500ms -> 1s -> 2s`, capped at `2s`) if the phone
  *   screen sleeps or Wi-Fi briefly drops, plus immediate reconnect on window wake/online.
  */
 export class RelayClient {
@@ -42,10 +46,15 @@ export class RelayClient {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private pongTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
-  private backoffMs = 300;
-  private readonly minBackoffMs = 300;
+  private readonly hello = JSON.stringify({
+    type: 'hello', role: 'companion', client: 'ryanengine',
+    peer: Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join(''),
+  });
+  private pendingRecovery = false;
+  private backoffMs = 500;
+  private readonly minBackoffMs = 500;
   private readonly maxBackoffMs = 2000;
-  private readonly heartbeatIntervalMs = 6000;
+  private readonly heartbeatIntervalMs = 2500;
   private readonly pongDeadlineMs = 4000;
 
   constructor(callbacks: RelayClientCallbacks) {
@@ -123,6 +132,7 @@ export class RelayClient {
   }
 
   public connect(rawUrl: string): void {
+    this.pendingRecovery = false;
     const normalized = this.normalizeUrl(rawUrl);
     if (!normalized) {
       this.desiredConnected = false;
@@ -171,33 +181,26 @@ export class RelayClient {
     this.callbacks.onStatusChange(next, detail);
   }
 
+  public recover(): void {
+    if (!this.desiredConnected) return;
+    this.pendingRecovery = true;
+    this.handleNetworkWake();
+  }
+
+  public publish(snapshot: GameSnapshot): void {
+    if (this.status !== 'connected') return;
+    this.sendControl({ ...snapshot, type: 'snapshot' });
+  }
+
   private handleNetworkWake = (): void => {
     if (!this.desiredConnected) return;
-    if (this.status === 'connected') {
-      // Probe liveness immediately so silent zombie sockets on Wi-Fi handoff reconnect fast
-      this.sendHeartbeatPing(2000);
-      return;
-    }
-    if (this.reconnectTimer !== null) {
-      this.backoffMs = this.minBackoffMs;
-      this.clearReconnectTimer();
-      void this.openSocket();
-    }
+    this.backoffMs = this.minBackoffMs;
+    this.setStatus('reconnecting');
+    void this.openSocket();
   };
 
   private handleVisibilityWake = (): void => {
-    if (typeof document === 'undefined' || document.visibilityState !== 'visible') return;
-    if (!this.desiredConnected) return;
-    if (this.status === 'connected') {
-      // Immediately probe liveness on phone/tab wake so dead sockets don't freeze updates!
-      this.sendHeartbeatPing(2000);
-      return;
-    }
-    if (this.reconnectTimer !== null) {
-      this.backoffMs = this.minBackoffMs;
-      this.clearReconnectTimer();
-      void this.openSocket();
-    }
+    if (document.visibilityState === 'visible') this.handleNetworkWake();
   };
 
   private clearReconnectTimer(): void {
@@ -218,66 +221,61 @@ export class RelayClient {
     }
   }
 
+  // Start the deadline on connect and renew it only on incoming traffic.
+  // Outgoing pings must never postpone detection of a half-open socket.
+  private armDeadline(): void {
+    const gen = this.generation;
+    if (this.pongTimeoutTimer !== null) clearTimeout(this.pongTimeoutTimer);
+    this.pongTimeoutTimer = setTimeout(() => {
+      if (gen === this.generation) this.retry('Relay unresponsive');
+    }, this.pongDeadlineMs);
+  }
+
   private markActivity(): void {
-    if (this.pongTimeoutTimer !== null) {
-      clearTimeout(this.pongTimeoutTimer);
-      this.pongTimeoutTimer = null;
-    }
+    this.backoffMs = this.minBackoffMs;
+    this.callbacks.onActivity?.(Date.now());
+    this.armDeadline();
   }
 
   private startHeartbeat(): void {
-    this.clearHeartbeatTimers();
+    this.armDeadline();
+    if (this.pendingRecovery) this.sendControl({ type: 'recover' });
+    if (this.status !== 'connected') return;
+    this.sendControl({ type: 'ping', t: Date.now() });
+    if (this.status !== 'connected') return;
     this.heartbeatTimer = setInterval(() => {
-      if (this.status === 'connected' && this.desiredConnected) {
-        this.sendHeartbeatPing(this.pongDeadlineMs);
-      }
+      this.sendControl({ type: 'ping', t: Date.now() });
     }, this.heartbeatIntervalMs);
   }
 
-  private sendHeartbeatPing(deadlineMs: number): void {
-    if (this.status !== 'connected' || !this.desiredConnected) return;
+  private sendControl(message: object): void {
     const gen = this.generation;
-    const ping = JSON.stringify({ type: 'ping', t: Date.now() });
-
-    const armDeadline = () => {
-      if (this.pongTimeoutTimer !== null) return;
-      this.pongTimeoutTimer = setTimeout(() => {
-        if (this.generation !== gen || !this.desiredConnected) return;
-        // No pong/traffic arrived in time — socket is a silent zombie; tear down & reconnect!
-        this.disconnectInternal();
-        this.backoffMs = this.minBackoffMs;
-        this.scheduleReconnect('Relay unresponsive — reconnecting');
-      }, deadlineMs);
-    };
-
+    const data = JSON.stringify(message);
     try {
       if (this.tauriWs) {
-        armDeadline();
-        void this.tauriWs.send(ping).catch(() => {
-          if (this.generation !== gen) return;
-          this.disconnectInternal();
-          this.backoffMs = this.minBackoffMs;
-          this.scheduleReconnect('Socket send failed');
+        void this.tauriWs.send(data).catch(() => {
+          if (gen === this.generation) this.retry('Socket send failed');
         });
-      } else if (this.browserWs) {
-        if (
-          typeof this.browserWs.readyState === 'number' &&
-          this.browserWs.readyState !== WebSocket.OPEN
-        ) {
-          this.disconnectInternal();
-          this.backoffMs = this.minBackoffMs;
-          this.scheduleReconnect('Socket not open');
-          return;
-        }
-        armDeadline();
-        this.browserWs.send(ping);
-      }
+      } else this.browserWs?.send(data);
     } catch {
-      if (this.generation !== gen) return;
-      this.disconnectInternal();
-      this.backoffMs = this.minBackoffMs;
-      this.scheduleReconnect('Socket send error');
+      this.retry('Socket send failed');
     }
+  }
+
+  private retry(reason: string): void {
+    this.disconnectInternal();
+    this.scheduleReconnect(reason);
+  }
+
+  private async rediscover(gen: number): Promise<void> {
+    const url = new URL(this.url);
+    if (!isTauriRuntime() || !/^\/[0-9a-f]{32}$/i.test(url.pathname)) return;
+    const ip = await invoke<string | null>('discover_host', { token: url.pathname.slice(1) })
+      .catch(() => null);
+    if (!ip || gen !== this.generation || ip === url.hostname) return;
+    url.hostname = ip;
+    this.url = url.href;
+    this.callbacks.onAddressChange?.(this.url);
   }
 
   private disconnectInternal(): void {
@@ -324,8 +322,9 @@ export class RelayClient {
     this.setStatus('reconnecting', reason ?? `Retrying in ${(this.backoffMs / 1000).toFixed(1)}s`);
     this.clearReconnectTimer();
 
+    void this.rediscover(this.generation);
     const waitMs = this.backoffMs;
-    this.backoffMs = Math.min(this.maxBackoffMs, Math.round(this.backoffMs * 1.5));
+    this.backoffMs = Math.min(this.maxBackoffMs, Math.round(this.backoffMs * 2));
     this.reconnectTimer = setTimeout(() => {
       if (this.desiredConnected) {
         void this.openSocket();
@@ -337,7 +336,16 @@ export class RelayClient {
     this.markActivity();
     try {
       const parsed = JSON.parse(rawText);
+      if (parsed?.type === 'ping') {
+        this.sendControl({ type: 'pong', t: parsed.t });
+        return;
+      }
+      if (parsed?.type === 'recover') {
+        this.callbacks.onRecover?.();
+        return;
+      }
       if (parsed?.type === 'pong') {
+        this.pendingRecovery = false;
         return;
       }
       if (parsed?.type === 'release') {
@@ -348,6 +356,7 @@ export class RelayClient {
         this.callbacks.onBoardUpdate({
           type: 'board_state',
           fen: parsed.fen,
+          snapshot: Array.isArray(parsed.moves) && parsed.moves.length <= 2048 ? parsed : undefined,
           orientation:
             parsed.orientation === 'white' || parsed.orientation === 'black'
               ? parsed.orientation
@@ -366,6 +375,7 @@ export class RelayClient {
     this.disconnectInternal();
     this.setStatus(this.status === 'reconnecting' ? 'reconnecting' : 'connecting');
 
+    this.armDeadline();
     if (isTauriRuntime()) {
       await this.openTauriSocket();
     } else {
@@ -386,7 +396,6 @@ export class RelayClient {
       }
 
       this.tauriWs = ws;
-      this.backoffMs = this.minBackoffMs;
       this.setStatus('connected', this.url);
 
       this.tauriUnlisten = ws.addListener((msg) => {
@@ -400,7 +409,7 @@ export class RelayClient {
           this.scheduleReconnect('Relay closed');
         }
       });
-      await ws.send(JSON.stringify({ type: 'hello', role: 'companion', client: 'ryanengine' }));
+      await ws.send(this.hello);
       if (this.tauriWs === ws) {
         this.startHeartbeat();
       }
@@ -420,10 +429,9 @@ export class RelayClient {
 
       ws.onopen = () => {
         if (this.browserWs !== ws) return;
-        this.backoffMs = this.minBackoffMs;
         this.setStatus('connected', this.url);
         try {
-          ws.send(JSON.stringify({ type: 'hello', role: 'companion', client: 'ryanengine' }));
+          ws.send(this.hello);
           this.startHeartbeat();
         } catch {
           ws.close();
@@ -446,7 +454,7 @@ export class RelayClient {
         this.scheduleReconnect('Connection lost');
       };
     } catch (err) {
-      this.scheduleReconnect(err instanceof Error ? err.message : 'WebSocket error');
+      this.retry(err instanceof Error ? err.message : 'WebSocket error');
     }
   }
 }

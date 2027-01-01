@@ -72,18 +72,18 @@ describe('relay lifecycle', () => {
     first.onopen!();
 
     // Healthy cycle: pong clears deadline -> socket stays alive
-    vi.advanceTimersByTime(6000);
+    vi.advanceTimersByTime(2500);
     expect(first.send).toHaveBeenCalledWith(expect.stringContaining('"type":"ping"'));
     first.onmessage!({ data: JSON.stringify({ type: 'pong', t: 1 }) });
-    vi.advanceTimersByTime(5000);
+    vi.advanceTimersByTime(3999);
     expect(FakeSocket.instances).toHaveLength(1);
     expect(client.getStatus()).toBe('connected');
 
     // Zombie cycle: no pong arrives after next ping -> tears down and reconnects automatically
-    vi.advanceTimersByTime(6000);
+    vi.advanceTimersByTime(1);
     expect(first.close).toHaveBeenCalledOnce();
     expect(client.getStatus()).toBe('reconnecting');
-    vi.advanceTimersByTime(400);
+    vi.advanceTimersByTime(500);
     expect(FakeSocket.instances).toHaveLength(2);
     client.dispose();
   });

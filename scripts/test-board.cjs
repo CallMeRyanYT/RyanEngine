@@ -148,7 +148,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         await drag(move.slice(0, 2), move.slice(2));
       }
     }
-    await p.getByText('Draw · Threefold repetition', { exact: true }).waitFor();
+    await p.getByRole('region', { name: 'Interactive Chessboard' }).getByText('Draw · Threefold repetition', { exact: true }).waitFor();
     await click('Undo');
     await p.locator('[data-state=draw]').waitFor({ state: 'detached' });
     await click('New game');
@@ -276,7 +276,22 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     const { Chess } = require('chess.js');
     const live = new Chess();
     let relay;
-    await p.routeWebSocket('ws://127.0.0.1:8765/**', ws => { relay = ws; });
+    let recoveries = 0;
+    await p.routeWebSocket('ws://127.0.0.1:8765/**', ws => {
+      relay = ws;
+      ws.onMessage(raw => {
+        const msg = JSON.parse(raw);
+        if (msg.type === 'ping') ws.send(JSON.stringify({ type: 'pong', t: msg.t }));
+        if (msg.type === 'recover') {
+          recoveries++;
+          ws.send(JSON.stringify({
+            type: 'board_state', fen: live.fen(), orientation: 'white',
+            moves: live.history({ verbose: true }).map(m => m.lan), initialFen: new Chess().fen(),
+            turn: live.turn(), mode: 'human-weighted', matchOutcome: 'normal',
+          }));
+        }
+      });
+    });
     await settings();
     await p.getByRole('tab', { name: 'PC Sync' }).click();
     await p.getByLabel('PC relay URL').fill('ws://127.0.0.1:8765/');
@@ -300,6 +315,42 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     await btn('Match outcome · Normal').waitFor();
     await sq('e2').locator('.board-sq__piece').waitFor();
     console.log('Live Sync keeps the mode mid-game and resets at a fresh start position');
+    for (const move of ['e4', 'e5', 'Nf3', 'Nc6']) live.move(move);
+    await p.setViewportSize({ width: 360, height: 780 });
+    await click('Reconnect / Resync · Live');
+    await sq('c6').locator('.board-sq__piece').waitFor();
+    await piece('f3');
+    assert.equal(recoveries, 1);
+    await snap('resynced');
+    console.log('Phone header recovery restored a four-ply snapshot');
+    // Drop the next Maia request in a real WebView-like browser. A replacement
+    // worker must reanalyze this same off-book position without any user input.
+    await p.evaluate(() => {
+      const send = Worker.prototype.postMessage;
+      const terminate = Worker.prototype.terminate;
+      let stalled;
+      window.dropped = false;
+      window.replaced = false;
+      Worker.prototype.postMessage = function (msg, ...args) {
+        if (!stalled && msg?.type === 'predict') {
+          stalled = this;
+          window.dropped = true;
+          return;
+        }
+        return send.call(this, msg, ...args);
+      };
+      Worker.prototype.terminate = function () {
+        if (stalled === this) window.replaced = true;
+        return terminate.call(this);
+      };
+    });
+    for (const move of ['Bb5', 'a6', 'Ba4', 'Nf6', 'O-O', 'Be7', 'Re1', 'b5']) live.move(move);
+    sendBoard();
+    await p.waitForFunction(() => window.dropped);
+    await p.waitForFunction(() => window.replaced, undefined, { timeout: 12000 });
+    await p.locator('.suggestion-pill[data-state="suggestion"], .suggestion-pill[data-state="blitz"]').waitFor({ timeout: 8000 });
+    await piece('b5');
+    console.log('Hung Maia request recovered with a fresh suggestion');
     assert.deepEqual(errors, []);
   } catch (e) {
     await snap('failed14');

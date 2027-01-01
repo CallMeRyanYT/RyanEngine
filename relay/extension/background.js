@@ -2,7 +2,7 @@
  * RyanEngine Board Relay — Background Service Worker
  *
  * Compatible with Chrome, Edge, Kiwi, Mises, and Firefox (Desktop & Android).
- * - Keeps an active persistent Port from board tabs + 10s WebSocket ping/pong heartbeat
+ * - Keeps an active persistent Port from board tabs + 2.5s WebSocket ping/pong heartbeat
  *   so Chrome Manifest V3 never suspends the worker mid-game or leaves zombie sockets.
  * - PC Sync mode: strictly read-only (PC relay never sends move commands).
  * - Phone Sync mode (127.0.0.1:8765 on Android): optionally forwards explicit
@@ -121,7 +121,7 @@ function startHeartbeat(ws) {
     }
     try {
       ws.send(JSON.stringify({ type: 'ping', t: Date.now() }));
-      if (pongDeadlineTimer !== null) clearTimeout(pongDeadlineTimer);
+      if (pongDeadlineTimer !== null) return;
       pongDeadlineTimer = setTimeout(() => {
         if (socket === ws) {
           // Half-open zombie socket detected — drop & reconnect immediately
@@ -135,7 +135,7 @@ function startHeartbeat(ws) {
       reconnectDelayMs = 250;
       ensureSocket();
     }
-  }, 10000);
+  }, 2500);
 }
 
 function handleRelayMessage(rawText) {
@@ -151,6 +151,11 @@ function handleRelayMessage(rawText) {
   }
   if (!msg || typeof msg !== 'object') return;
   if (msg.type === 'pong') return;
+  if (msg.type === 'request_board') {
+    lastSentSocketPayload = null;
+    requestFreshBoardFromPorts();
+    return;
+  }
 
   // Only honored when originating from Phone Sync localhost relay (`mode: 'phone-auto-move'`)
   if (msg.type === 'play_move' && msg.mode === 'phone-auto-move' && typeof msg.uci === 'string') {

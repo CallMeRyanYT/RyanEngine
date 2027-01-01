@@ -301,8 +301,8 @@ export function SyncPanel(props: SyncProps) {
           ) : (
             <>
               <p className="field-hint mt-8">
-                Scan the QR code from RyanEngine on Windows or paste its LAN URL (
-                <code>ws://&lt;PC-IP&gt;:8765</code>).
+                Scan the QR code from RyanEngine on Windows or paste the complete private link.
+                Your phone remembers it for automatic reconnects.
               </p>
               {pcJoinForm}
             </>
