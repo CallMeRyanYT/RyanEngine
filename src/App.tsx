@@ -162,12 +162,14 @@ export const App: React.FC = () => {
   const [smoothnessSnapshot, setSmoothnessSnapshot] = useState<{
     top1Streak: number;
     scoredPlies: number;
+    top1Hits: number;
     top3Hits: number;
     cumulativeCpl: number;
     lastIntervention: string | null;
   }>({
     top1Streak: 0,
     scoredPlies: 0,
+    top1Hits: 0,
     top3Hits: 0,
     cumulativeCpl: 0,
     lastIntervention: null,
@@ -424,6 +426,7 @@ export const App: React.FC = () => {
       setSmoothnessSnapshot({
         top1Streak: after.consecutiveTop1Streak,
         scoredPlies: after.scoredPlies ?? 0,
+        top1Hits: after.top1Hits ?? 0,
         top3Hits: after.top3Hits ?? 0,
         cumulativeCpl: after.cumulativeCpl ?? 0,
         lastIntervention: played.smoothnessIntervention ?? null,
@@ -608,6 +611,7 @@ export const App: React.FC = () => {
         setSmoothnessSnapshot({
           top1Streak: gs.consecutiveTop1Streak,
           scoredPlies: gs.scoredPlies ?? 0,
+          top1Hits: gs.top1Hits ?? 0,
           top3Hits: gs.top3Hits ?? 0,
           cumulativeCpl: gs.cumulativeCpl ?? 0,
           lastIntervention: result.smoothnessIntervention ?? null,
@@ -1265,15 +1269,19 @@ export const App: React.FC = () => {
   const smoothnessLabel =
     config.mode !== 'human-weighted'
       ? 'Inactive'
-      : `Top-1 streak ${smoothnessSnapshot.top1Streak} · Top-3 ${
+      : `Top-1 ${
+          smoothnessSnapshot.scoredPlies > 0
+            ? `${Math.round((smoothnessSnapshot.top1Hits / smoothnessSnapshot.scoredPlies) * 100)}%`
+            : '—'
+        } · Top-3 ${
           smoothnessSnapshot.scoredPlies > 0
             ? `${Math.round((smoothnessSnapshot.top3Hits / smoothnessSnapshot.scoredPlies) * 100)}%`
             : '—'
-        } · ACPL ${
+        } · Rolling ACPL ${
           smoothnessSnapshot.scoredPlies > 0
             ? (smoothnessSnapshot.cumulativeCpl / smoothnessSnapshot.scoredPlies).toFixed(0)
             : '—'
-        } · ${smoothnessSnapshot.lastIntervention ?? 'None'}`;
+        } · Streak ${smoothnessSnapshot.top1Streak} · ${smoothnessSnapshot.lastIntervention ?? 'None'}`;
   const pauseReason = fullLoss ? 'Full Loss' : lossActive ? 'Close Loss' : config.lowTimeMode ? 'Low Time' : '';
   const blunderLabel = confirmRearm ? 'Again?' : batchDone ? 'Done'
     : armedBlunder && pauseReason ? 'Paused' : suggestion?.isSafeBlunder ? 'Ready'
@@ -1576,6 +1584,7 @@ export const App: React.FC = () => {
     setSmoothnessSnapshot({
       top1Streak: resetGs?.consecutiveTop1Streak ?? 0,
       scoredPlies: resetGs?.scoredPlies ?? 0,
+      top1Hits: resetGs?.top1Hits ?? 0,
       top3Hits: resetGs?.top3Hits ?? 0,
       cumulativeCpl: resetGs?.cumulativeCpl ?? 0,
       lastIntervention: null,

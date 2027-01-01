@@ -985,7 +985,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                           : ''
                       }
                     >
-                      {smoothnessLabel ?? 'Top-1 streak 0 · Top-3 — · ACPL — · None'}
+                      {smoothnessLabel ?? 'Top-1 — · Top-3 — · Rolling ACPL — · Streak 0 · None'}
                     </strong>
                   </div>
                   <div className="health-row">

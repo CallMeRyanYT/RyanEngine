@@ -53,6 +53,7 @@ function createInitialGameState(): GameImperfectionState {
     consecutiveTop3Streak: 0,
     consecutiveZeroCpl: 0,
     scoredPlies: 0,
+    top1Hits: 0,
     top3Hits: 0,
     cumulativeCpl: 0,
     governorActive: false,
@@ -204,7 +205,7 @@ export class RyanEngineController {
       isCloseLossSlip,
       budget,
       Boolean(sug.isObviousRecapture),
-      Math.abs(sug.evalMoverCp) <= 10 && (sug.critGapCp ?? 0) <= 6
+      Math.abs(sug.evalMoverCp) <= 20 && (sug.critGapCp ?? 0) <= 8
     );
   }
 
@@ -268,27 +269,37 @@ export class RyanEngineController {
     }
 
     const isExcludedFromSmoothness =
-      reason === 'book' || reason === 'forced' || isObviousRecapture;
+      reason === 'book' ||
+      reason === 'forced' ||
+      reason === 'punisher-mate' ||
+      isObviousRecapture;
     const isForcedChoice =
       isExcludedFromSmoothness ||
-      reason === 'punisher-mate' ||
       reason === 'punisher-blunder' ||
       reason === 'blunder-guard-fallback';
 
     if (!isExcludedFromSmoothness) {
       const nextScored = (this.gameState.scoredPlies ?? 0) + 1;
+      const nextTop1Hits = (this.gameState.top1Hits ?? 0) + (matchedSfTop1 ? 1 : 0);
       const nextTop3Hits = (this.gameState.top3Hits ?? 0) + (matchedSfTop3 ? 1 : 0);
       const nextCumCpl = (this.gameState.cumulativeCpl ?? 0) + cpl;
       this.gameState.scoredPlies = nextScored;
+      this.gameState.top1Hits = nextTop1Hits;
       this.gameState.top3Hits = nextTop3Hits;
       this.gameState.cumulativeCpl = nextCumCpl;
 
-      if (nextScored >= 5) {
-        const rate = nextTop3Hits / nextScored;
+      if (nextScored >= 3) {
+        const rate1 = nextTop1Hits / nextScored;
+        const rate3 = nextTop3Hits / nextScored;
         const avg = nextCumCpl / nextScored;
-        if (rate > 0.66 || avg < 35) {
+        if (rate1 > 0.42 || rate3 > 0.65 || avg < 35) {
           this.gameState.governorActive = true;
-        } else if (this.gameState.governorActive && rate <= 0.62 && avg >= 40) {
+        } else if (
+          this.gameState.governorActive &&
+          rate1 <= 0.40 &&
+          rate3 <= 0.62 &&
+          avg >= 40
+        ) {
           this.gameState.governorActive = false;
         }
       }
@@ -517,16 +528,18 @@ export class RyanEngineController {
         ? policy.moves.find((m) => m.uci === topLineEarly.uci)?.probability ?? 0
         : 1;
       const scoredPliesNow = this.gameState.scoredPlies ?? 0;
+      const rollingTop1Now = scoredPliesNow > 0 ? (this.gameState.top1Hits ?? 0) / scoredPliesNow : 0;
       const rollingTop3Now = scoredPliesNow > 0 ? (this.gameState.top3Hits ?? 0) / scoredPliesNow : 0;
       const rollingAcplNow = scoredPliesNow > 0 ? (this.gameState.cumulativeCpl ?? 0) / scoredPliesNow : 50;
       const governorProbeNeeded =
-        ply > 14 &&
-        scoredPliesNow >= 5 &&
-        (rollingTop3Now > 0.66 ||
+        scoredPliesNow >= 3 &&
+        (rollingTop1Now > 0.42 ||
+          rollingTop3Now > 0.65 ||
           rollingAcplNow < 35 ||
-          (Boolean(this.gameState.governorActive) && (rollingTop3Now > 0.62 || rollingAcplNow < 40)));
+          (Boolean(this.gameState.governorActive) &&
+            (rollingTop1Now > 0.40 || rollingTop3Now > 0.62 || rollingAcplNow < 40)));
       const streakProbeNeeded =
-        this.gameState.consecutiveTop1Streak >= 3 || (this.gameState.consecutiveZeroCpl ?? 0) >= 4;
+        this.gameState.consecutiveTop1Streak >= 2 || (this.gameState.consecutiveZeroCpl ?? 0) >= 4;
       const unusualTop1ProbeNeeded = Boolean(
         topMoveObjEarly &&
           !topMoveObjEarly.captured &&
@@ -534,8 +547,10 @@ export class RyanEngineController {
           !topMoveObjEarly.san.includes('+') &&
           !topMoveObjEarly.san.includes('#') &&
           !chess.inCheck() &&
-          topMaiaProbEarly < 0.08
+          topMaiaProbEarly < 0.12
       );
+      // In Normal Mode (non-Low-Time), ALWAYS ensure Maia-2's top 6 human moves are scored by Stockfish
+      // alongside MultiPV 8 so natural #4-#8 moves are always visible to the selector.
       const canProbeSmoothness = Boolean(
         config.mode === 'human-weighted' &&
           outcome === 'normal' &&
@@ -543,8 +558,7 @@ export class RyanEngineController {
           !config.lowTimeMode &&
           !policy.isFallback &&
           finalUci &&
-          finalUci.lines.length > 0 &&
-          (governorProbeNeeded || streakProbeNeeded || unusualTop1ProbeNeeded)
+          finalUci.lines.length > 0
       );
 
       if ((canProbeCloseLoss || canProbeSafeBlunder || canProbeSmoothness) && finalUci) {
@@ -567,7 +581,7 @@ export class RyanEngineController {
             ? 0.025
             : canProbeSafeBlunder || unusualTop1ProbeNeeded || streakProbeNeeded || governorProbeNeeded
             ? 0.03
-            : 0.08;
+            : 0.04;
         const maxProbeCount = canProbeCloseLoss
           ? 12
           : armed || unusualTop1ProbeNeeded || streakProbeNeeded
@@ -577,7 +591,11 @@ export class RyanEngineController {
           : 6;
         if (meetsPositionFloor && isNotTrivialMate) {
           const alreadyScored = new Set(finalUci.lines.map((l) => l.uci));
-          const missingMaiaTop6 = policy.moves
+          const maiaCandidatesToScan =
+            canProbeCloseLoss || canProbeSafeBlunder || unusualTop1ProbeNeeded || streakProbeNeeded || governorProbeNeeded
+              ? policy.moves
+              : policy.moves.slice(0, 6);
+          const missingMaiaTop6 = maiaCandidatesToScan
             .filter((m) => {
               const kingStep = canProbeCloseLoss && ply >= 22 && m.san.startsWith('K');
               return m.probability >= (kingStep ? 0.005 : minMaiaProbe) && !alreadyScored.has(m.uci);
@@ -588,7 +606,7 @@ export class RyanEngineController {
           if (missingMaiaTop6.length > 0 && !jobAbort.signal.aborted) {
             try {
               const probeRes = await this.uciEngine.analyze(cleanedFen, {
-                movetimeMs: canProbeSafeBlunder || canProbeCloseLoss ? 110 : 90,
+                movetimeMs: canProbeSafeBlunder || canProbeCloseLoss ? 110 : 85,
                 multiPv: missingMaiaTop6.length,
                 searchMoves: missingMaiaTop6,
                 signal: jobAbort.signal,
@@ -748,7 +766,7 @@ export class RyanEngineController {
           isCloseLossSlip,
           config.safeBlunderBudget,
           selected.isObviousRecapture,
-          Math.abs(selected.bestMoverCp) <= 10 && selected.critGapCp <= 6
+          Math.abs(selected.bestMoverCp) <= 20 && selected.critGapCp <= 8
         );
       }
 
@@ -772,6 +790,47 @@ export class RyanEngineController {
       );
       const isForcedMateIn1 = selected.mate === 1 || Boolean(selected.san.includes('#'));
 
+      // Compute eval spread across Maia's top 3 human moves and count of close branching candidates
+      // for complexity-coupled CognitiveTimer pacing (obvious 1.2–3s, standard 4–9s, complex 13–24s).
+      const scoredCpByUci = new Map<string, number>();
+      const clampCpForSpread = (line: UciCandidateLine): number => {
+        if (line.mate !== null) return line.mate > 0 ? 1000 : -1000;
+        return Math.max(-1000, Math.min(1000, line.moverCp));
+      };
+      for (const l of finalUci?.lines ?? []) {
+        scoredCpByUci.set(l.uci, clampCpForSpread(l));
+      }
+      for (const l of extraBlunderLines ?? []) {
+        if (!scoredCpByUci.has(l.uci)) {
+          scoredCpByUci.set(l.uci, clampCpForSpread(l));
+        }
+      }
+      let maiaTop3SpreadCp = 0;
+      if (!policy.isFallback && policy.moves.length >= 2) {
+        const top3MaiaScores = policy.moves
+          .slice(0, 3)
+          .map((m) => scoredCpByUci.get(m.uci))
+          .filter((v): v is number => typeof v === 'number');
+        if (top3MaiaScores.length >= 2) {
+          maiaTop3SpreadCp = Math.round(
+            Math.max(...top3MaiaScores) - Math.min(...top3MaiaScores)
+          );
+        }
+      }
+      const bestLineForClose = finalUci?.lines[0];
+      let closeCandidateCount = 0;
+      if (bestLineForClose && bestLineForClose.mate === null) {
+        const policyProbByUci = new Map(policy.moves.map((m) => [m.uci, m.probability]));
+        for (const l of finalUci?.lines ?? []) {
+          if (l.mate !== null) continue;
+          if (bestLineForClose.moverCp - l.moverCp <= 35) {
+            if (policy.isFallback || (policyProbByUci.get(l.uci) ?? 0) >= 0.08) {
+              closeCandidateCount += 1;
+            }
+          }
+        }
+      }
+
       const timing = this.timer.estimate({
         ply,
         legalMoveCount: legalMoves.length,
@@ -784,6 +843,8 @@ export class RyanEngineController {
         lowTimeMode: config.lowTimeMode,
         remainingSeconds: options.remainingSeconds,
         critGapCp: isMaxStockfish ? undefined : selected.critGapCp,
+        maiaTop3SpreadCp: isMaxStockfish ? undefined : maiaTop3SpreadCp,
+        closeCandidateCount: isMaxStockfish ? undefined : closeCandidateCount,
         tacticalTension,
         isCloseLossSlip: selected.reason === 'close-loss-drift' && selected.cpl >= 80,
       });

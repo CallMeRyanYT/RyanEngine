@@ -44,7 +44,7 @@ export function chooseMateDefense(
   const acceptable = (l: UciCandidateLine) =>
     l.moverCp >= usable[0].moverCp - 200 ||
     (usable[0].moverCp >= 300 && l.moverCp >= 140) ||
-    (p(usable[0]) < 0.08 && l.moverCp >= usable[0].moverCp - 245 && l.moverCp >= -120);
+    (p(usable[0]) < 0.12 && l.moverCp >= usable[0].moverCp - 245 && l.moverCp >= -120);
   const natural = priority.find(acceptable) ?? usable[0];
   if (overlooked.length) {
     const score = (line: UciCandidateLine) => p(line) * Math.exp(perceivedDanger(danger(line)) / 240);

@@ -332,9 +332,23 @@ describe('Stage 4 — Cognitive Pacing Model & UCI Parser', () => {
     expect(quietTension).toBeLessThan(0.2);
     expect(sharpTension).toBeGreaterThanOrEqual(0.45);
 
-    // cos(2*pi*0.25) = 0 -> exact z = 0 median draw for deterministic band verification
+    // cos(2*pi*0.25) = 0 -> exact z = 0 median draw for deterministic 3-tier band verification
     const timer = new CognitiveTimer({ rng: () => 0.25 });
-    const routine = timer.estimate({
+    const dominantObvious = timer.estimate({
+      ply: 26,
+      legalMoveCount: 32,
+      maiaEntropyBits: 1.0,
+      topMaiaProb: 0.68,
+      isBookMove: false,
+      isRecapture: false,
+      isForcedMateIn1: false,
+      lowTimeMode: false,
+      critGapCp: 12,
+      maiaTop3SpreadCp: 40,
+      tacticalTension: 0.15,
+      remainingSeconds: 240,
+    });
+    const standard = timer.estimate({
       ply: 26,
       legalMoveCount: 32,
       maiaEntropyBits: 1.9,
@@ -343,8 +357,9 @@ describe('Stage 4 — Cognitive Pacing Model & UCI Parser', () => {
       isRecapture: false,
       isForcedMateIn1: false,
       lowTimeMode: false,
-      critGapCp: 12,
-      tacticalTension: 0.15,
+      critGapCp: 18,
+      maiaTop3SpreadCp: 55,
+      tacticalTension: 0.20,
       remainingSeconds: 240,
     });
     const recapture = timer.estimate({
@@ -360,42 +375,51 @@ describe('Stage 4 — Cognitive Pacing Model & UCI Parser', () => {
       tacticalTension: 0.55,
       remainingSeconds: 240,
     });
-    const highCrit = timer.estimate({
+    const complexSpread = timer.estimate({
       ply: 26,
       legalMoveCount: 32,
-      maiaEntropyBits: 1.9,
+      maiaEntropyBits: 2.3,
       topMaiaProb: 0.28,
       isBookMove: false,
       isRecapture: false,
       isForcedMateIn1: false,
       lowTimeMode: false,
       critGapCp: 85,
+      maiaTop3SpreadCp: 190,
+      closeCandidateCount: 3,
       tacticalTension: 0.65,
       remainingSeconds: 240,
     });
-    const highCritLowClock = timer.estimate({
+    const complexLowClock = timer.estimate({
       ply: 26,
       legalMoveCount: 32,
-      maiaEntropyBits: 1.9,
+      maiaEntropyBits: 2.3,
       topMaiaProb: 0.28,
       isBookMove: false,
       isRecapture: false,
       isForcedMateIn1: false,
       lowTimeMode: false,
       critGapCp: 85,
+      maiaTop3SpreadCp: 190,
+      closeCandidateCount: 3,
       tacticalTension: 0.65,
       remainingSeconds: 25,
     });
 
-    expect(routine.targetMs).toBeGreaterThanOrEqual(1800);
-    expect(routine.targetMs).toBeLessThanOrEqual(4500);
+    // Obvious moves (dominant Maia >= 60% / recapture): fast 1.2–3.0s
+    expect(dominantObvious.targetMs).toBeGreaterThanOrEqual(1200);
+    expect(dominantObvious.targetMs).toBeLessThanOrEqual(3000);
     expect(recapture.reason).toBe('recapture');
-    expect(recapture.targetMs).toBeGreaterThanOrEqual(1800);
-    expect(recapture.targetMs).toBeLessThanOrEqual(4500);
-    expect(highCrit.reason).toBe('critical');
-    expect(highCrit.targetMs).toBeGreaterThanOrEqual(9000);
-    expect(highCrit.targetMs).toBeLessThanOrEqual(16500);
-    expect(highCritLowClock.targetMs).toBeLessThan(highCrit.targetMs * 0.65);
+    expect(recapture.targetMs).toBeGreaterThanOrEqual(1200);
+    expect(recapture.targetMs).toBeLessThanOrEqual(3000);
+    // Standard developing / quiet moves: 4.0–9.0s
+    expect(standard.targetMs).toBeGreaterThanOrEqual(4000);
+    expect(standard.targetMs).toBeLessThanOrEqual(9000);
+    // Complex tactical / branching positions: deliberate 13.0–24.0s spikes, scaled down under low clock
+    expect(complexSpread.reason).toBe('critical');
+    expect(complexSpread.targetMs).toBeGreaterThanOrEqual(13000);
+    expect(complexSpread.targetMs).toBeLessThanOrEqual(24000);
+    expect(complexLowClock.targetMs).toBeLessThan(complexSpread.targetMs * 0.55);
   });
 
   it('parses UCI MultiPV moverCp and exact mate normalization (+100000 - N / -100000 + |N|)', () => {

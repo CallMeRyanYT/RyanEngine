@@ -36,6 +36,7 @@ function makeBaseState(overrides: Partial<GameImperfectionState> = {}): GameImpe
     consecutiveTop3Streak: 0,
     consecutiveZeroCpl: 0,
     scoredPlies: 6,
+    top1Hits: 2,
     top3Hits: 3,
     cumulativeCpl: 260,
     governorActive: false,
@@ -54,7 +55,7 @@ function makeBaseState(overrides: Partial<GameImperfectionState> = {}): GameImpe
 }
 
 describe('Anti-Spike & Anti-Unusual-#1 Guards', () => {
-  it('breaks a 4th consecutive #1 move (and 5th consecutive 0.0 cp move) when a Maia >= 12% 30-90 cp alternative exists', () => {
+  it('breaks a 3rd consecutive #1 move (2-move cap) and 5th consecutive 0.0 cp move when a Maia >= 10% 30-115 cp alternative exists', () => {
     const config = createDefaultEngineConfig('1000-plus', 'natural');
     const sfAnalysis = {
       bestMove: 'c1g5',
@@ -62,15 +63,15 @@ describe('Anti-Spike & Anti-Unusual-#1 Guards', () => {
       elapsedMs: 120,
       lines: [
         makeLine(1, 'c1g5', 60),
-        makeLine(2, 'h2h3', 15), // cpDrop = 45 (inside 30-90 cp!)
-        makeLine(3, 'c1e3', 5), // cpDrop = 55 (inside 30-90 cp!)
+        makeLine(2, 'h2h3', 15), // cpDrop = 45 (inside 30-115 cp!)
+        makeLine(3, 'c1e3', 5), // cpDrop = 55 (inside 30-115 cp!)
       ],
     };
     const policy = {
       moves: [
         { uci: 'c1g5', san: 'Bg5', probability: 0.62 },
-        { uci: 'h2h3', san: 'h3', probability: 0.22 }, // Maia >= 12%
-        { uci: 'c1e3', san: 'Be3', probability: 0.14 }, // Maia >= 12%
+        { uci: 'h2h3', san: 'h3', probability: 0.22 }, // Maia >= 10%
+        { uci: 'c1e3', san: 'Be3', probability: 0.14 }, // Maia >= 10%
       ],
       winProbability: 0.55,
       modelName: 'fixture',
@@ -78,7 +79,7 @@ describe('Anti-Spike & Anti-Unusual-#1 Guards', () => {
       inferenceMs: 5,
     };
 
-    // 1. 4th consecutive #1 (entering with consecutiveTop1Streak === 3) -> MUST break streak across all RNG rolls!
+    // 1. 2-move #1 streak cap (entering with consecutiveTop1Streak === 2) -> MUST break streak across all RNG rolls!
     for (const roll of [0.01, 0.25, 0.5, 0.75, 0.99]) {
       const out = selectMove({
         fen: MIDDLEGAME_FEN,
@@ -86,17 +87,17 @@ describe('Anti-Spike & Anti-Unusual-#1 Guards', () => {
         policy,
         uci: sfAnalysis,
         plyOverride: 20,
-        gameState: makeBaseState({ consecutiveTop1Streak: 3, consecutiveZeroCpl: 2 }),
+        gameState: makeBaseState({ consecutiveTop1Streak: 2, consecutiveZeroCpl: 2 }),
         rng: () => roll,
       });
       expect(out.uci).not.toBe('c1g5');
       expect(['h2h3', 'c1e3']).toContain(out.uci);
       expect(out.cpl).toBeGreaterThanOrEqual(30);
-      expect(out.cpl).toBeLessThanOrEqual(90);
+      expect(out.cpl).toBeLessThanOrEqual(115);
       expect(out.smoothnessIntervention).toContain('Streak Breaker');
       const sf1Summary = out.topCandidates.find((c) => c.uci === 'c1g5');
       if (sf1Summary) {
-        expect(sf1Summary.weight).toBeLessThan(0.25);
+        expect(sf1Summary.weight).toBeLessThan(0.20);
       }
     }
 
@@ -181,16 +182,53 @@ describe('Anti-Spike & Anti-Unusual-#1 Guards', () => {
     expect(recaptureFen.length).toBeGreaterThan(10);
   });
 
-  it('suppresses a < 5% Maia quiet Stockfish #1 move in favor of a natural human move even when natural move loses 80-135 cp', () => {
-    const config = createDefaultEngineConfig('1000-plus', 'natural'); // maxCpDrop = 65!
-    // Quiet non-obvious SF #1 `a2a3` (+120, Maia 3%) while natural `c1e3` (+10, Maia 46%) loses 110 cp (> 65 maxCpDrop!)
+  it('lets Maia-2 lead over Stockfish in non-losing positions (25% Maia at -65cp beats 12% Maia at 0cp) and enforces <12% quiet #1 floor', () => {
+    const config = createDefaultEngineConfig('1000-plus', 'natural'); // maxCpDrop = 65
+    // 1. A 25% Maia move losing 65 cp (#4) MUST outweigh a 12% Maia #1 move losing 0 cp!
+    const maiaLeadSf = {
+      bestMove: 'c1g5',
+      depth: 14,
+      elapsedMs: 120,
+      lines: [
+        makeLine(1, 'c1g5', 45), // #1, 0 cp, Maia 12%
+        makeLine(2, 'c1e3', 35), // #2, -10 cp, Maia 10%
+        makeLine(3, 'a2a3', 20), // #3, -25 cp, Maia 8%
+        makeLine(4, 'h2h3', -20), // #4, -65 cp, Maia 25%!
+      ],
+    };
+    const maiaLeadPolicy = {
+      moves: [
+        { uci: 'h2h3', san: 'h3', probability: 0.25 },
+        { uci: 'c1g5', san: 'Bg5', probability: 0.12 },
+        { uci: 'c1e3', san: 'Be3', probability: 0.10 },
+        { uci: 'a2a3', san: 'a3', probability: 0.08 },
+      ],
+      winProbability: 0.52,
+      modelName: 'fixture',
+      isFallback: false,
+      inferenceMs: 5,
+    };
+    const leadOut = selectMove({
+      fen: MIDDLEGAME_FEN,
+      config,
+      policy: maiaLeadPolicy,
+      uci: maiaLeadSf,
+      plyOverride: 16,
+      gameState: makeBaseState({ movesSinceLastMistake: 6 }),
+      rng: () => 0.5,
+    });
+    const h3Weight = leadOut.topCandidates.find((c) => c.uci === 'h2h3')?.weight ?? 0;
+    const bg5Weight = leadOut.topCandidates.find((c) => c.uci === 'c1g5')?.weight ?? 0;
+    expect(h3Weight).toBeGreaterThan(bg5Weight);
+
+    // 2. Quiet non-obvious SF #1 `a2a3` (+120, Maia 9% < 12%) MUST be suppressed in favor of natural human move!
     const sfAnalysis = {
       bestMove: 'a2a3',
       depth: 14,
       elapsedMs: 120,
       lines: [
-        makeLine(1, 'a2a3', 120), // quiet, Maia 3% -> MUST be suppressed!
-        makeLine(2, 'c1e3', 10), // cpDrop = 110 (outside 65 maxCpDrop, inside 140 acceptable band!)
+        makeLine(1, 'a2a3', 120), // quiet, Maia 9% < 12% -> MUST be suppressed!
+        makeLine(2, 'c1e3', 10), // cpDrop = 110 (inside 140 acceptable band!)
         makeLine(3, 'h2h3', -15), // cpDrop = 135 (inside 140 band)
       ],
     };
@@ -198,7 +236,7 @@ describe('Anti-Spike & Anti-Unusual-#1 Guards', () => {
       moves: [
         { uci: 'c1e3', san: 'Be3', probability: 0.46 },
         { uci: 'h2h3', san: 'h3', probability: 0.24 },
-        { uci: 'a2a3', san: 'a3', probability: 0.03 }, // < 5% quiet #1!
+        { uci: 'a2a3', san: 'a3', probability: 0.09 }, // < 12% quiet #1!
       ],
       winProbability: 0.6,
       modelName: 'fixture',
@@ -275,7 +313,7 @@ describe('Anti-Spike & Anti-Unusual-#1 Guards', () => {
     expect(mate1Out.uci).toBe('g2g3');
   });
 
-  it('triggers Rolling Top-3 & CPL Smoothness Governor when top3Rate > 66% past ply 14 to promote a #4-#6 Maia candidate', () => {
+  it('triggers early-acting Top-1 / Top-3 Smoothness Governor at scoredPlies >= 3 when top1Rate > 42% or top3Rate > 65% to promote #4-#6 Maia candidates', () => {
     const config = createDefaultEngineConfig('1000-plus', 'natural'); // maxCpDrop = 65
     const sfAnalysis = {
       bestMove: 'c1g5',
@@ -285,9 +323,9 @@ describe('Anti-Spike & Anti-Unusual-#1 Guards', () => {
         makeLine(1, 'c1g5', 70),
         makeLine(2, 'c1e3', 60),
         makeLine(3, 'h2h3', 55),
-        makeLine(4, 'a2a3', 15), // rank #4, cpDrop = 55 (in 35-115!), Maia 16%
-        makeLine(5, 'c4b3', -5), // rank #5, cpDrop = 75 (outside 65 maxCpDrop, inside 35-115!), Maia 18%
-        makeLine(6, 'd1e2', -15), // rank #6, cpDrop = 85 (inside 35-115!), Maia 14%
+        makeLine(4, 'a2a3', 15), // rank #4, cpDrop = 55 (in 35-125!), Maia 16%
+        makeLine(5, 'c4b3', -5), // rank #5, cpDrop = 75 (in 35-125!), Maia 18%
+        makeLine(6, 'd1e2', -15), // rank #6, cpDrop = 85 (in 35-125!), Maia 14%
       ],
     };
     const policy = {
@@ -307,14 +345,17 @@ describe('Anti-Spike & Anti-Unusual-#1 Guards', () => {
 
     const calmState = makeBaseState({
       scoredPlies: 10,
-      top3Hits: 5, // 50% <= 66%
+      top1Hits: 3, // 30% <= 42%
+      top3Hits: 5, // 50% <= 65%
       cumulativeCpl: 450, // 45 ACPL >= 35
       governorActive: false,
     });
-    const hotTop3State = makeBaseState({
-      scoredPlies: 10,
-      top3Hits: 8, // 80% > 66% -> Governor MUST trigger!
-      cumulativeCpl: 420,
+    // Early activation at scoredPlies === 3 (works on short 15-move games!)
+    const earlyHotTop1State = makeBaseState({
+      scoredPlies: 3,
+      top1Hits: 2, // 66.7% > 42% -> Early Governor MUST trigger at scoredPlies = 3!
+      top3Hits: 2,
+      cumulativeCpl: 130,
       governorActive: false,
     });
 
@@ -323,7 +364,7 @@ describe('Anti-Spike & Anti-Unusual-#1 Guards', () => {
       config,
       policy,
       uci: sfAnalysis,
-      plyOverride: 20,
+      plyOverride: 10,
       gameState: calmState,
       rng: () => 0.5,
     });
@@ -332,8 +373,8 @@ describe('Anti-Spike & Anti-Unusual-#1 Guards', () => {
       config,
       policy,
       uci: sfAnalysis,
-      plyOverride: 20,
-      gameState: hotTop3State,
+      plyOverride: 10,
+      gameState: earlyHotTop1State,
       rng: () => 0.5,
     });
 
@@ -357,13 +398,13 @@ describe('Anti-Spike & Anti-Unusual-#1 Guards', () => {
       config: { ...config, lowTimeMode: true },
       policy,
       uci: sfAnalysis,
-      plyOverride: 20,
-      gameState: hotTop3State,
+      plyOverride: 10,
+      gameState: earlyHotTop1State,
       rng: () => 0.5,
     });
     expect(lowTimeOut.smoothnessIntervention).toBeNull();
 
-    // Hysteresis: stays active at 64% Top-3 / 38 ACPL when previously active, turns off at 60% / 42 ACPL
+    // Hysteresis: stays active when previously active at 41% Top-1 or 38 ACPL, turns off at <=40% Top-1, <=62% Top-3, >=40 ACPL
     const holdOut = selectMove({
       fen: MIDDLEGAME_FEN,
       config,
@@ -372,6 +413,7 @@ describe('Anti-Spike & Anti-Unusual-#1 Guards', () => {
       plyOverride: 20,
       gameState: makeBaseState({
         scoredPlies: 10,
+        top1Hits: 4, // 40%
         top3Hits: 6, // 60%
         cumulativeCpl: 380, // 38 ACPL (< 40 hold threshold!)
         governorActive: true,
@@ -388,6 +430,7 @@ describe('Anti-Spike & Anti-Unusual-#1 Guards', () => {
       plyOverride: 20,
       gameState: makeBaseState({
         scoredPlies: 10,
+        top1Hits: 4, // 40% <= 40%
         top3Hits: 6, // 60% <= 62%
         cumulativeCpl: 420, // 42 ACPL >= 40
         governorActive: true,

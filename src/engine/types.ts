@@ -77,8 +77,10 @@ export interface GameImperfectionState {
   consecutiveTop3Streak?: number;
   /** Consecutive non-forced, non-book, non-recapture moves with cpl <= 10 */
   consecutiveZeroCpl?: number;
-  /** Non-book, non-forced, non-recapture scored engine plies for rolling Top-3 & ACPL governor */
+  /** Non-book, non-forced, non-recapture, non-mate scored engine plies for rolling Top-1/Top-3 & ACPL governor */
   scoredPlies?: number;
+  /** Top-1 hits within `scoredPlies` */
+  top1Hits?: number;
   /** Top-3 hits within `scoredPlies` */
   top3Hits?: number;
   /** Cumulative CPL across `scoredPlies` */
@@ -186,6 +188,10 @@ export interface TimingContext {
   remainingSeconds?: number;
   /** Stockfish criticality gap (bestMoverCp - secondBestMoverCp) in centipawns */
   critGapCp?: number;
+  /** Eval spread (max - min moverCp) across top 3 scored Maia human moves */
+  maiaTop3SpreadCp?: number;
+  /** Number of safe scored moves close to the best move (<= 35 cp drop) */
+  closeCandidateCount?: number;
   /** Normalized board tactical piece tension in [0, 1] */
   tacticalTension?: number;
   /** True when the chosen move is a Phase 2 Close Loss realistic slip (pauses naturally 6-12s) */
@@ -275,6 +281,10 @@ export interface EngineSuggestion {
   matchedSfTop3: boolean;
   /** Stockfish criticality gap (bestMoverCp - secondBestMoverCp) in centipawns */
   critGapCp?: number;
+  /** Eval spread (max - min moverCp) across top 3 scored Maia human moves */
+  maiaTop3SpreadCp?: number;
+  /** Number of safe scored moves close to the best move (<= 35 cp drop) */
+  closeCandidateCount?: number;
   /** Normalized board tactical piece tension in [0, 1] */
   tacticalTension?: number;
   maiaProb: number;

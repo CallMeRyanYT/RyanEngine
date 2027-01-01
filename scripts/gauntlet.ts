@@ -172,7 +172,12 @@ interface GameStats {
   sfTop1Matches: number;
   sfTop3Matches: number;
   scoredPlies: number;
+  scoredTop1Hits: number;
   scoredTop3Hits: number;
+  slice15Plies: number;
+  slice15Top1Hits: number;
+  slice15Top3Hits: number;
+  slice15Cpl: number;
   maxZeroCplStreak: number;
   unusualQuietTop1Count: number;
   maxTop3Streak: number;
@@ -325,7 +330,12 @@ async function playSingleGame(
     sfTop1Matches: 0,
     sfTop3Matches: 0,
     scoredPlies: 0,
+    scoredTop1Hits: 0,
     scoredTop3Hits: 0,
+    slice15Plies: 0,
+    slice15Top1Hits: 0,
+    slice15Top3Hits: 0,
+    slice15Cpl: 0,
     maxZeroCplStreak: 0,
     unusualQuietTop1Count: 0,
     maxTop3Streak: 0,
@@ -393,18 +403,28 @@ async function playSingleGame(
         stats.totalMaiaProb += sug.maiaProb;
 
         const isExcludedFromSmoothness =
-          sug.reason === 'forced' || Boolean(sug.isObviousRecapture);
+          sug.reason === 'forced' ||
+          sug.reason === 'punisher-mate' ||
+          Boolean(sug.isObviousRecapture);
         const isForcedChoice =
           isExcludedFromSmoothness ||
-          sug.reason === 'punisher-mate' ||
           sug.reason === 'punisher-blunder' ||
           sug.reason === 'blunder-guard-fallback';
 
-        const isFlatZeroDraw = Math.abs(sug.evalMoverCp) <= 10 && (sug.critGapCp ?? 0) <= 6;
+        const isFlatZeroDraw = Math.abs(sug.evalMoverCp) <= 20 && (sug.critGapCp ?? 0) <= 8;
         if (!isExcludedFromSmoothness) {
           stats.scoredPlies += 1;
+          if (sug.matchedSfTop1) {
+            stats.scoredTop1Hits += 1;
+          }
           if (sug.matchedSfTop3) {
             stats.scoredTop3Hits += 1;
+          }
+          if (stats.slice15Plies < 15) {
+            stats.slice15Plies += 1;
+            if (sug.matchedSfTop1) stats.slice15Top1Hits += 1;
+            if (sug.matchedSfTop3) stats.slice15Top3Hits += 1;
+            stats.slice15Cpl += sug.cpl;
           }
           if (sug.cpl <= 10) {
             if (!isForcedChoice && !isFlatZeroDraw) {
@@ -418,13 +438,17 @@ async function playSingleGame(
           }
         }
 
-        // Flag quiet < 6% Maia Stockfish #1 moves (excluding captures, checks, promotions,
-        // check evasions, forced mate <= 3, and forced only-move survivals where every other
-        // legal move drops > 250 cp into a losing position or mate-in-1).
+        // Flag quiet < 12% Maia Stockfish #1 moves (excluding captures, checks, promotions,
+        // check evasions, forced mate <= 3, mate-1 survival defenses, and forced only-move
+        // survivals where no >= 12% Maia move exists without a > 240 cp blunder).
+        const isMate1Survival =
+          sug.evalMoverMate !== null &&
+          sug.evalMoverMate < 0 &&
+          sug.reason === 'blunder-guard-fallback';
         const isOnlyMoveSurvival =
-          (sug.critGapCp ?? 0) > 240 &&
-          (sug.reason === 'blunder-guard-fallback' ||
-            Boolean(sug.mateVision?.includes('Human block M-1')));
+          isMate1Survival ||
+          sug.reason === 'blunder-guard-fallback' ||
+          ((sug.critGapCp ?? 0) > 240 && Boolean(sug.mateVision?.includes('Human block M-1')));
         const chosenIsQuiet =
           !mv.captured &&
           !mv.promotion &&
@@ -434,7 +458,7 @@ async function playSingleGame(
           !(sug.evalMoverMate !== null && sug.evalMoverMate > 0 && sug.evalMoverMate <= 3) &&
           !isOnlyMoveSurvival &&
           sug.reason !== 'forced';
-        if (sug.matchedSfTop1 && chosenIsQuiet && sug.maiaProb < 0.06) {
+        if (sug.matchedSfTop1 && chosenIsQuiet && sug.maiaProb < 0.12) {
           stats.unusualQuietTop1Count += 1;
           stats.unusualNotes.push(
             `Ply ${stats.plies + 1} (${ryanColor}): UNUSUAL QUIET #1 ${sug.san} Maia=${(sug.maiaProb * 100).toFixed(1)}% reason=${sug.reason} on ${fen}`
@@ -677,12 +701,17 @@ async function main() {
     }> = [];
 
     let totalEngineMovesAll = 0;
+    let totalCplAll = 0;
     let totalMistakesAll = 0;
     let totalCritPosAll = 0;
     let totalCritHitsAll = 0;
     let totalSf1All = 0;
     let totalSf3All = 0;
     let totalBlundersAll = 0;
+    let totalSlice15Plies = 0;
+    let totalSlice15Top1 = 0;
+    let totalSlice15Top3 = 0;
+    let totalSlice15Cpl = 0;
     let maxZeroCplStreakAll = 0;
     let unusualQuietTop1All = 0;
     let gamesOver15Scored = 0;
@@ -733,6 +762,10 @@ async function main() {
         totalRyanMoves += res.ryanMoves;
         maxZeroCplStreakAll = Math.max(maxZeroCplStreakAll, res.maxZeroCplStreak);
         unusualQuietTop1All += res.unusualQuietTop1Count;
+        totalSlice15Plies += res.slice15Plies;
+        totalSlice15Top1 += res.slice15Top1Hits;
+        totalSlice15Top3 += res.slice15Top3Hits;
+        totalSlice15Cpl += res.slice15Cpl;
         if (res.scoredPlies >= 15) {
           gamesOver15Scored += 1;
           const gScoredTop3Pct = (res.scoredTop3Hits / res.scoredPlies) * 100;
@@ -762,6 +795,7 @@ async function main() {
       }
 
       totalEngineMovesAll += engineMoves;
+      totalCplAll += totalCpl;
       totalMistakesAll += minorMistakes;
       totalCritPosAll += critPositions;
       totalCritHitsAll += critTopHits;
@@ -807,6 +841,8 @@ async function main() {
       });
     }
 
+    const overallAvgCpl =
+      totalEngineMovesAll > 0 ? totalCplAll / totalEngineMovesAll : 0;
     const overallMistakePct =
       totalEngineMovesAll > 0 ? (totalMistakesAll / totalEngineMovesAll) * 100 : 0;
     const overallCritTopPct =
@@ -815,10 +851,22 @@ async function main() {
       totalEngineMovesAll > 0 ? (totalSf1All / totalEngineMovesAll) * 100 : 100;
     const overallSf3Pct =
       totalEngineMovesAll > 0 ? (totalSf3All / totalEngineMovesAll) * 100 : 100;
+    const slice15Top1Pct =
+      totalSlice15Plies > 0 ? (totalSlice15Top1 / totalSlice15Plies) * 100 : 100;
+    const slice15Top3Pct =
+      totalSlice15Plies > 0 ? (totalSlice15Top3 / totalSlice15Plies) * 100 : 100;
+    const slice15AvgCpl =
+      totalSlice15Plies > 0 ? totalSlice15Cpl / totalSlice15Plies : 0;
 
-    // Verify global Low-Suspicion & Anti-Spike acceptance criteria
-    const top1Ok = overallSf1Pct <= 39;
+    // Verify global Normal Mode recalibration & 15-move slice acceptance criteria
+    const top1Ok = overallSf1Pct <= 44;
     const top3Ok = overallSf3Pct <= 68;
+    const avgCplOk = overallAvgCpl >= 35 && overallAvgCpl <= 75;
+    const slice15Ok =
+      slice15Top1Pct <= 44 &&
+      slice15Top3Pct <= 68 &&
+      slice15AvgCpl >= 35 &&
+      slice15AvgCpl <= 75;
     const critBandOk = overallCritTopPct !== null && overallCritTopPct <= 68;
     const mistakeOk = overallMistakePct > 0;
     const zeroStreakOk = maxZeroCplStreakAll <= 4;
@@ -828,6 +876,8 @@ async function main() {
     if (
       !top1Ok ||
       !top3Ok ||
+      !avgCplOk ||
+      !slice15Ok ||
       !critBandOk ||
       !mistakeOk ||
       totalBlundersAll > 0 ||
@@ -861,13 +911,15 @@ async function main() {
     console.log('==============================================================================================================================');
     console.log(`Move-13 Regression     : ${move13Pass ? 'PASS' : 'FAIL'}`);
     console.log(`Low-Time Avg Latency   : ${avgLowMs} ms`);
-    console.log(`Overall Top-1 Match%   : ${overallSf1Pct.toFixed(1)}% (${totalSf1All}/${totalEngineMovesAll}) [target <= 39%] -> ${top1Ok ? 'PASS' : 'NEEDS TUNE'}`);
-    console.log(`Overall Top-3 Match%   : ${overallSf3Pct.toFixed(1)}% (${totalSf3All}/${totalEngineMovesAll}) [target <= 68%] -> ${top3Ok ? 'PASS' : 'NEEDS TUNE'}`);
+    console.log(`Overall Top-1 Match%   : ${overallSf1Pct.toFixed(1)}% (${totalSf1All}/${totalEngineMovesAll}) [target <= 44%, ideal 28–42%] -> ${top1Ok ? 'PASS' : 'NEEDS TUNE'}`);
+    console.log(`Overall Top-3 Match%   : ${overallSf3Pct.toFixed(1)}% (${totalSf3All}/${totalEngineMovesAll}) [target <= 68%, ideal 52–68%] -> ${top3Ok ? 'PASS' : 'NEEDS TUNE'}`);
+    console.log(`Overall Avg CPL        : ${overallAvgCpl.toFixed(1)} [target 35–75] -> ${avgCplOk ? 'PASS' : 'NEEDS TUNE'}`);
+    console.log(`15-Move Slice Check    : Top1=${slice15Top1Pct.toFixed(1)}% Top3=${slice15Top3Pct.toFixed(1)}% AvgCPL=${slice15AvgCpl.toFixed(1)} (${totalSlice15Plies}p) -> ${slice15Ok ? 'PASS' : 'NEEDS TUNE'}`);
     console.log(`Overall Crit Top-Move% : ${overallCritTopPct !== null ? overallCritTopPct.toFixed(1) + '%' : 'N/A'} (${totalCritHitsAll}/${totalCritPosAll}) [target <= 68%] -> ${critBandOk ? 'PASS' : 'NEEDS TUNE'}`);
     console.log(`Overall Mistake >100cp : ${overallMistakePct.toFixed(1)}% (${totalMistakesAll}/${totalEngineMovesAll}) [target > 0%] -> ${mistakeOk ? 'PASS' : 'NEEDS TUNE'}`);
     console.log(`Total Blunders (>250)  : ${totalBlundersAll}`);
     console.log(`Max Non-Forced 0cp Strk: ${maxZeroCplStreakAll} [target <= 4] -> ${zeroStreakOk ? 'PASS' : 'NEEDS TUNE'}`);
-    console.log(`Quiet <6% Maia SF #1s  : ${unusualQuietTop1All} [target = 0] -> ${noUnusualTop1Ok ? 'PASS' : 'NEEDS TUNE'}`);
+    console.log(`Quiet <12% Maia SF #1s : ${unusualQuietTop1All} [target = 0] -> ${noUnusualTop1Ok ? 'PASS' : 'NEEDS TUNE'}`);
     console.log(`Per-Game Top-3 (>=15p) : max=${maxPerGameTop3Over15.toFixed(1)}% (${gamesOver72Top3}/${gamesOver15Scored} >= 72%) [target < 72%] -> ${perGameTop3Ok ? 'PASS' : 'NEEDS TUNE'}`);
 
     const avgTop3Streak =
@@ -901,9 +953,9 @@ async function main() {
 
     console.log(`Top-3 Streak (Avg/Max) : avg=${avgTop3Streak.toFixed(2)} | max=${maxTop3StreakAll} (across ${allTop3Streaks.length} streaks)`);
     console.log(`Quiet Crit Top-1%      : ${quietCritPct !== null ? quietCritPct.toFixed(1) + '%' : 'N/A'} (${quietCritHitsAll}/${quietCritTotalAll})`);
-    console.log(`Pace Ring Routine Avg  : ${avgRoutineSec.toFixed(2)}s (n=${routineTimes.length}, target 1.8–4.5s)`);
-    console.log(`Pace Ring High-Crit Avg: ${avgHighCritSec.toFixed(2)}s (n=${highCritTimes.length}, target 9–16s at full clock)`);
-    console.log(`Time<->Pressure Corr r : r(pressure)=${rTimePressure.toFixed(3)} | r(critGap)=${rTimeGap.toFixed(3)} | tempo CV=${tempoCv.toFixed(3)}`);
+    console.log(`Pace Ring Obvious Avg  : ${avgRoutineSec.toFixed(2)}s (n=${routineTimes.length}, target 1.2–3.0s obvious / 4–9s std)`);
+    console.log(`Pace Ring Complex Avg  : ${avgHighCritSec.toFixed(2)}s (n=${highCritTimes.length}, target 13–24s at full clock)`);
+    console.log(`Time<->Difficulty Corr : r(pressure)=${rTimePressure.toFixed(3)} | r(critGap)=${rTimeGap.toFixed(3)} | Pace CV=${tempoCv.toFixed(3)} [target 0.85–1.15]`);
     if (normalOnly) {
       console.log(`NORMAL GAUNTLET        : ${allPassed ? 'PASS' : 'NEEDS TUNE'}`);
       if (!allPassed) process.exitCode = 1;

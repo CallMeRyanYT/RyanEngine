@@ -84,14 +84,18 @@ const HARD_MINOR_MISTAKE_CEILING = 175;
 const HARD_CRUISE_CEILING = 250;
 /** Multiplier applied to Stockfish #1 weight when consecutiveTop1Streak >= streakCap */
 const STREAK_BREAKER_TOP1_PENALTY = 0.25;
-/** Hard streak-breaker penalty on SF #1 when consecutiveTop1 >= 3 or consecutiveZeroCpl >= 4 */
-const HARD_STREAK_BREAKER_TOP1_WEIGHT = 0.20;
-/** Heavy suppression multiplier for quiet/non-obvious SF #1 with Maia < 0.08 */
+/** Hard 2-move streak-breaker penalty on SF #1 when consecutiveTop1 >= 2 or consecutiveZeroCpl >= 4 */
+const HARD_STREAK_BREAKER_TOP1_WEIGHT = 0.15;
+/** Heavy suppression multiplier for quiet/non-obvious SF #1 with Maia < 0.12 */
 const UNUSUAL_TOP1_SUPPRESSION = 0.15;
-/** Rolling Top-3 & CPL Governor boost for natural rank >= 4 human moves */
-const GOVERNOR_DEEP_BOOST = 2.2;
-/** Rolling Top-3 & CPL Governor dampening for ranks #1-#3 */
-const GOVERNOR_TOP3_DAMPEN = 0.60;
+/** Human-plausibility floor for quiet/non-obvious Stockfish #1 moves in Normal Mode */
+const UNUSUAL_TOP1_MAIA_FLOOR = 0.12;
+/** Rolling Top-1/Top-3 & CPL Governor boost for natural rank #4-#8 human moves */
+const GOVERNOR_DEEP_BOOST = 2.5;
+/** Rolling Top-1/Top-3 & CPL Governor suppression for SF #1 */
+const GOVERNOR_TOP1_SUPPRESS = 0.15;
+/** Rolling Top-1/Top-3 & CPL Governor softening for SF #2-#3 */
+const GOVERNOR_TOP23_SOFTEN = 0.45;
 /** Multiplier applied to Stockfish #1 weight when it is a non-obvious quiet critical move */
 const QUIET_CRITICAL_TOP1_PENALTY = 0.55;
 /** Weight boost for safe Maia-plausible #4-#7 candidates when consecutiveTop3Streak >= top3StreakCap */
@@ -701,8 +705,10 @@ export function selectMove(input: SelectionInput): SelectionOutput {
   const consecutiveTop3Streak = input.gameState?.consecutiveTop3Streak ?? 0;
   const consecutiveZeroCpl = input.gameState?.consecutiveZeroCpl ?? 0;
   const scoredPlies = input.gameState?.scoredPlies ?? 0;
+  const top1Hits = input.gameState?.top1Hits ?? 0;
   const top3Hits = input.gameState?.top3Hits ?? 0;
   const cumulativeCpl = input.gameState?.cumulativeCpl ?? 0;
+  const rollingTop1Rate = scoredPlies > 0 ? top1Hits / scoredPlies : 0;
   const rollingTop3Rate = scoredPlies > 0 ? top3Hits / scoredPlies : 0;
   const rollingAvgCpl = scoredPlies > 0 ? cumulativeCpl / scoredPlies : 50;
   const prevGovernorActive = Boolean(input.gameState?.governorActive);
@@ -717,7 +723,7 @@ export function selectMove(input: SelectionInput): SelectionOutput {
     imperfectionActive &&
     outcome === 'normal' &&
     input.config.mode === 'human-weighted' &&
-    (consecutiveTop1Streak >= 3 || consecutiveZeroCpl >= 4);
+    (consecutiveTop1Streak >= 2 || consecutiveZeroCpl >= 4);
   const top3StreakBreakerArmed =
     imperfectionActive &&
     input.config.mode === 'human-weighted' &&
@@ -790,14 +796,14 @@ export function selectMove(input: SelectionInput): SelectionOutput {
   const isMate1Escape =
     otherLines.length > 0 && otherLines.every((l) => l.mate !== null && l.mate === -1);
 
-  // No-Unusual-#1 Rule: quiet/non-obvious SF #1 with Maia < 0.08
-  // (exempt: obvious recaptures, direct checks, forced mate <= 3, check evasions, mate-in-1 escapes)
+  // No-Unusual-#1 Rule: quiet/non-obvious SF #1 with Maia < 0.12
+  // (exempt: obvious recaptures, single-legal moves, captures/promotions, direct checks, forced mate <= 3, check evasions, mate-in-1 escapes)
   const isQuietUnusualTop1 = Boolean(
     imperfectionActive &&
       outcome === 'normal' &&
       input.config.mode === 'human-weighted' &&
       hasRealMaia &&
-      bestMaiaProbEarly < 0.08 &&
+      bestMaiaProbEarly < UNUSUAL_TOP1_MAIA_FLOOR &&
       !isObviousRecapture &&
       !bestMoveObj.captured &&
       !bestMoveObj.promotion &&
@@ -808,14 +814,14 @@ export function selectMove(input: SelectionInput): SelectionOutput {
       !hasForcedMateIn3(bestLine)
   );
 
-  // Also detect any quiet < 6% Maia move tied at 0.0 cp loss with SF #1 (e.g., tied M6 in crushing endgames)
-  // so Cruise Control / Top-3 Governor never accidentally promote a 4% Maia quiet 0-cp engine match!
+  // Also detect any quiet < 12% Maia move tied at 0.0 cp loss with SF #1 (e.g., tied M6 in crushing endgames)
+  // so Cruise Control / Top-3 Governor never accidentally promote a low-Maia quiet 0-cp engine match!
   const isQuietUnusualZeroCpl = (line: UciCandidateLine): boolean => {
     if (!imperfectionActive || outcome !== 'normal' || input.config.mode !== 'human-weighted' || !hasRealMaia) {
       return false;
     }
     const p = maiaProbByUci.get(line.uci) ?? 0;
-    if (p >= 0.06) return false;
+    if (p >= UNUSUAL_TOP1_MAIA_FLOOR) return false;
     if (line.uci !== bestLine.uci && effectiveCpDrop(line) > 0) return false;
     const mv = moveByUci.get(line.uci);
     if (!mv) return false;
@@ -831,7 +837,10 @@ export function selectMove(input: SelectionInput): SelectionOutput {
     );
   };
 
-  // Rolling Top-3 & CPL Smoothness Governor (hysteresis: triggers > 66% or < 35 ACPL, holds until <= 62% & >= 40 ACPL)
+  // Early-Acting Rolling Top-1 / Top-3 & CPL Smoothness Governor (starts at scoredPlies >= 3 so 15-move games stay smooth).
+  // Triggers when top1Rate > 42% OR top3Rate > 65% OR rollingAvgCpl < 35; holds until <= 40%, <= 62%, and >= 40 ACPL.
+  // Disabled in Low Time mode and forced mate-in-1/2 finishes so endgames close out naturally.
+  const isForcedMateIn2 = bestMate !== null && bestMate > 0 && bestMate <= 2;
   const governorEligible = Boolean(
     imperfectionActive &&
       outcome === 'normal' &&
@@ -840,15 +849,16 @@ export function selectMove(input: SelectionInput): SelectionOutput {
       !isObviousRecapture &&
       !isForcedCheckEvasion &&
       !isMajorPieceRescue &&
-      !hasForcedMateIn3(bestLine) &&
-      ply > 14 &&
-      scoredPlies >= 5
+      !isForcedMateIn2 &&
+      scoredPlies >= 3
   );
   const rollingGovernorActive = Boolean(
     governorEligible &&
-      (rollingTop3Rate > 0.66 ||
+      (rollingTop1Rate > 0.42 ||
+        rollingTop3Rate > 0.65 ||
         rollingAvgCpl < 35 ||
-        (prevGovernorActive && (rollingTop3Rate > 0.62 || rollingAvgCpl < 40)))
+        (prevGovernorActive &&
+          (rollingTop1Rate > 0.40 || rollingTop3Rate > 0.62 || rollingAvgCpl < 40)))
   );
 
   // Safe candidate predicate for No-Unusual-#1 alternatives (within <= maxBandCp loss)
@@ -879,11 +889,11 @@ export function selectMove(input: SelectionInput): SelectionOutput {
       return p > bestMaiaProbEarly;
     });
 
-  // Safe deep candidate predicate for Rolling Top-3 & CPL Governor (rank >= 4, Maia >= 0.10, cpl 35-115)
+  // Safe deep candidate predicate for Rolling Top-1/Top-3 & CPL Governor (rank #4-#8, Maia >= 0.10, cpl 35-125)
   const isGovernorDeepCandidate = (
     line: UciCandidateLine,
     minDropCp = 35,
-    maxDropCp = 115,
+    maxDropCp = 125,
     minMaiaProb = 0.10
   ): boolean => {
     if (top3UciSet.has(line.uci)) return false;
@@ -891,18 +901,17 @@ export function selectMove(input: SelectionInput): SelectionOutput {
     const moveObj = moveByUci.get(line.uci);
     if (!moveObj) return false;
     const cpDrop = effectiveCpDrop(line);
-    // Keep tighter tolerance when defending a slightly worse fightable position (-180..-20)
-    // so 2000+ opponents don't grind down, but allow full 115cp band once already down <= -200
-    // or when rolling Top-3 climbs >= 68% so losing/defending games never lock onto Top-3 > 72%.
+    // Keep tighter tolerance when defending a fightable slightly-worse position (-180..-20)
+    // unless Top-3 rate is already past 65%, so 2000+ opponents don't grind down.
     const cappedMax =
-      bestMoverCp < -20 && bestMoverCp > -200 && rollingTop3Rate < 0.68
-        ? Math.min(maxDropCp, 75)
+      bestMoverCp < -20 && bestMoverCp > -200 && rollingTop3Rate <= 0.65
+        ? Math.min(maxDropCp, 85)
         : maxDropCp;
     if (cpDrop < minDropCp || cpDrop > cappedMax) return false;
     if (!passesActiveMateVision(line)) return false;
     if (allowsCleanQueenHangIn1Ply(cleanedFen, moveObj)) return false;
     if (hangsMajorPieceCleanly(cleanedFen, moveObj, cpDrop)) return false;
-    if (bestMoverCp >= 220 && line.moverCp < 100) return false;
+    if (bestMoverCp >= 220 && line.moverCp < 100 && !(line.mate !== null && line.mate > 0)) return false;
     if (bestMoverCp >= -50 && line.moverCp <= -200) return false;
     if (hasRealMaia) {
       return (maiaProbByUci.get(line.uci) ?? 0) >= minMaiaProb;
@@ -1627,11 +1636,11 @@ export function selectMove(input: SelectionInput): SelectionOutput {
     }
   }
 
-  // --- Always Take Forced Mate <= 4 Immediately (unless it's a quiet < 6% Maia M4 with a winning human move!) ---
+  // --- Always Take Forced Mate <= 4 Immediately (unless it's a quiet < 12% Maia M4 with a winning human move!) ---
   if (hasForcedMateIn4(bestLine)) {
     const skipObscureQuietM4 =
       isQuietUnusualTop1 &&
-      bestMaiaProbEarly < 0.06 &&
+      bestMaiaProbEarly < UNUSUAL_TOP1_MAIA_FLOOR &&
       bestMate === 4 &&
       getNoUnusualAlternatives(150, true).length > 0;
     if (!skipObscureQuietM4) {
@@ -1666,10 +1675,10 @@ export function selectMove(input: SelectionInput): SelectionOutput {
   }
 
   // ============================================================================
-  // GUARD 1: Consecutive #1 (>= 3) & 0.0 cp (>= 4) Streak Breaker
-  // Breaks mid-game accuracy bursts cleanly by selecting a plausible non-#1
-  // Maia-2 move (Maia >= 12%, cpl 25-95 cp, passing Queen-hang & Mate Vision)
-  // while down-weighting Stockfish #1 to 0.20x.
+  // GUARD 1: 2-Move Consecutive #1 (>= 2) & 0.0 cp (>= 4) Streak Breaker
+  // Breaks short and mid-game accuracy bursts cleanly by selecting a plausible non-#1
+  // Maia-2 move (Maia >= 10%, cpl 30-115 cp, passing Queen-hang & Mate Vision)
+  // while down-weighting Stockfish #1 to 0.15x.
   // ============================================================================
   if (
     hardStreakBreakerArmed &&
@@ -1681,6 +1690,7 @@ export function selectMove(input: SelectionInput): SelectionOutput {
     const filterStreakAlts = (minMaia: number, minDrop: number, maxDrop: number) =>
       allScoredLines.filter((line) => {
         if (line.uci === bestLine.uci) return false;
+        if (isQuietUnusualZeroCpl(line)) return false;
         const moveObj = moveByUci.get(line.uci);
         if (!moveObj) return false;
         const cpDrop = effectiveCpDrop(line);
@@ -1696,17 +1706,17 @@ export function selectMove(input: SelectionInput): SelectionOutput {
         return true;
       });
 
-    const primaryStreakAlts = filterStreakAlts(0.12, 25, 95);
+    const primaryStreakAlts = filterStreakAlts(0.10, 30, 115);
     let streakAlts =
       primaryStreakAlts.length > 0
         ? primaryStreakAlts
         : consecutiveZeroCpl >= 4
         ? filterStreakAlts(0.04, 11, bestMoverCp >= 300 ? 220 : 155)
-        : [];
+        : filterStreakAlts(0.10, 15, 115);
     // Endgame / defending 0-cp streak safety net: if every top move is within 10 cp except a slightly softer
-    // non-blunder move (11-220 cp, still keeping winning >= +100 or non-blunder), break the 0-cp streak!
+    // non-blunder move (11-240 cp, still keeping winning >= +100 or non-blunder), break the 0-cp streak!
     if (streakAlts.length === 0 && consecutiveZeroCpl >= 4) {
-      streakAlts = filterStreakAlts(0.005, 11, bestMoverCp >= 300 ? 240 : 210);
+      streakAlts = filterStreakAlts(0.005, 11, bestMoverCp >= 300 || bestMoverCp <= -250 ? 240 : 210);
     }
 
     if (streakAlts.length > 0) {
@@ -1714,7 +1724,7 @@ export function selectMove(input: SelectionInput): SelectionOutput {
       const altWeighted = streakAlts.map((line) => {
         const cpDrop = effectiveCpDrop(line);
         const p = maiaProbByUci.get(line.uci) ?? 0.12;
-        let w = (hasRealMaia ? Math.pow(p, 0.85) : 1) * Math.exp(-cpDrop / 140);
+        let w = (hasRealMaia ? Math.pow(p, 0.90) : 1) * Math.exp(-cpDrop / 160);
         if (rollingGovernorActive && !top3UciSet.has(line.uci)) {
           w *= GOVERNOR_DEEP_BOOST;
           activeInterventions.add('Top-3 Governor');
@@ -1723,7 +1733,7 @@ export function selectMove(input: SelectionInput): SelectionOutput {
       });
       const chosenAlt = weightedSample(altWeighted, rng);
       const altTotalW = altWeighted.reduce((acc, it) => acc + it.weight, 0);
-      // Record SF #1 down-weighted to 0.20x in diagnostics while selecting cleanly among alternatives
+      // Record SF #1 down-weighted to 0.15x in diagnostics while selecting cleanly among alternatives
       const displayCandidates = [
         ...altWeighted,
         { line: bestLine, weight: altTotalW * HARD_STREAK_BREAKER_TOP1_WEIGHT },
@@ -1737,21 +1747,22 @@ export function selectMove(input: SelectionInput): SelectionOutput {
   }
 
   // ============================================================================
-  // GUARD 2: Hard No-Unusual-#1 Override (Quiet < 6% Maia SF #1 Ban)
-  // Prevents safety vetoes or sharp engine lines from forcing < 6% Maia quiet
-  // Stockfish #1 moves whenever a safe human alternative exists (<= 150 cp).
+  // GUARD 2: Strict Human-Plausibility Floor on SF #1 (Quiet < 12% Maia Ban)
+  // Prevents safety vetoes or sharp engine lines from forcing < 12% Maia quiet
+  // Stockfish #1 moves whenever a safe human alternative exists (<= 140-245 cp).
   // ============================================================================
-  if (isQuietUnusualTop1 && bestMaiaProbEarly < 0.06) {
+  if (isQuietUnusualTop1 && bestMaiaProbEarly < UNUSUAL_TOP1_MAIA_FLOOR) {
     const alts140 = getNoUnusualAlternatives(140, false);
     const alts150 = alts140.length > 0 ? alts140 : getNoUnusualAlternatives(150, false);
     const altsWide = getNoUnusualAlternatives(245, true);
-    // Prefer a genuinely human move (>= 8% Maia) from the acceptable band before settling for a < 2% sub-choice
+    // Prefer a genuinely human move (>= 12% Maia, then >= 8% Maia) from the acceptable band
+    const strongHumanAlts150 = alts150.filter((l) => (maiaProbByUci.get(l.uci) ?? 0) >= 0.12);
     const humanAlts150 = alts150.filter((l) => (maiaProbByUci.get(l.uci) ?? 0) >= 0.08);
-    const humanAltsWide = altsWide.filter((l) => (maiaProbByUci.get(l.uci) ?? 0) >= 0.08);
-    // For obscure (< 6% Maia) computer-only study wins (e.g. 0.1% pawn breakthrough vs 98% Kg7 = 0.00),
+    const humanAltsWide = altsWide.filter((l) => (maiaProbByUci.get(l.uci) ?? 0) >= 0.10);
+    // For obscure (< 12% Maia) computer-only study wins (e.g. 0.1% pawn breakthrough vs 98% Kg7 = 0.00),
     // prefer an overwhelmingly natural human move (Maia >= 25%) that stays equal/non-losing (>= -20 cp).
     const studyMissAlts =
-      altsWide.length === 0 && bestMaiaProbEarly < 0.06 && bestMoverCp >= 200
+      altsWide.length === 0 && bestMaiaProbEarly < UNUSUAL_TOP1_MAIA_FLOOR && bestMoverCp >= 200
         ? allScoredLines.filter((line) => {
             if (line.uci === bestLine.uci) return false;
             const moveObj = moveByUci.get(line.uci);
@@ -1765,7 +1776,9 @@ export function selectMove(input: SelectionInput): SelectionOutput {
           })
         : [];
     const naturalPool =
-      humanAlts150.length > 0
+      strongHumanAlts150.length > 0
+        ? strongHumanAlts150
+        : humanAlts150.length > 0
         ? humanAlts150
         : humanAltsWide.length > 0
         ? humanAltsWide
@@ -1781,9 +1794,9 @@ export function selectMove(input: SelectionInput): SelectionOutput {
       );
       const weightedNat = sortedNatural.map((line) => {
         const cpDrop = effectiveCpDrop(line);
-        const p = maiaProbByUci.get(line.uci) ?? 0.08;
-        let w = Math.pow(Math.max(0.01, p), 1.15) * Math.exp(-cpDrop / 160);
-        if (rollingGovernorActive && isGovernorDeepCandidate(line, 20, 140, 0.08)) {
+        const p = maiaProbByUci.get(line.uci) ?? 0.10;
+        let w = Math.pow(Math.max(0.01, p), 1.25) * Math.exp(-cpDrop / 180);
+        if (rollingGovernorActive && isGovernorDeepCandidate(line, 20, 140, 0.10)) {
           w *= GOVERNOR_DEEP_BOOST;
           activeInterventions.add('Top-3 Governor');
         }
@@ -1792,28 +1805,41 @@ export function selectMove(input: SelectionInput): SelectionOutput {
       const chosenNat =
         sortedNatural.length === 1 ? weightedNat[0] : weightedSample(weightedNat, rng);
       const natTotal = weightedNat.reduce((acc, it) => acc + it.weight, 0);
+      const chosenNatDrop = effectiveCpDrop(chosenNat.line);
+      const natReason: SelectionReason =
+        chosenNatDrop > input.config.maxCpDrop &&
+        bestMoverCp >= (input.config.cruiseMinBestCp ?? 250) &&
+        chosenNat.line.moverCp >= (input.config.cruiseFloorCp ?? 150)
+          ? 'cruise-control'
+          : input.config.lowTimeMode
+          ? 'low-time-practical'
+          : 'human-weighted';
       return makeFinalOutput(
         chosenNat.line,
-        input.config.lowTimeMode ? 'low-time-practical' : 'human-weighted',
+        natReason,
         [...weightedNat, { line: bestLine, weight: natTotal * UNUSUAL_TOP1_SUPPRESSION }]
       );
     }
   }
 
-  // Dynamic Rolling Top-3 Governor strength: baseline 2.2x / 0.60x per spec, escalating smoothly
-  // when a game's rolling Top-3 rate climbs past 65% toward the 72% per-game ceiling.
+  // Dynamic Rolling Top-1/Top-3 Governor strength: baseline 2.5x / 0.15x (#1) / 0.45x (#2-#3) per spec,
+  // escalating smoothly when rolling Top-1 > 44% or Top-3 > 65% so even 15-move games hit target bands cleanly.
   const govDeepBoost =
-    rollingTop3Rate >= 0.67
-      ? 18.0
-      : rollingTop3Rate > 0.65
-      ? 8.0
+    rollingTop3Rate >= 0.66 || rollingTop1Rate >= 0.44
+      ? 14.0
+      : rollingTop3Rate > 0.64 || rollingTop1Rate > 0.42
+      ? 5.5
       : GOVERNOR_DEEP_BOOST;
-  const govTop3Dampen =
-    rollingTop3Rate >= 0.67
-      ? 0.015
-      : rollingTop3Rate > 0.65
-      ? 0.12
-      : GOVERNOR_TOP3_DAMPEN;
+  const govTop1Dampen =
+    rollingTop1Rate >= 0.44 || rollingTop3Rate >= 0.66
+      ? 0.02
+      : GOVERNOR_TOP1_SUPPRESS;
+  const govTop23Dampen =
+    rollingTop3Rate >= 0.66
+      ? 0.06
+      : rollingTop3Rate > 0.64
+      ? 0.22
+      : GOVERNOR_TOP23_SOFTEN;
 
   // ============================================================================
   // MECHANIC 1: Advantage Relaxation ("Human Cruise Control" — Zero-Risk Mistakes)
@@ -1918,15 +1944,20 @@ export function selectMove(input: SelectionInput): SelectionOutput {
         if (hasCruiseGovDeep) {
           activeInterventions.add('Top-3 Governor');
           const isGovMatch = hasCruiseGovPrimary
-            ? isGovernorDeepCandidate(s.line, 35, 115, 0.10)
+            ? isGovernorDeepCandidate(s.line, 35, 125, 0.10)
             : hasCruiseGovSecondary
             ? isGovernorDeepCandidate(s.line, 15, 160, 0.06)
             : isGovernorDeepCandidate(s.line, 0, effectiveCruiseMax, 0.03);
           if (isGovMatch) {
             weight *= govDeepBoost;
+          } else if (s.line.uci === bestLine.uci) {
+            weight *= govTop1Dampen;
           } else if (top3UciSet.has(s.line.uci)) {
-            weight *= govTop3Dampen;
+            weight *= govTop23Dampen;
           }
+        } else if (rollingGovernorActive && s.line.uci === bestLine.uci) {
+          activeInterventions.add('Top-3 Governor');
+          weight *= govTop1Dampen;
         }
         if (hasCruiseDeepAlt) {
           if (isSafePlausibleDeepAlt(s.line, false)) {
@@ -2006,7 +2037,7 @@ export function selectMove(input: SelectionInput): SelectionOutput {
           if (!top3UciSet.has(line.uci)) {
             weight *= govDeepBoost;
           } else {
-            weight *= govTop3Dampen;
+            weight *= govTop23Dampen;
           }
         }
         return { line, weight };
@@ -2084,7 +2115,7 @@ export function selectMove(input: SelectionInput): SelectionOutput {
             if (!top3UciSet.has(line.uci)) {
               weight *= govDeepBoost;
             } else {
-              weight *= govTop3Dampen;
+              weight *= govTop23Dampen;
             }
           }
           return { line, weight };
@@ -2119,8 +2150,37 @@ export function selectMove(input: SelectionInput): SelectionOutput {
     safePool.push(bestLine);
   }
 
-  // Pull in any extra `searchmoves`-evaluated safe human moves needed by No-Unusual-#1 or Top-3 Governor
+  // Pull in normal human inaccuracies (Maia >= 0.10, 0-130 cp loss) AND any extra `searchmoves`
+  // human moves needed by Maia-led selection, No-Unusual-#1, or Rolling Top-1/Top-3 Governor.
+  // Respect mistake cooldown (<= 95 cp when movesSinceLastMistake < 5) and critical safety floors.
   const safePoolUcis = new Set(safePool.map((l) => l.uci));
+  if (
+    imperfectionActive &&
+    outcome === 'normal' &&
+    input.config.mode === 'human-weighted' &&
+    !input.config.lowTimeMode &&
+    hasRealMaia &&
+    (!isCriticalPosition || rollingGovernorActive || isQuietUnusualTop1)
+  ) {
+    const humanInaccuracyCeiling =
+      movesSinceLastMistake < 5 || bestMoverCp < -50 ? 95 : 130;
+    for (const line of allScoredLines) {
+      if (safePoolUcis.has(line.uci)) continue;
+      const moveObj = moveByUci.get(line.uci);
+      if (!moveObj) continue;
+      const p = maiaProbByUci.get(line.uci) ?? 0;
+      if (p < 0.10) continue;
+      const cpDrop = effectiveCpDrop(line);
+      if (cpDrop > humanInaccuracyCeiling) continue;
+      if (!passesActiveMateVision(line)) continue;
+      if (allowsCleanQueenHangIn1Ply(cleanedFen, moveObj)) continue;
+      if (hangsMajorPieceCleanly(cleanedFen, moveObj, cpDrop)) continue;
+      if (bestMoverCp >= 220 && line.moverCp < 100 && !(line.mate !== null && line.mate > 0)) continue;
+      if (bestMoverCp >= -50 && line.moverCp <= -200) continue;
+      safePool.push(line);
+      safePoolUcis.add(line.uci);
+    }
+  }
   if (isQuietUnusualTop1) {
     for (const alt of getNoUnusualAlternatives(150)) {
       if (!safePoolUcis.has(alt.uci)) {
@@ -2130,10 +2190,10 @@ export function selectMove(input: SelectionInput): SelectionOutput {
     }
   }
   if (rollingGovernorActive) {
-    const govPullMinDrop = rollingTop3Rate > 0.66 ? 0 : 15;
+    const govPullMinDrop = rollingTop3Rate > 0.65 ? 0 : 15;
     const govPullMaxDrop =
-      rollingTop3Rate >= 0.67 && (bestMoverCp >= -20 || bestMoverCp <= -200) ? 135 : 115;
-    const govPullMinMaia = rollingTop3Rate > 0.66 ? 0.03 : 0.08;
+      rollingTop3Rate >= 0.66 && (bestMoverCp >= -20 || bestMoverCp <= -200) ? 135 : 125;
+    const govPullMinMaia = rollingTop3Rate > 0.65 ? 0.03 : 0.08;
     for (const line of allScoredLines) {
       if (
         !safePoolUcis.has(line.uci) &&
@@ -2146,25 +2206,38 @@ export function selectMove(input: SelectionInput): SelectionOutput {
   }
 
   if (safePool.length === 1) {
-    // Blunder-veto fallback: when a veto rejects blunders and would otherwise force a low-Maia
-    // Stockfish #1 (< 8% Maia), prefer the highest-Maia safe legal move within <= 140 cp loss.
+    // Blunder-veto fallback: when a blunder guard rejects bad candidates and narrows the pool to [bestLine],
+    // prefer the highest-Maia safe move (even ranked #3-#6 with 40-120 cp / up to 140-245 cp loss)
+    // whenever SF #1 is low-Maia (< 12%) or a strictly higher-Maia safe human alternative exists
+    // (outside explicit critical-ahead safety floor tests).
     if (
       imperfectionActive &&
       outcome === 'normal' &&
       hasRealMaia &&
-      bestMaiaProbEarly < 0.08 &&
       !isObviousRecapture &&
       !isForcedCheckEvasion &&
       !isMajorPieceRescue &&
       !isMate1Escape &&
       !hasForcedMateIn4(bestLine)
     ) {
-      const bandAltsPrimary = getNoUnusualAlternatives(140, false);
-      const bandAlts = bandAltsPrimary.length > 0 ? bandAltsPrimary : getNoUnusualAlternatives(245, true);
+      const needUnusualEscape = bestMaiaProbEarly < UNUSUAL_TOP1_MAIA_FLOOR;
+      const bandAltsPrimary = needUnusualEscape
+        ? getNoUnusualAlternatives(140, false)
+        : !isCriticalPosition
+        ? getNoUnusualAlternatives(120, false).filter((l) => (maiaProbByUci.get(l.uci) ?? 0) >= 0.12)
+        : [];
+      const bandAlts =
+        bandAltsPrimary.length > 0
+          ? bandAltsPrimary
+          : needUnusualEscape
+          ? getNoUnusualAlternatives(245, true)
+          : [];
       if (bandAlts.length > 0) {
         bandAlts.sort((a, b) => (maiaProbByUci.get(b.uci) ?? 0) - (maiaProbByUci.get(a.uci) ?? 0));
         const highestMaiaAlt = bandAlts[0];
-        activeInterventions.add('No-Unusual-#1');
+        if (needUnusualEscape) {
+          activeInterventions.add('No-Unusual-#1');
+        }
         return makeFinalOutput(
           highestMaiaAlt,
           input.config.lowTimeMode ? 'low-time-practical' : 'human-weighted',
@@ -2268,19 +2341,19 @@ export function selectMove(input: SelectionInput): SelectionOutput {
     rankingPool.some((l) => isSafePlausibleDeepAlt(l, defendingUnderPressure));
   const hasGovernorPrimaryDeep =
     rollingGovernorActive &&
-    rankingPool.some((l) => isGovernorDeepCandidate(l, 35, 115, 0.10));
+    rankingPool.some((l) => isGovernorDeepCandidate(l, 35, 125, 0.10));
   const hasGovernorSecondaryDeep =
     rollingGovernorActive &&
     !hasGovernorPrimaryDeep &&
     rollingTop3Rate > 0.62 &&
-    rankingPool.some((l) => isGovernorDeepCandidate(l, 15, 115, 0.06));
+    rankingPool.some((l) => isGovernorDeepCandidate(l, 15, 125, 0.06));
   const govCeilingMaxDrop =
-    rollingTop3Rate >= 0.67 && (bestMoverCp >= -20 || bestMoverCp <= -200) ? 135 : 115;
+    rollingTop3Rate >= 0.66 && (bestMoverCp >= -20 || bestMoverCp <= -200) ? 135 : 125;
   const hasGovernorCeilingDeep =
     rollingGovernorActive &&
     !hasGovernorPrimaryDeep &&
     !hasGovernorSecondaryDeep &&
-    rollingTop3Rate > 0.66 &&
+    rollingTop3Rate > 0.65 &&
     rankingPool.some((l) => isGovernorDeepCandidate(l, 0, govCeilingMaxDrop, 0.03));
   const hasGovernorDeep =
     hasGovernorPrimaryDeep || hasGovernorSecondaryDeep || hasGovernorCeilingDeep;
@@ -2288,52 +2361,52 @@ export function selectMove(input: SelectionInput): SelectionOutput {
     (l) => l.uci !== bestLine.uci && effectiveCpDrop(l) <= 34
   );
 
-  // Context-aware Stockfish sensitivity inside the ALREADY-VERIFIED safePool:
-  // - Ahead (>= +100): explore natural #2-#8 freely (sfPenaltyScale 0.08)
-  // - Equal / slight edge (-50..+100): pick freely among near-equal #2-#8 moves (<= 34cp)
-  //   so Top-1 <= 39% and Top-3 <= 68% at minimal Elo cost!
-  // - Defending under pressure (<= -50): tighten focus so strong 2000+ opponents don't grind down
-  const sfPenaltyScale = imperfectionActive
+  // Let Maia-2 lead over Stockfish in non-losing positions:
+  // Gentle piece-wise SF penalty slope for 0-110 cp so a 25% Maia move losing 65 cp (#4-#6)
+  // naturally beats a 12% Maia move losing 0 cp (#1) most of the time!
+  const sfPenaltySlopeLow = imperfectionActive
     ? input.config.lowTimeMode
-      ? 0.25
+      ? 0.24
       : bestMoverCp >= 100
       ? 0.08
       : defendingUnderPressure
-      ? 0.72
-      : 0.36
+      ? 0.55
+      : 0.18
     : input.config.lowTimeMode
     ? 0.65
     : 0.95;
 
-  const maiaPower = imperfectionActive ? (defendingUnderPressure ? 0.78 : 0.58) : 1.0;
+  const maiaPower = imperfectionActive ? (defendingUnderPressure ? 0.78 : 0.85) : 1.0;
 
   const scored = rankingPool.map((line) => {
     const maiaProb = maiaProbByUci.get(line.uci) ?? 0.005;
     const maiaTerm = maiaPower * Math.log(Math.max(1e-4, maiaProb));
     const cpDrop = effectiveCpDrop(line);
-    const cpDiffPawns = -cpDrop / 100; // <= 0
-    const sfTerm = sfPenaltyScale * cpDiffPawns;
+    const sfTerm =
+      cpDrop <= 110
+        ? -sfPenaltySlopeLow * (cpDrop / 100)
+        : -(sfPenaltySlopeLow * 1.1 + 0.85 * ((cpDrop - 110) / 100));
     const blitzTerm = input.config.lowTimeMode
       ? practicalBlitzBonus(moveByUci.get(line.uci)!, bestMoverCp)
       : 0;
-    // De-bias SF #1 whenever a near-equal safe alternative (<= 34cp) exists and we are not losing
+    // De-bias SF #1 gently whenever safe alternatives exist and we are not losing
     const top1Dampen =
       imperfectionActive &&
       !defendingUnderPressure &&
       line.uci === bestLine.uci &&
       (hasCloseSafeAlt || (hasSafeMaiaAlt && bestMoverCp >= 100))
-        ? -1.20
+        ? -0.65
         : 0;
-    // Strong diversity uplift for near-equal safe #4-#8 moves (zero-cost Top-3 reduction!)
+    // Strong diversity uplift for natural safe #4-#8 moves
     const deepSafeLift =
       imperfectionActive &&
       !defendingUnderPressure &&
       !top3UciSet.has(line.uci) &&
-      maiaProb >= 0.015
-        ? cpDrop <= 34
-          ? 0.92
-          : bestMoverCp >= 100
-          ? 0.50
+      maiaProb >= 0.04
+        ? cpDrop <= 65
+          ? 0.65
+          : cpDrop <= 110
+          ? 0.40
           : 0
         : 0;
 
@@ -2357,11 +2430,11 @@ export function selectMove(input: SelectionInput): SelectionOutput {
     // Consecutive #1-Move Streak Breaker: 0.25x penalty on SF #1 when safe #2-#8 Maia candidate exists
     if (streakBreakerArmed && hasSafeMaiaAlt && s.line.uci === bestLine.uci) {
       weight *= STREAK_BREAKER_TOP1_PENALTY;
-      if (consecutiveTop1Streak >= 3) {
+      if (consecutiveTop1Streak >= 2) {
         activeInterventions.add('Streak Breaker');
       }
     }
-    // No-Unusual-#1 Rule: suppress quiet < 8% Maia SF #1 heavily (0.15x) when natural alternatives exist
+    // No-Unusual-#1 Rule: suppress quiet < 12% Maia SF #1 heavily (0.15x) when natural alternatives exist
     if (isQuietUnusualTop1 && hasSafeMaiaAlt && s.line.uci === bestLine.uci) {
       weight *= UNUSUAL_TOP1_SUPPRESSION;
       activeInterventions.add('No-Unusual-#1');
@@ -2377,19 +2450,25 @@ export function selectMove(input: SelectionInput): SelectionOutput {
         weight *= 1.15;
       }
     }
-    // Rolling Top-3 & CPL Smoothness Governor: boost natural rank >= 4 moves and dampen #1-#3
+    // Early-Acting Rolling Top-1 / Top-3 & CPL Smoothness Governor:
+    // Suppress #1 (0.15x), soften #2-#3 (0.45x), and boost safe #4-#8 human moves (2.5x+)
     if (hasGovernorDeep) {
       activeInterventions.add('Top-3 Governor');
       const isGovDeep = hasGovernorPrimaryDeep
-        ? isGovernorDeepCandidate(s.line, 35, 115, 0.10)
+        ? isGovernorDeepCandidate(s.line, 35, 125, 0.10)
         : hasGovernorSecondaryDeep
-        ? isGovernorDeepCandidate(s.line, 15, 115, 0.06)
+        ? isGovernorDeepCandidate(s.line, 15, 125, 0.06)
         : isGovernorDeepCandidate(s.line, 0, govCeilingMaxDrop, 0.03);
       if (isGovDeep) {
         weight *= govDeepBoost;
+      } else if (s.line.uci === bestLine.uci) {
+        weight *= govTop1Dampen;
       } else if (top3UciSet.has(s.line.uci)) {
-        weight *= govTop3Dampen;
+        weight *= govTop23Dampen;
       }
+    } else if (rollingGovernorActive && hasSafeMaiaAlt && s.line.uci === bestLine.uci) {
+      activeInterventions.add('Top-3 Governor');
+      weight *= govTop1Dampen;
     }
     // Soft Top-3 Streak Breaker: boost safe Maia-plausible #4-#7 candidates after 4 (<1000) / 5 (1000+) Top-3 moves
     if (hasSafeDeepTop3BreakAlt) {
