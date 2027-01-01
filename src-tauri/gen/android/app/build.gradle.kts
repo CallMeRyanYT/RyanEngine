@@ -33,7 +33,9 @@ android {
     defaultConfig {
         manifestPlaceholders["usesCleartextTraffic"] = "true"
         applicationId = "com.ryanengine.app"
-        minSdk = 24
+        // Only Android 9+ understands v3 proof of rotation. Keep a separate
+        // v2 release for Android 7 and 8, signed with the same release key.
+        minSdk = if (providers.gradleProperty("ryanRotation").orNull == "true") 28 else 24
         targetSdk = 36
         versionCode = appCode.toInt()
         versionName = appVersion

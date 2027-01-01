@@ -214,12 +214,20 @@ object OverlayBridge {
     val ctx = appContext ?: return false
     return try {
       val pm = ctx.packageManager
-      val current = pm.getPackageInfo(ctx.packageName, PackageManager.GET_SIGNATURES)
-      val next = pm.getPackageArchiveInfo(filePath, PackageManager.GET_SIGNATURES) ?: return false
-      val newer = if (Build.VERSION.SDK_INT >= 28) next.longVersionCode > current.longVersionCode
-                  else next.versionCode > current.versionCode
-      newer && next.packageName == ctx.packageName && current.signatures?.size == 1 &&
-        next.signatures?.singleOrNull() == current.signatures?.first()
+      // GET_SIGNATURES reports the oldest certificate after signing key rotation.
+      val flags = if (Build.VERSION.SDK_INT >= 28) PackageManager.GET_SIGNING_CERTIFICATES
+                  else PackageManager.GET_SIGNATURES
+      val current = pm.getPackageInfo(ctx.packageName, flags)
+      val next = pm.getPackageArchiveInfo(filePath, flags) ?: return false
+      if (next.packageName != ctx.packageName) return false
+      if (Build.VERSION.SDK_INT >= 28) {
+        val signer = current.signingInfo?.apkContentsSigners?.singleOrNull() ?: return false
+        next.longVersionCode > current.longVersionCode &&
+          next.signingInfo?.apkContentsSigners?.singleOrNull() == signer
+      } else {
+        val signer = current.signatures?.singleOrNull() ?: return false
+        next.versionCode > current.versionCode && next.signatures?.singleOrNull() == signer
+      }
     } catch (_: Exception) { false }
   }
 
