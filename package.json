@@ -1,14 +1,15 @@
 {
   "name": "ryanengine",
   "private": true,
-  "version": "1.6.0",
+  "version": "1.6.5",
   "description": "100% offline cross-platform human-like 5+0 blitz chess companion (Tauri v2 + Maia-2 + Stockfish)",
   "type": "module",
   "scripts": {
     "postinstall": "node scripts/copy-assets.mjs",
     "copy-assets": "node scripts/copy-assets.mjs",
+    "build:firefox-xpi": "node scripts/build-firefox-xpi.mjs",
     "dev": "vite",
-    "build": "tsc --noEmit && vite build",
+    "build": "node scripts/build-firefox-xpi.mjs && tsc --noEmit && vite build",
     "preview": "vite preview",
     "test": "vitest run",
     "test:watch": "vitest",

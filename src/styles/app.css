@@ -1538,6 +1538,12 @@ textarea {
   color: #fecdd3;
 }
 
+.alert-box.is-success {
+  background: var(--emerald-soft);
+  border: 1px solid rgba(16, 185, 129, 0.45);
+  color: #a7f3d0;
+}
+
 /* Board Editor Palette */
 .pill-toggle {
   padding: 5px 10px;
@@ -2008,6 +2014,58 @@ textarea {
   align-items: center;
   justify-content: center;
   gap: 5px;
+}
+
+.sync-hub-tabs--four {
+  grid-auto-flow: row;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.connector-box {
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-base);
+  border: 1px solid var(--border);
+}
+
+.connector-box h4 {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.connector-btn-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.connector-btn-stack button {
+  width: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.sync-resync-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: rgba(30, 41, 59, 0.72);
+  color: var(--text-primary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.sync-resync-btn:hover {
+  border-color: rgba(16, 185, 129, 0.55);
+  color: var(--emerald-bright);
 }
 
 .safety-strip {

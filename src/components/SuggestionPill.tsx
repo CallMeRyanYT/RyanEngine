@@ -4,6 +4,8 @@ import {
   Radio, ShieldAlert, ShieldCheck, Sparkles, Swords, Timer, Zap,
 } from 'lucide-react';
 import type { Color, EngineMode, EngineSuggestion, SelectionReason } from '../engine';
+import { getSyncStatusView, type PhoneAppSyncState, type SyncHubMode } from '../services/syncStatus';
+import type { RelayConnectionState } from '../services/relayClient';
 
 interface SuggestionPillProps {
   suggestion: EngineSuggestion | null;
@@ -11,6 +13,11 @@ interface SuggestionPillProps {
   engineMode: EngineMode;
   isMyTurn: boolean;
   isLiveSynced: boolean;
+  syncMode?: SyncHubMode;
+  relayStatus?: RelayConnectionState;
+  phoneRelayRunning?: boolean;
+  phoneAppState?: PhoneAppSyncState;
+  receivedBoard?: boolean;
   previewing: boolean;
   waitingForBoard: boolean;
   waitingForNewGame: boolean;
@@ -45,27 +52,54 @@ const labels: Record<SelectionReason, string> = {
 };
 
 export const SuggestionPill: React.FC<SuggestionPillProps> = ({
-  suggestion, thinking, engineMode, isMyTurn, isLiveSynced, previewing,
-  waitingForBoard, waitingForNewGame, gameOverLabel, winner, inCheck, lowTimeMode, outcomeHint, blunderHint, onApplySuggestion,
+  suggestion,
+  thinking,
+  engineMode,
+  isMyTurn,
+  isLiveSynced,
+  syncMode = 'standalone',
+  relayStatus = 'disconnected',
+  phoneRelayRunning = false,
+  phoneAppState = 'idle',
+  receivedBoard = false,
+  previewing,
+  waitingForBoard,
+  waitingForNewGame,
+  gameOverLabel,
+  winner,
+  inCheck,
+  lowTimeMode,
+  outcomeHint,
+  blunderHint,
+  onApplySuggestion,
 }) => {
+  const syncView = getSyncStatusView({
+    syncMode,
+    relayStatus,
+    receivedBoard,
+    phoneRelayRunning,
+    phoneAppState,
+    waitingForNewGame,
+  });
+
   const canPlay = Boolean(suggestion && !isLiveSynced && !gameOverLabel && !thinking);
   let state = 'idle';
   let Icon = Timer;
   let title = 'Your move';
-  let detail = isLiveSynced ? 'Following the PC board' : 'Select a piece to move';
+  let detail = isLiveSynced ? syncView.liveFollowDetail : 'Select a piece to move';
   let score = '';
   let pace = 0;
 
   if (waitingForBoard) {
     state = 'sync';
     Icon = Radio;
-    title = waitingForNewGame ? 'New game ready' : 'Waiting for PC board';
-    detail = waitingForNewGame ? 'Start the next game in your browser' : 'See ? → Connect extension';
+    title = syncView.waitingTitle;
+    detail = syncView.waitingDetail;
   } else if (gameOverLabel) {
     state = winner ? 'mate' : 'draw';
     Icon = winner ? Crown : Handshake;
     title = gameOverLabel;
-    detail = isLiveSynced ? 'PC sync stays connected' : 'Start another game below';
+    detail = isLiveSynced ? syncView.gameOverDetail : 'Start another game below';
     score = winner === 'w' ? '1–0' : winner === 'b' ? '0–1' : '½–½';
   } else if (thinking) {
     state = 'thinking';
@@ -94,7 +128,7 @@ export const SuggestionPill: React.FC<SuggestionPillProps> = ({
     state = 'opponent';
     Icon = Hourglass;
     title = isLiveSynced ? 'Opponent to move' : 'Tap opponent move';
-    detail = isLiveSynced ? 'Following the PC board' : 'Your suggestion follows their move';
+    detail = isLiveSynced ? syncView.liveFollowDetail : 'Your suggestion follows their move';
   }
 
   if (blunderHint && !waitingForBoard && !gameOverLabel) detail = blunderHint;

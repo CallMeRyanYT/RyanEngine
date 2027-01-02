@@ -1,19 +1,23 @@
 package com.ryanengine.app
 
 import android.app.Activity
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
 import android.provider.Settings
 import android.webkit.WebView
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.lang.ref.WeakReference
 
 /**
@@ -174,6 +178,122 @@ object OverlayBridge {
   @JvmStatic
   fun cancelAccessibilityMove() {
     RyanAccessibilityService.instance?.cancelPendingMove()
+  }
+
+  @JvmStatic
+  fun startPhoneAppSync(): Boolean {
+    val act = activityRef?.get() as? MainActivity ?: return false
+    act.requestPhoneAppScreenCapture()
+    return true
+  }
+
+  @JvmStatic
+  fun stopPhoneAppSync() {
+    val ctx = appContext ?: return
+    val intent = Intent(ctx, ScreenSyncService::class.java).apply {
+      action = ScreenSyncService.ACTION_STOP
+    }
+    try {
+      ctx.startService(intent)
+    } catch (_: Throwable) {
+      ctx.stopService(Intent(ctx, ScreenSyncService::class.java))
+    }
+  }
+
+  @JvmStatic
+  fun rescanPhoneAppBoard() {
+    val ctx = appContext ?: return
+    if (!ScreenSyncService.isRunning) return
+    val intent = Intent(ctx, ScreenSyncService::class.java).apply {
+      action = ScreenSyncService.ACTION_RESCAN
+    }
+    try {
+      ctx.startService(intent)
+    } catch (_: Throwable) {
+      // ignore
+    }
+  }
+
+  @JvmStatic
+  fun flipPhoneAppOrientation() {
+    val ctx = appContext ?: return
+    if (!ScreenSyncService.isRunning) return
+    val intent = Intent(ctx, ScreenSyncService::class.java).apply {
+      action = ScreenSyncService.ACTION_FLIP
+    }
+    try {
+      ctx.startService(intent)
+    } catch (_: Throwable) {
+      // ignore
+    }
+  }
+
+  @JvmStatic
+  fun notifyBoardBoxUpdated() {
+    val ctx = appContext ?: return
+    if (!ScreenSyncService.isRunning) return
+    val intent = Intent(ctx, ScreenSyncService::class.java).apply {
+      action = ScreenSyncService.ACTION_REFRESH_BOX
+    }
+    try {
+      ctx.startService(intent)
+    } catch (_: Throwable) {
+      // ignore
+    }
+  }
+
+  @JvmStatic
+  fun saveToDownloads(fileName: String, mimeType: String, data: ByteArray): String? {
+    val ctx = appContext ?: return null
+    return try {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val resolver = ctx.contentResolver
+        // Remove previous copy with same display name in Downloads if owned by this app
+        try {
+          resolver.delete(
+            MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+            "${MediaStore.MediaColumns.DISPLAY_NAME} = ?",
+            arrayOf(fileName)
+          )
+        } catch (_: Throwable) {
+          // ignore if not owned or absent
+        }
+
+        val values = ContentValues().apply {
+          put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+          put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+          put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+          put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+          ?: return null
+        resolver.openOutputStream(uri)?.use { out ->
+          out.write(data)
+          out.flush()
+        } ?: return null
+        val done = ContentValues().apply {
+          put(MediaStore.MediaColumns.IS_PENDING, 0)
+        }
+        resolver.update(uri, done, null, null)
+        "Downloads/$fileName"
+      } else {
+        @Suppress("DEPRECATION")
+        val publicDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+        val targetDir = if (publicDir != null && (publicDir.exists() || publicDir.mkdirs()) && publicDir.canWrite()) {
+          publicDir
+        } else {
+          ctx.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: ctx.filesDir
+        }
+        val outFile = File(targetDir, fileName)
+        FileOutputStream(outFile).use { out ->
+          out.write(data)
+          out.flush()
+        }
+        outFile.absolutePath
+      }
+    } catch (_: Throwable) {
+      null
+    }
   }
 
   @JvmStatic

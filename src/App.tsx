@@ -7,6 +7,7 @@ import {
   FlipVertical2,
   Maximize2,
   PictureInPicture2,
+  RefreshCw,
   RotateCcw,
   Settings,
   ShieldAlert,
@@ -59,19 +60,26 @@ import {
   enterFloatingMode,
   executeAccessibilityMove,
   exitFloatingMode,
+  flipPhoneAppOrientation,
   isAndroidApp,
   isTauriApp,
   requestOverlayPermission,
+  rescanPhoneAppBoard,
   setMinimizeToTray,
   setTrayRelayStatus,
+  startPhoneAppSync,
   startPhoneRelay,
+  stopPhoneAppSync,
   stopPhoneRelay,
   subscribeNativeOverlayEvents,
   updateFloatingState,
   type FloatingOverlayPayload,
   type MobileAutoMoveMethod,
+  type PhoneAppSyncState,
   type SyncHubMode,
 } from './services/nativeBridge';
+import { BoardDiffTracker } from './services/boardDiffTracker';
+import { getSyncStatusView } from './services/syncStatus';
 import {
   previewReply,
   positionRandom,
@@ -244,9 +252,11 @@ export const App: React.FC = () => {
   const [editMode, setEditMode] = useState(false);
   const [editBrush, setEditBrush] = useState<PieceCode | 'clear'>('wQ');
 
-  // Unified Connection & Auto-Move Hub state (Standalone / PC Sync / Phone Sync)
+  // Unified Connection & Sync Hub state (Standalone / PC Sync / Phone Web / Phone App)
   const [syncMode, setSyncMode] = useState<SyncHubMode>('standalone');
   const [phoneRelayRunning, setPhoneRelayRunning] = useState(false);
+  const [phoneAppState, setPhoneAppState] = useState<PhoneAppSyncState>('idle');
+  const [phoneAppDetail, setPhoneAppDetail] = useState<string | undefined>(undefined);
   const [mobileAutoMoveEnabled, setMobileAutoMoveEnabled] = useState(false);
   const [mobileAutoMoveMethod, setMobileAutoMoveMethod] =
     useState<MobileAutoMoveMethod>('browser-bridge');
@@ -322,6 +332,9 @@ export const App: React.FC = () => {
   const autoApplyRef = useRef(autoApplyMyMove);
   const smartTapRef = useRef(smartOneTap);
   const syncModeRef = useRef(syncMode);
+  const phoneAppStateRef = useRef<PhoneAppSyncState>(phoneAppState);
+  const syncActiveRef = useRef(false);
+  const boardDiffTrackerRef = useRef(new BoardDiffTracker());
   const mobileAutoMoveRef = useRef({ enabled: mobileAutoMoveEnabled, method: mobileAutoMoveMethod });
   const lastDispatchedAutoMoveKeyRef = useRef<string>('');
   const searchSeqRef = useRef(0);
@@ -353,6 +366,7 @@ export const App: React.FC = () => {
   autoApplyRef.current = autoApplyMyMove;
   smartTapRef.current = smartOneTap;
   syncModeRef.current = syncMode;
+  phoneAppStateRef.current = phoneAppState;
   mobileAutoMoveRef.current = { enabled: mobileAutoMoveEnabled, method: mobileAutoMoveMethod };
 
   // A desktop suggestion is only reusable for the same analysis settings.
@@ -363,13 +377,37 @@ export const App: React.FC = () => {
     remote?.settings === searchSettings && remote.suggestion?.fen === fen &&
     remote.suggestion.timing && Array.isArray(remote.suggestion.topCandidates) &&
     typeof remote.suggestion.uci === 'string' ? remote.suggestion : null;
-  const recoveryVisible = syncMode === 'pc-sync' && !host && !!relayUrl;
+  const syncActive =
+    syncMode === 'phone-app'
+      ? phoneAppState !== 'idle'
+      : syncMode === 'phone-web'
+      ? phoneRelayRunning || relayStatus !== 'disconnected'
+      : syncMode === 'pc'
+      ? relayStatus !== 'disconnected' || Boolean(host)
+      : false;
+  syncActiveRef.current = syncActive;
+  const isLiveSynced =
+    syncMode === 'phone-app'
+      ? phoneAppState === 'live' && receivedBoard
+      : syncMode === 'phone-web'
+      ? relayStatus === 'connected' && receivedBoard
+      : syncMode === 'pc'
+      ? relayStatus === 'connected' && receivedBoard
+      : false;
+  const waitingForBoard = syncMode !== 'standalone' && !isLiveSynced;
+  const syncStatusView = getSyncStatusView({
+    syncMode,
+    relayStatus,
+    receivedBoard,
+    phoneRelayRunning,
+    phoneAppState,
+    waitingForNewGame: ignoredPlacement.current !== null,
+    hostActive: Boolean(host),
+  });
+  const recoveryVisible = syncMode === 'pc' && !host && !!relayUrl;
   const connectionLabel = offline || relayStatus === 'disconnected' ? 'Offline'
     : relayStatus === 'connected' && fresh ? 'Live' : 'Reconnecting';
-  const syncActive = relayStatus !== 'disconnected';
-  const isLiveSynced = relayStatus === 'connected' && receivedBoard;
-  const waitingForBoard = syncActive && !isLiveSynced;
-  const autoMoveArmed = syncMode === 'phone-sync' && mobileAutoMoveEnabled;
+  const autoMoveArmed = (syncMode === 'phone-web' || syncMode === 'phone-app') && mobileAutoMoveEnabled;
   const desktopFloatMode = floatingActive && !isAndroidApp();
   const currentTurn = getTurnFromFen(fen);
   const isMyTurn = currentTurn === myColor;
@@ -579,7 +617,7 @@ export const App: React.FC = () => {
       setThinking(true);
 
       try {
-        const isLiveSyncActive = relayStatusRef.current === 'connected';
+        const isLiveSyncActive = syncActiveRef.current;
         const result = await watchdog.run(() => controller.suggestMove(targetFen, targetConfig, {
           lastMoveToSquare: lastMoveRef.current?.to ?? null,
           plyOverride: isLiveSyncActive ? syncedPlyCountRef.current : undefined,
@@ -617,10 +655,10 @@ export const App: React.FC = () => {
           lastIntervention: result.smoothnessIntervention ?? null,
         });
 
-        // Standalone Opponent-Only Tap Mode fallback (NEVER runs during Live PC Sync!)
+        // Standalone Opponent-Only Tap Mode fallback (NEVER runs during Live Sync!)
         if (
           shouldAutoApplyMyMove(
-            relayStatusRef.current !== 'disconnected',
+            syncActiveRef.current,
             autoApplyRef.current
           )
         ) {
@@ -631,7 +669,7 @@ export const App: React.FC = () => {
               fenRef.current === result.fen &&
               !editModeRef.current &&
               shouldAutoApplyMyMove(
-                relayStatusRef.current !== 'disconnected',
+                syncActiveRef.current,
                 autoApplyRef.current
               )
             ) {
@@ -748,15 +786,23 @@ export const App: React.FC = () => {
     };
   }, [clearAutoApplyTimer, maiaVariant, reloadId, watchdog]);
 
-  // 2. Wire Zero-Touch PC-to-Phone LAN Auto-Sync WebSocket Relay Client
+  // 2. Wire Live Sync Board Pipeline (PC Sync, Phone Web Sync, and Phone App Sync)
   const handleRelayBoardMessage = useCallback(
     (msg: RelayBoardMessage) => {
-      if (relayStatusRef.current !== 'connected') return;
+      const fromPhoneApp =
+        msg.source === 'phone-app' &&
+        syncModeRef.current === 'phone-app' &&
+        phoneAppStateRef.current !== 'idle';
+      if (!fromPhoneApp && relayStatusRef.current !== 'connected') return;
       // Skip partial DOM frames during captures and promotion.
       try { sanitizeFenForMaia(msg.fen.replace(' ? ', ' w ')); } catch { return; }
       // A reconnect may replay the finished game before the next board arrives.
       if (ignoredPlacement.current === placementOnlyFromFen(msg.fen)) return;
       ignoredPlacement.current = null;
+      if (fromPhoneApp) {
+        phoneAppStateRef.current = 'live';
+        setPhoneAppState('live');
+      }
       setReceivedBoard(true);
       setBridgeBoard(msg);
       const transition = processRelayBoardUpdate(
@@ -850,6 +896,7 @@ export const App: React.FC = () => {
       if (transition.shouldCancelEngine) {
         suggestionRef.current = null;
         searchSeqRef.current += 1;
+        watchdog.cancel();
         engineRef.current?.cancelActiveSearch();
         // Cancel any pending Phone Sync auto-move immediately on board change/deviation
         relayRef.current?.sendCancelMove();
@@ -1012,7 +1059,7 @@ export const App: React.FC = () => {
         setDeviationBanner(null);
       }
     },
-    [clearAutoApplyTimer, recordPlayedMove]
+    [clearAutoApplyTimer, recordPlayedMove, watchdog]
   );
 
   useEffect(() => {
@@ -1060,11 +1107,11 @@ export const App: React.FC = () => {
             if (relayRef.current !== client) return;
             setHost({ url: restored });
             remember(HOST_KEY, restored);
-            setSyncMode('pc-sync');
+            setSyncMode('pc');
             client.connect('ws://127.0.0.1:8765');
           }).catch(() => setRelayDetail('Could not restore PC sync'));
       } else if (savedPhone && isAndroidApp() && localStorage.getItem(RESUME_KEY)) {
-        setSyncMode('pc-sync');
+        setSyncMode('pc');
         client.connect(savedPhone);
       }
     } catch { /* Storage unavailable */ }
@@ -1193,24 +1240,13 @@ export const App: React.FC = () => {
   }, [minimizeToTray]);
 
   useEffect(() => {
-    const label = host
-      ? isLiveSynced
-        ? 'Relay Status: PC Sync Active (Board Live)'
-        : 'Relay Status: PC Host Listening (8765)'
-      : isLiveSynced
-      ? syncMode === 'phone-sync'
-        ? 'Relay Status: Phone Sync Live'
-        : 'Relay Status: Connected to PC'
-      : syncActive
-      ? 'Relay Status: Connecting...'
-      : 'Relay Status: Standby (Standalone)';
-    void setTrayRelayStatus(label);
-  }, [host, isLiveSynced, syncActive, syncMode]);
+    void setTrayRelayStatus(syncStatusView.trayStatus);
+  }, [syncStatusView.trayStatus]);
 
   // 4. Phone Sync Optional Mobile Auto-Move Dispatch (Phone Mode ONLY — OFF by default)
   useEffect(() => {
     if (
-      syncMode !== 'phone-sync' ||
+      (syncMode !== 'phone-web' && syncMode !== 'phone-app') ||
       !mobileAutoMoveEnabled ||
       !isLiveSynced ||
       !suggestion ||
@@ -1300,7 +1336,7 @@ export const App: React.FC = () => {
     const statusText = gameOverLabel
       ? gameOverLabel
       : waitingForBoard
-      ? 'Waiting for board...'
+      ? syncStatusView.floatingWaitingStatus
       : isMyTurn
       ? 'Ready'
       : 'Opponent turn';
@@ -1371,6 +1407,7 @@ export const App: React.FC = () => {
     displayPhase, resignCue,
     gameOverLabel,
     waitingForBoard,
+    syncStatusView.floatingWaitingStatus,
     isMyTurn,
   ]);
 
@@ -1448,10 +1485,35 @@ export const App: React.FC = () => {
         setFloatingActive(false);
       } else if (ev.type === 'calibration_saved') {
         setCalibrationTick((t) => t + 1);
-        setDeviationBanner('Board calibrated for Accessibility Tapper');
+        setDeviationBanner('Board box saved for Phone App Sync & Accessibility');
         setTimeout(() => setDeviationBanner(null), 2600);
+      } else if (ev.type === 'phone_app_status') {
+        phoneAppStateRef.current = ev.status;
+        setPhoneAppState(ev.status);
+        setPhoneAppDetail(ev.detail);
+        if (ev.status === 'idle') {
+          setReceivedBoard(false);
+          setBridgeBoard(null);
+        }
+      } else if (ev.type === 'phone_app_orientation') {
+        const nextCol: Color = ev.orientation === 'black' ? 'b' : 'w';
+        myColorRef.current = nextCol;
+        setMyColor(nextCol);
+        setBoardOrientation(nextCol);
+      } else if (ev.type === 'phone_app_frame') {
+        if (syncModeRef.current !== 'phone-app') return;
+        const emission = boardDiffTrackerRef.current.processFrame(ev, fenRef.current);
+        if (emission) {
+          handleRelayBoardMessage({
+            type: 'board_state',
+            fen: emission.fen,
+            orientation: emission.orientation,
+            source: 'phone-app',
+            timestamp: Date.now(),
+          });
+        }
       } else if (ev.type === 'tap_move') {
-        if (relayStatusRef.current !== 'disconnected') return;
+        if (syncActiveRef.current) return;
         const turn = getTurnFromFen(fenRef.current);
         const src: TelemetryEntry['source'] = turn === myColorRef.current ? 'user' : 'opponent';
         try {
@@ -1493,7 +1555,7 @@ export const App: React.FC = () => {
         }
       }
     });
-  }, [commitLocalMove, handleToggleArmBlunder, changeOutcome]);
+  }, [commitLocalMove, handleToggleArmBlunder, changeOutcome, handleRelayBoardMessage]);
 
   // --- UI Action Handlers ---
   const handleToggleMyColor = () => {
@@ -1633,6 +1695,7 @@ export const App: React.FC = () => {
     relayRef.current?.sendCancelMove();
     void cancelAccessibilityMove();
     engineRef.current?.resetGame();
+    boardDiffTrackerRef.current.reset(STARTING_FEN);
     setConfirmRearm(false);
     syncedPlyCountRef.current = 0;
     setSafeBlundersMade(0);
@@ -1730,8 +1793,13 @@ export const App: React.FC = () => {
   };
 
   const handleRelayConnect = (url: string) => {
-    setSyncMode('pc-sync');
+    setSyncMode('pc');
     setMobileAutoMoveEnabled(false);
+    if (phoneAppStateRef.current !== 'idle') {
+      phoneAppStateRef.current = 'idle';
+      setPhoneAppState('idle');
+      void stopPhoneAppSync().catch(() => undefined);
+    }
     setRelayUrl(url);
     relayRef.current?.connect(url);
     if (relayRef.current?.getStatus() !== 'disconnected') {
@@ -1754,24 +1822,118 @@ export const App: React.FC = () => {
       await stopPhoneRelay().catch(() => undefined);
       setPhoneRelayRunning(false);
     }
+    if (phoneAppStateRef.current !== 'idle') {
+      phoneAppStateRef.current = 'idle';
+      setPhoneAppState('idle');
+      setPhoneAppDetail(undefined);
+      await stopPhoneAppSync().catch(() => undefined);
+    }
+    setReceivedBoard(false);
+    setBridgeBoard(null);
     relayRef.current?.disconnect();
+  };
+
+  const handleStartPhoneWebRelay = async () => {
+    // Strictly on-device localhost 127.0.0.1:8765 — NEVER attempts outbound PC LAN connections!
+    setSyncMode('phone-web');
+    if (host) {
+      await invoke('stop_host').catch(() => undefined);
+      setHost(null);
+    }
+    if (phoneAppStateRef.current !== 'idle') {
+      phoneAppStateRef.current = 'idle';
+      setPhoneAppState('idle');
+      await stopPhoneAppSync().catch(() => undefined);
+    }
+    const localUrl = await startPhoneRelay();
+    setPhoneRelayRunning(true);
+    relayRef.current?.connect(localUrl);
+  };
+
+  const handleStartPhoneAppSync = async () => {
+    setSyncMode('phone-app');
+    if (host) {
+      await invoke('stop_host').catch(() => undefined);
+      setHost(null);
+    }
+    if (phoneRelayRunning) {
+      await stopPhoneRelay().catch(() => undefined);
+      setPhoneRelayRunning(false);
+    }
+    relayRef.current?.disconnect();
+    setReceivedBoard(false);
+    setBridgeBoard(null);
+    boardDiffTrackerRef.current.reset(STARTING_FEN);
+    setPhoneAppDetail('Requesting Android screen capture permission...');
+    const started = await startPhoneAppSync();
+    if (!started) {
+      setPhoneAppDetail('Screen capture is only available on Android');
+    }
+  };
+
+  const handleStopPhoneAppSync = async () => {
+    phoneAppStateRef.current = 'idle';
+    setPhoneAppState('idle');
+    setPhoneAppDetail('Stopped');
+    setReceivedBoard(false);
+    setBridgeBoard(null);
+    await stopPhoneAppSync().catch(() => undefined);
+  };
+
+  const handleRescanPhoneAppBoard = async () => {
+    boardDiffTrackerRef.current.reset(fenRef.current);
+    setPhoneAppDetail('Rescanning board...');
+    await rescanPhoneAppBoard().catch(() => undefined);
+  };
+
+  const handleFlipPhoneAppOrientation = async () => {
+    await flipPhoneAppOrientation().catch(() => undefined);
+  };
+
+  const handleResyncRestart = async () => {
+    ignoredPlacement.current = null;
+    watchdog.recover();
+    if (syncMode === 'pc') {
+      const client = relayRef.current;
+      if (client) {
+        if (client.getStatus() === 'disconnected') {
+          if (host) client.connect('ws://127.0.0.1:8765');
+          else if (relayUrl) handleRelayConnect(relayUrl);
+        }
+        client.recover();
+      }
+      return;
+    }
+    if (syncMode === 'phone-web') {
+      if (!phoneRelayRunning) {
+        await handleStartPhoneWebRelay();
+      } else {
+        const client = relayRef.current;
+        if (client) {
+          if (client.getStatus() === 'disconnected') {
+            client.connect('ws://127.0.0.1:8765/ws');
+          }
+          client.recover();
+        }
+      }
+      return;
+    }
+    if (syncMode === 'phone-app') {
+      if (phoneAppStateRef.current === 'idle') {
+        await handleStartPhoneAppSync();
+      } else {
+        await handleRescanPhoneAppBoard();
+      }
+    }
   };
 
   const handleSyncModeChange = async (nextMode: SyncHubMode) => {
     if (nextMode === syncMode) return;
     await handleDisconnectAllSync();
     setSyncMode(nextMode);
-  };
-
-  const handleStartPhoneRelay = async () => {
-    setSyncMode('phone-sync');
-    if (host) {
-      await invoke('stop_host').catch(() => undefined);
-      setHost(null);
+    if (nextMode === 'phone-web' && isTauriApp()) {
+      await handleStartPhoneWebRelay().catch(() => undefined);
     }
-    const localUrl = await startPhoneRelay();
-    setPhoneRelayRunning(true);
-    relayRef.current?.connect(localUrl);
   };
 
   const handleConfigChange = (next: EngineConfig) => {
@@ -1875,61 +2037,69 @@ export const App: React.FC = () => {
                   type="button"
                   className={'sync-pill sync-recover is-' + connectionLabel.toLowerCase()}
                   aria-label={'Reconnect / Resync · ' + connectionLabel}
-                  title={connectionLabel + ' · Reconnect / Resync'}
-                  onClick={() => {
-                    const client = relayRef.current;
-                    if (!client) return;
-                    if (client.getStatus() === 'disconnected') handleRelayConnect(relayUrl);
-                    client.recover();
-                    watchdog.recover();
-                  }}
+                  title={connectionLabel + ' · Resync / Restart'}
+                  onClick={() => void handleResyncRestart()}
                 >
                   <span className="sync-dot" />
-                  Reconnect / Resync
+                  Resync / Restart
                 </button>
-              ) : <>
-                <button
-                  type="button"
-                  className={`sync-pill is-${relayStatus}`}
-                  onClick={() => setSettingsOpen(true)}
-                  title="Open Connection & Auto-Move Hub"
-                >
-                  <span className="sync-dot" />
-                  <span>
-                    {isLiveSynced
-                      ? syncMode === 'phone-sync'
-                        ? 'Phone Sync'
-                        : 'PC Sync'
-                      : waitingForBoard
-                      ? 'Waiting'
-                      : 'Standalone'}
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  className={`maia-pill ${
-                    !workerHealth.maiaReady
-                      ? 'is-loading'
-                      : workerHealth.maiaIsFallback
-                      ? 'is-missing'
-                      : 'is-ready'
-                  }`}
-                  onClick={() => setSettingsOpen(true)}
-                  title={
-                    workerHealth.maiaWarning ??
-                    'Maia-2 ONNX policy active (tap for Diagnostics)'
-                  }
-                >
-                  <span className="maia-dot" />
-                  <span>
-                    {!workerHealth.maiaReady
-                      ? 'Maia...'
-                      : workerHealth.maiaIsFallback
-                      ? 'Fallback'
-                      : customMaia ? 'Custom' : maiaVariant === 'rapid' ? 'Rapid' : 'Maia'}
-                  </span>
-                </button>
-              </>}
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    className={`sync-pill is-${
+                      syncMode === 'phone-app'
+                        ? phoneAppState === 'live'
+                          ? 'connected'
+                          : phoneAppState === 'watching'
+                          ? 'connecting'
+                          : 'disconnected'
+                        : relayStatus
+                    }`}
+                    onClick={() => setSettingsOpen(true)}
+                    title="Open Connection & Sync Hub"
+                  >
+                    <span className="sync-dot" />
+                    <span>{syncStatusView.badgeLabel}</span>
+                  </button>
+                  {syncMode !== 'standalone' && (
+                    <button
+                      type="button"
+                      className="sync-resync-btn"
+                      onClick={() => void handleResyncRestart()}
+                      title="Resync board and restart engine watchdog"
+                      aria-label="Resync / Restart"
+                    >
+                      <RefreshCw size={11} />
+                      <span>Resync</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className={`maia-pill ${
+                      !workerHealth.maiaReady
+                        ? 'is-loading'
+                        : workerHealth.maiaIsFallback
+                        ? 'is-missing'
+                        : 'is-ready'
+                    }`}
+                    onClick={() => setSettingsOpen(true)}
+                    title={
+                      workerHealth.maiaWarning ??
+                      'Maia-2 ONNX policy active (tap for Diagnostics)'
+                    }
+                  >
+                    <span className="maia-dot" />
+                    <span>
+                      {!workerHealth.maiaReady
+                        ? 'Maia...'
+                        : workerHealth.maiaIsFallback
+                        ? 'Fallback'
+                        : customMaia ? 'Custom' : maiaVariant === 'rapid' ? 'Rapid' : 'Maia'}
+                    </span>
+                  </button>
+                </>
+              )}
             </div>
           </div>
         </div>
@@ -2241,6 +2411,11 @@ export const App: React.FC = () => {
             engineMode={config.mode}
             isMyTurn={isMyTurn}
             isLiveSynced={syncActive}
+            syncMode={syncMode}
+            relayStatus={relayStatus}
+            phoneRelayRunning={phoneRelayRunning}
+            phoneAppState={phoneAppState}
+            receivedBoard={receivedBoard}
             previewing={Boolean(preview)}
             waitingForBoard={waitingForBoard}
             waitingForNewGame={ignoredPlacement.current !== null}
@@ -2270,7 +2445,7 @@ export const App: React.FC = () => {
 
             <button type="button" className={`dock-btn new-game ${gameOverLabel ? 'finished' : ''}`}
               onClick={handleNewGame}
-              title={syncActive ? 'Reset RyanEngine and wait for the next PC position' : 'Start a fresh game'}>
+              title={syncActive ? 'Reset RyanEngine and wait for the next synced position' : 'Start a fresh game'}>
               <RotateCcw size={17} />
               <span>New game</span>
             </button>
@@ -2434,19 +2609,31 @@ export const App: React.FC = () => {
         receivedBoard={receivedBoard}
         host={host}
         phoneRelayRunning={phoneRelayRunning}
+        phoneAppState={phoneAppState}
+        phoneAppDetail={phoneAppDetail}
         onStartHost={async (address) => {
-          setSyncMode('pc-sync');
+          setSyncMode('pc');
           setMobileAutoMoveEnabled(false);
           if (phoneRelayRunning) {
             await stopPhoneRelay().catch(() => undefined);
             setPhoneRelayRunning(false);
+          }
+          if (phoneAppStateRef.current !== 'idle') {
+            phoneAppStateRef.current = 'idle';
+            setPhoneAppState('idle');
+            await stopPhoneAppSync().catch(() => undefined);
           }
           const url = await invoke<string | null>('start_host', { address });
           remember(HOST_KEY, url);
           setHost({ url });
           relayRef.current?.connect('ws://127.0.0.1:8765');
         }}
-        onStartPhoneRelay={handleStartPhoneRelay}
+        onStartPhoneWebRelay={handleStartPhoneWebRelay}
+        onStartPhoneAppSync={handleStartPhoneAppSync}
+        onStopPhoneAppSync={handleStopPhoneAppSync}
+        onRescanPhoneAppBoard={handleRescanPhoneAppBoard}
+        onFlipPhoneAppOrientation={handleFlipPhoneAppOrientation}
+        onResyncRestart={handleResyncRestart}
         onCheckRelayVersion={() => relayRef.current?.checkVersion() ?? Promise.resolve(null)}
         autoPreview={autoPreview}
         onAutoPreviewChange={(enabled) => {

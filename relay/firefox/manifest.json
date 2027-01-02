@@ -1,0 +1,36 @@
+{
+  "manifest_version": 2,
+  "name": "RyanEngine Firefox Live Sync",
+  "version": "1.6.5",
+  "description": "Mirrors Chess.com boards (mobile & desktop) to RyanEngine Phone Web Sync on http://127.0.0.1:8765.",
+  "permissions": [
+    "http://127.0.0.1:8765/*",
+    "http://localhost:8765/*"
+  ],
+  "background": {
+    "scripts": ["background.js"]
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "*://*.chess.com/play/computer*",
+        "*://*.chess.com/play/online*",
+        "*://*.chess.com/game/live*",
+        "*://*.chess.com/game/daily*",
+        "*://*.chess.com/puzzles*",
+        "*://*.chess.com/*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "sync@ryanengine.local",
+      "strict_min_version": "113.0"
+    },
+    "gecko_android": {
+      "strict_min_version": "113.0"
+    }
+  }
+}

@@ -1,7 +1,9 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import type { Color, EloBracketId } from '../engine';
+import type { PhoneAppFrameEvent } from './boardDiffTracker';
+import type { PhoneAppSyncState } from './syncStatus';
 
-export type SyncHubMode = 'standalone' | 'pc-sync' | 'phone-sync';
+export type { PhoneAppSyncState, SyncHubMode } from './syncStatus';
 export type MobileAutoMoveMethod = 'browser-bridge' | 'accessibility-tapper';
 
 export interface FloatingOverlayPayload {
@@ -49,7 +51,10 @@ export type NativeOverlayEvent =
   | { type: 'toggle_auto_move_kill' }
   | { type: 'expand_app' }
   | { type: 'close_float' }
-  | { type: 'calibration_saved'; left: number; top: number; right: number; bottom: number };
+  | { type: 'calibration_saved'; left: number; top: number; right: number; bottom: number }
+  | { type: 'phone_app_status'; status: PhoneAppSyncState; detail?: string }
+  | { type: 'phone_app_orientation'; orientation: 'white' | 'black' }
+  | PhoneAppFrameEvent;
 
 export function isTauriApp(): boolean {
   return typeof window !== 'undefined' && isTauri();
@@ -90,7 +95,7 @@ export async function updateFloatingState(payload: FloatingOverlayPayload): Prom
 
 export async function startPhoneRelay(): Promise<string> {
   if (!isTauriApp()) {
-    throw new Error('On-device Phone Relay requires the RyanEngine app.');
+    throw new Error('On-device Phone Web Relay requires the RyanEngine app.');
   }
   return invoke<string>('start_phone_relay');
 }
@@ -98,6 +103,52 @@ export async function startPhoneRelay(): Promise<string> {
 export async function stopPhoneRelay(): Promise<void> {
   if (!isTauriApp()) return;
   await invoke('stop_phone_relay');
+}
+
+export async function startPhoneAppSync(): Promise<boolean> {
+  if (!isTauriApp()) return false;
+  return invoke<boolean>('start_phone_app_sync');
+}
+
+export async function stopPhoneAppSync(): Promise<void> {
+  if (!isTauriApp()) return;
+  await invoke('stop_phone_app_sync');
+}
+
+export async function rescanPhoneAppBoard(): Promise<void> {
+  if (!isTauriApp()) return;
+  await invoke('rescan_phone_app_board');
+}
+
+export async function flipPhoneAppOrientation(): Promise<void> {
+  if (!isTauriApp()) return;
+  await invoke('flip_phone_app_orientation');
+}
+
+export async function exportPhoneWebConnector(kind: 'xpi' | 'userscript'): Promise<string> {
+  if (isTauriApp()) {
+    return invoke<string>('export_phone_web_connector', { kind });
+  }
+  const fileName =
+    kind === 'xpi' ? 'ryanengine-firefox-sync.xpi' : 'ryanengine-live-sync.user.js';
+  const res = await fetch(`/connectors/${fileName}`);
+  if (!res.ok) throw new Error(`Could not load ${fileName}`);
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  return fileName;
+}
+
+export async function fetchUserscriptText(): Promise<string> {
+  const res = await fetch('/connectors/ryanengine-live-sync.user.js', { cache: 'no-store' });
+  if (!res.ok) throw new Error('Could not load bundled userscript');
+  return res.text();
 }
 
 export async function checkAccessibilityEnabled(): Promise<boolean> {

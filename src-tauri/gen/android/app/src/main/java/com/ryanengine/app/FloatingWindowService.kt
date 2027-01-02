@@ -890,6 +890,7 @@ class FloatingWindowService : Service() {
           val top = min(topLeftY, brY)
           val bottom = max(topLeftY, brY)
 
+          val dm = resources.displayMetrics
           getSharedPreferences(OverlayBridge.PREFS_CALIBRATION, Context.MODE_PRIVATE)
             .edit()
             .putBoolean("calibrated", true)
@@ -897,7 +898,10 @@ class FloatingWindowService : Service() {
             .putFloat("top", top)
             .putFloat("right", right)
             .putFloat("bottom", bottom)
+            .putFloat("screenW", dm.widthPixels.toFloat())
+            .putFloat("screenH", dm.heightPixels.toFloat())
             .apply()
+          OverlayBridge.notifyBoardBoxUpdated()
 
           OverlayBridge.emitToWebView(
             JSONObject()

@@ -132,6 +132,48 @@ pub(crate) mod android_jni {
         })
     }
 
+    pub fn save_to_downloads(
+        file_name: &str,
+        mime_type: &str,
+        data: &[u8],
+    ) -> Result<String, String> {
+        with_overlay_bridge(|env, cls| {
+            let j_name = env
+                .new_string(file_name)
+                .map_err(|e| format!("new_string file_name: {e}"))?;
+            let j_mime = env
+                .new_string(mime_type)
+                .map_err(|e| format!("new_string mime_type: {e}"))?;
+            let j_bytes = env
+                .byte_array_from_slice(data)
+                .map_err(|e| format!("byte_array_from_slice: {e}"))?;
+            let j_bytes_obj = JObject::from(j_bytes);
+            let out_obj = env
+                .call_static_method(
+                    cls,
+                    "saveToDownloads",
+                    "(Ljava/lang/String;Ljava/lang/String;[B)Ljava/lang/String;",
+                    &[
+                        JValue::Object(&j_name),
+                        JValue::Object(&j_mime),
+                        JValue::Object(&j_bytes_obj),
+                    ],
+                )
+                .map_err(|e| format!("saveToDownloads failed: {e}"))?
+                .l()
+                .map_err(|e| format!("saveToDownloads unwrap failed: {e}"))?;
+            if out_obj.is_null() {
+                return Err("Could not save file to Android Downloads".into());
+            }
+            let jstr = jni::objects::JString::from(out_obj);
+            let rust_str: String = env
+                .get_string(&jstr)
+                .map_err(|e| format!("get_string failed: {e}"))?
+                .into();
+            Ok(rust_str)
+        })
+    }
+
     pub fn execute_accessibility_move(
         from_sq: &str,
         to_sq: &str,
@@ -414,5 +456,94 @@ pub fn cancel_accessibility_move() -> Result<(), String> {
     #[cfg(not(target_os = "android"))]
     {
         Ok(())
+    }
+}
+
+#[tauri::command]
+pub fn start_phone_app_sync() -> Result<bool, String> {
+    #[cfg(target_os = "android")]
+    {
+        android_jni::call_bool_0("startPhoneAppSync")
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+pub fn stop_phone_app_sync() -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        android_jni::call_void_0("stopPhoneAppSync")
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub fn rescan_phone_app_board() -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        android_jni::call_void_0("rescanPhoneAppBoard")
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub fn flip_phone_app_orientation() -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        android_jni::call_void_0("flipPhoneAppOrientation")
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub fn export_phone_web_connector(app: tauri::AppHandle, kind: String) -> Result<String, String> {
+    const XPI_BYTES: &[u8] = include_bytes!("../../relay/firefox/dist/ryanengine-firefox-sync.xpi");
+    const USERSCRIPT_BYTES: &[u8] =
+        include_bytes!("../../relay/firefox/ryanengine-live-sync.user.js");
+
+    let (file_name, mime_type, bytes): (&str, &str, &[u8]) = match kind.as_str() {
+        "xpi" => (
+            "ryanengine-firefox-sync.xpi",
+            "application/x-xpinstall",
+            XPI_BYTES,
+        ),
+        "userscript" => (
+            "ryanengine-live-sync.user.js",
+            "application/javascript",
+            USERSCRIPT_BYTES,
+        ),
+        _ => return Err(format!("Unsupported connector kind: {kind}")),
+    };
+
+    #[cfg(target_os = "android")]
+    {
+        let _ = app;
+        android_jni::save_to_downloads(file_name, mime_type, bytes)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        use tauri::Manager;
+        let _ = mime_type;
+        let target_dir = app
+            .path()
+            .download_dir()
+            .or_else(|_| app.path().app_local_data_dir())
+            .map_err(|e| format!("Could not resolve Downloads directory: {e}"))?;
+        std::fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
+        let dest = target_dir.join(file_name);
+        std::fs::write(&dest, bytes).map_err(|e| e.to_string())?;
+        Ok(dest.to_string_lossy().into_owned())
     }
 }

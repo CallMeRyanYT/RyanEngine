@@ -243,7 +243,10 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
 
   if (!usePresence(open)) return null;
 
-  const isConnected = sync.relayStatus !== 'disconnected';
+  const isConnected =
+    sync.relayStatus !== 'disconnected' ||
+    sync.phoneRelayRunning ||
+    sync.phoneAppState !== 'idle';
   const preset = ELO_PRESETS[config.bracket];
 
   return (
@@ -675,7 +678,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
                     <strong>Auto-Apply My Move (Standalone Mode)</strong>
                     <span>
                       {isConnected
-                        ? 'Disabled automatically while Live PC Sync is active'
+                        ? 'Disabled automatically while Live Sync is active'
                         : 'Opponent-Only Tap Mode: advances your suggested move automatically'}
                     </span>
                   </div>
@@ -751,7 +754,7 @@ export const SettingsDrawer: React.FC<SettingsDrawerProps> = ({
 
           {/* ============== TAB 2: BOARD EDITOR ============== */}
           {activeTab === 'editor' && isConnected && (
-            <p className="panel-card">Disconnect PC sync to edit the board. Your confirmed position stays here.</p>
+            <p className="panel-card">Disconnect Live Sync to edit the board. Your confirmed position stays here.</p>
           )}
           {activeTab === 'editor' && !isConnected && (
             <div className="drawer-section-stack">

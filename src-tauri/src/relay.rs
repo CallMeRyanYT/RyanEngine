@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, net::Ipv4Addr, sync::Arc, time::Duration};
 use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
     sync::{broadcast, oneshot, watch, Mutex},
     task::JoinSet,
@@ -298,9 +299,306 @@ async fn serve(listener: TcpListener, access: watch::Sender<Access>) {
                 let local = peer.ip().is_loopback();
                 if clients.len() >= 64 || (!local && (!lan_address(peer.ip()) || access.borrow().path.is_none())) { continue; }
                 let _ = socket.set_nodelay(true);
-                clients.spawn(client(socket, local, access.subscribe(), relay.clone()));
+                clients.spawn(handle_connection(socket, local, access.subscribe(), relay.clone()));
             }
         }
+    }
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4)
+}
+
+fn is_websocket_upgrade(header_bytes: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(header_bytes);
+    text.lines().skip(1).any(|line| {
+        if let Some((name, val)) = line.split_once(':') {
+            name.trim().eq_ignore_ascii_case("upgrade")
+                && val.to_ascii_lowercase().contains("websocket")
+        } else {
+            false
+        }
+    })
+}
+
+fn normalize_orientation(val: Option<&str>) -> Option<&'static str> {
+    match val?.trim().to_ascii_lowercase().as_str() {
+        "white" | "w" => Some("white"),
+        "black" | "b" => Some("black"),
+        _ => None,
+    }
+}
+
+fn normalize_turn(val: Option<&str>) -> Option<&'static str> {
+    match val?.trim().to_ascii_lowercase().as_str() {
+        "w" | "white" => Some("w"),
+        "b" | "black" => Some("b"),
+        _ => None,
+    }
+}
+
+fn clean_http_sync_board(msg: &Value, default_source: &str) -> Option<Value> {
+    let raw_fen = msg["fen"].as_str()?.trim();
+    if raw_fen.is_empty() || raw_fen.len() > 128 || raw_fen.matches('/').count() != 7 {
+        return None;
+    }
+    if !raw_fen.contains('k') || !raw_fen.contains('K') {
+        return None;
+    }
+
+    let explicit_turn = normalize_turn(msg["turn"].as_str());
+    let fen = if !raw_fen.contains(' ') {
+        format!("{raw_fen} {} KQkq - 0 1", explicit_turn.unwrap_or("w"))
+    } else {
+        let mut parts: Vec<String> = raw_fen.split_whitespace().map(str::to_string).collect();
+        if parts.len() >= 2 && parts[1] == "?" {
+            if let Some(t) = explicit_turn {
+                parts[1] = t.to_string();
+            }
+        }
+        parts.join(" ")
+    };
+
+    let side = normalize_orientation(msg["orientation"].as_str())
+        .or_else(|| normalize_orientation(msg["playerColor"].as_str()))
+        .or_else(|| normalize_orientation(msg["color"].as_str()));
+
+    let source = msg["source"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 32
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+        .unwrap_or(default_source);
+
+    let mut out = json!({
+        "type": "board_state",
+        "fen": fen,
+        "orientation": side,
+        "source": source
+    });
+    if let Some(ts) = msg["timestamp"].as_u64() {
+        out["timestamp"] = json!(ts);
+    }
+    Some(out)
+}
+
+async fn write_http_response(
+    stream: &mut TcpStream,
+    status_line: &str,
+    content_type: Option<&str>,
+    body: &[u8],
+) {
+    let mut header = format!(
+        "HTTP/1.1 {status_line}\r\n\
+         Access-Control-Allow-Origin: *\r\n\
+         Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+         Access-Control-Allow-Headers: Content-Type\r\n\
+         Access-Control-Allow-Private-Network: true\r\n\
+         Cache-Control: no-store\r\n"
+    );
+    if let Some(ct) = content_type {
+        header.push_str(&format!("Content-Type: {ct}\r\n"));
+    }
+    header.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    ));
+    let _ = timeout(Duration::from_secs(2), stream.write_all(header.as_bytes())).await;
+    if !body.is_empty() {
+        let _ = timeout(Duration::from_secs(2), stream.write_all(body)).await;
+    }
+    let _ = timeout(Duration::from_secs(1), stream.flush()).await;
+}
+
+async fn handle_http_request(
+    mut stream: TcpStream,
+    access: watch::Receiver<Access>,
+    relay: Arc<Relay>,
+) {
+    let mut buf = Vec::with_capacity(2048);
+    let mut tmp = [0u8; 2048];
+    let header_end = loop {
+        if buf.len() >= 8192 {
+            write_http_response(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                Some("application/json"),
+                br#"{"ok":false,"error":"Headers too large"}"#,
+            )
+            .await;
+            return;
+        }
+        let Ok(Ok(n)) = timeout(Duration::from_secs(5), stream.read(&mut tmp)).await else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(end) = find_header_end(&buf) {
+            break end;
+        }
+    };
+
+    let header_text = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let mut lines = header_text.lines();
+    let Some(req_line) = lines.next() else {
+        return;
+    };
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let raw_target = parts.next().unwrap_or("/");
+    let path = raw_target.split('?').next().unwrap_or("/");
+
+    let mut content_length: usize = 0;
+    for line in lines {
+        if let Some((name, val)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("content-length") {
+                if let Ok(len) = val.trim().parse::<usize>() {
+                    content_length = len;
+                }
+            }
+        }
+    }
+
+    if content_length > 65536 {
+        write_http_response(
+            &mut stream,
+            "413 Payload Too Large",
+            Some("application/json"),
+            br#"{"ok":false,"error":"Body too large"}"#,
+        )
+        .await;
+        return;
+    }
+
+    let mut body = buf[header_end..].to_vec();
+    while body.len() < content_length {
+        let remaining = content_length - body.len();
+        let to_read = remaining.min(tmp.len());
+        let Ok(Ok(n)) = timeout(Duration::from_secs(5), stream.read(&mut tmp[..to_read])).await
+        else {
+            return;
+        };
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&tmp[..n]);
+    }
+    if body.len() > content_length {
+        body.truncate(content_length);
+    }
+
+    let phone = access.borrow().phone;
+    match (method, path) {
+        ("OPTIONS", _) => {
+            write_http_response(&mut stream, "204 No Content", None, &[]).await;
+        }
+        ("GET", "/ping") => {
+            let payload = json!({
+                "ok": true,
+                "mode": if phone { "phone-web" } else { "pc" },
+                "port": PORT
+            })
+            .to_string();
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                Some("application/json"),
+                payload.as_bytes(),
+            )
+            .await;
+        }
+        ("POST", "/sync") => {
+            let Ok(msg) = serde_json::from_slice::<Value>(&body) else {
+                write_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    Some("application/json"),
+                    br#"{"ok":false,"error":"Invalid JSON"}"#,
+                )
+                .await;
+                return;
+            };
+            let default_source = if phone { "phone-web" } else { "pc" };
+            let Some(clean) = clean_http_sync_board(&msg, default_source) else {
+                write_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    Some("application/json"),
+                    br#"{"ok":false,"error":"Invalid FEN"}"#,
+                )
+                .await;
+                return;
+            };
+            relay.board.send_if_modified(|state| {
+                if state.raw.as_ref() == Some(&clean) {
+                    return false;
+                }
+                *state = Board {
+                    raw: Some(clean),
+                    snapshot: None,
+                };
+                true
+            });
+            write_http_response(
+                &mut stream,
+                "200 OK",
+                Some("application/json"),
+                br#"{"ok":true}"#,
+            )
+            .await;
+        }
+        _ => {
+            write_http_response(
+                &mut stream,
+                "404 Not Found",
+                Some("application/json"),
+                br#"{"ok":false,"error":"Not found"}"#,
+            )
+            .await;
+        }
+    }
+}
+
+async fn handle_connection(
+    stream: TcpStream,
+    local: bool,
+    access: watch::Receiver<Access>,
+    relay: Arc<Relay>,
+) {
+    if !local {
+        client(stream, local, access, relay).await;
+        return;
+    }
+
+    let mut peek_buf = [0u8; 4096];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let peeked_len = loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return;
+        }
+        let Ok(Ok(n)) = timeout(deadline - now, stream.peek(&mut peek_buf)).await else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        if find_header_end(&peek_buf[..n]).is_some() || n >= peek_buf.len() {
+            break n;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    };
+
+    if is_websocket_upgrade(&peek_buf[..peeked_len]) {
+        client(stream, local, access, relay).await;
+    } else {
+        handle_http_request(stream, access, relay).await;
     }
 }
 
@@ -399,7 +697,12 @@ async fn client(
                             || o.starts_with("extension://"))
                 }
             };
-            if !allowed || req.uri().path() != path.as_str() {
+            let path_ok = if local {
+                matches!(req.uri().path(), "/" | "/ws")
+            } else {
+                req.uri().path() == path.as_str()
+            };
+            if !allowed || !path_ok {
                 return Err(http::Response::builder().status(403).body(None).unwrap());
             }
             Ok(res)
@@ -493,7 +796,7 @@ async fn client(
                         match msg["type"].as_str() {
                             Some("ping") => Message::text(json!({"type":"pong","t":msg["t"]}).to_string()),
                             Some("board_state") if observer => {
-                                if let Some(raw) = clean_board(&msg, if phone {"phone"} else {"pc"}) {
+                                if let Some(raw) = clean_board(&msg, if phone { "phone-web" } else { "pc" }) {
                                     relay.board.send_if_modified(|state| {
                                         if state.raw.as_ref() == Some(&raw) {return false}
                                         *state = Board { raw: Some(raw), snapshot: None };
@@ -568,7 +871,7 @@ mod tests {
             tasks.spawn(async move {
                 let mut clients = JoinSet::new();
                 while let Ok((socket, _)) = listener.accept().await {
-                    clients.spawn(client(socket, local, access.subscribe(), relay.clone()));
+                    clients.spawn(handle_connection(socket, local, access.subscribe(), relay.clone()));
                 }
             });
         }
@@ -768,6 +1071,91 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(comp_pong.to_text().unwrap().contains(r#""type":"pong""#));
+        task.abort();
+    }
+
+    async fn send_raw_http(addr: std::net::SocketAddr, request: &str) -> String {
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        s.write_all(request.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).await.unwrap();
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    #[tokio::test]
+    async fn http_ping_options_and_post_sync_route_fen_to_companion() {
+        let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = local.local_addr().unwrap();
+        let ws_url = format!("ws://{addr}/ws");
+        let task = tokio::spawn(serve_test(vec![(local, None)], true));
+
+        // 1. GET /ping returns 200 OK with CORS headers and phone-web JSON
+        let ping_res = send_raw_http(
+            addr,
+            "GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(ping_res.starts_with("HTTP/1.1 200 OK\r\n"), "{ping_res}");
+        assert!(ping_res.contains("Access-Control-Allow-Origin: *"));
+        assert!(ping_res.contains("Access-Control-Allow-Methods: GET, POST, OPTIONS"));
+        assert!(ping_res.contains("Access-Control-Allow-Headers: Content-Type"));
+        let ping_body = ping_res.split("\r\n\r\n").nth(1).unwrap();
+        let ping_json: Value = serde_json::from_str(ping_body).unwrap();
+        assert_eq!(ping_json["ok"], json!(true));
+        assert_eq!(ping_json["mode"], json!("phone-web"));
+        assert_eq!(ping_json["port"], json!(PORT));
+
+        // 2. OPTIONS /sync returns 204 No Content with full CORS headers
+        let opt_res = send_raw_http(
+            addr,
+            "OPTIONS /sync HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://www.chess.com\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(opt_res.starts_with("HTTP/1.1 204 No Content\r\n"), "{opt_res}");
+        assert!(opt_res.contains("Access-Control-Allow-Origin: *"));
+        assert!(opt_res.contains("Access-Control-Allow-Methods: GET, POST, OPTIONS"));
+
+        // 3. Connect companion over /ws, then POST /sync routes FEN cleanly
+        let (mut companion, _) = connect_async(&ws_url).await.unwrap();
+        companion
+            .send(Message::text(r#"{"type":"hello","role":"companion"}"#))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let sync_body = json!({
+            "fen": "rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1",
+            "playerColor": "white",
+            "turn": "b",
+            "source": "phone-web",
+            "url": "https://www.chess.com/play/online",
+            "timestamp": 1700000000u64
+        })
+        .to_string();
+        let sync_req = format!(
+            "POST /sync HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sync_body.len(),
+            sync_body
+        );
+        let sync_res = send_raw_http(addr, &sync_req).await;
+        assert!(sync_res.starts_with("HTTP/1.1 200 OK\r\n"), "{sync_res}");
+        assert!(sync_res.contains("Access-Control-Allow-Origin: *"));
+        assert!(sync_res.contains(r#"{"ok":true}"#));
+
+        let received = timeout(Duration::from_secs(2), companion.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let board: Value = serde_json::from_str(received.to_text().unwrap()).unwrap();
+        assert_eq!(board["type"], json!("board_state"));
+        assert_eq!(
+            board["fen"],
+            json!("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1")
+        );
+        assert_eq!(board["orientation"], json!("white"));
+        assert_eq!(board["source"], json!("phone-web"));
+
         task.abort();
     }
 }

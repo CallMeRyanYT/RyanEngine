@@ -273,7 +273,12 @@ pub fn run() {
         overlay::check_board_calibrated,
         overlay::start_board_calibration,
         overlay::execute_accessibility_move,
-        overlay::cancel_accessibility_move
+        overlay::cancel_accessibility_move,
+        overlay::start_phone_app_sync,
+        overlay::stop_phone_app_sync,
+        overlay::rescan_phone_app_board,
+        overlay::flip_phone_app_orientation,
+        overlay::export_phone_web_connector
     ]);
 
     #[cfg(not(windows))]
@@ -301,7 +306,12 @@ pub fn run() {
         overlay::check_board_calibrated,
         overlay::start_board_calibration,
         overlay::execute_accessibility_move,
-        overlay::cancel_accessibility_move
+        overlay::cancel_accessibility_move,
+        overlay::start_phone_app_sync,
+        overlay::stop_phone_app_sync,
+        overlay::rescan_phone_app_board,
+        overlay::flip_phone_app_orientation,
+        overlay::export_phone_web_connector
     ]);
 
     builder
